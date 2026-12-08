@@ -1,0 +1,49 @@
+#!/bin/sh
+# nib recipe (.nib/bin/ls): show standard `nib ls` table plus swarm spend & last event.
+set -eu
+
+"$NIB_BIN" _ls "$@"
+
+agents_dir="$NIB_ROOT/.nib/agents"
+[ -d "$agents_dir" ] || exit 0
+
+python3 - "$agents_dir" <<'PY'
+import json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+total_cost = 0.0
+counts = {}
+rows = []
+
+for d in sorted(p for p in root.iterdir() if p.is_dir()):
+    meta = {}
+    mp = d / "meta.json"
+    if mp.exists():
+        try:
+            meta = json.loads(mp.read_text())
+        except Exception:
+            pass
+    st = meta.get("status", "new")
+    counts[st] = counts.get(st, 0) + 1
+    total_cost += float(meta.get("cost_usd", 0.0) or 0.0)
+
+    last = ""
+    ep = d / "events.jsonl"
+    if ep.exists():
+        lines = [ln for ln in ep.read_text().splitlines() if ln.strip()]
+        if lines:
+            try:
+                ev = json.loads(lines[-1])
+                kind = ev.get("kind", "")
+                detail = ev.get("command") or ev.get("reason") or ev.get("content") or ""
+                last = f"{kind}: {str(detail).replace(chr(10), ' ')[:60]}"
+            except Exception:
+                pass
+    if last:
+        rows.append((d.name, last))
+
+summary = " ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+print(f"\nswarm: {summary} | total_cost=${total_cost:.4f}")
+for name, last in rows:
+    print(f"  {name:<14} {last}")
+PY

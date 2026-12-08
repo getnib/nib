@@ -382,19 +382,20 @@ impl Agent {
     }
 
     // Adopt the transcript if something other than nib changed it.
-    fn reload_if_edited(&mut self) {
-        let Ok(s) = fs::read_to_string(self.dir.join("transcript.json")) else { return };
+    fn reload_if_edited(&mut self) -> Option<Value> {
+        let Ok(s) = fs::read_to_string(self.dir.join("transcript.json")) else { return None };
         if s == self.last_written {
-            return;
+            return None;
         }
         match serde_json::from_str::<Vec<Value>>(&s) {
             Ok(v) if !v.is_empty() => {
                 self.event("transcript_edited", json!({"before": self.msgs.len(), "after": v.len()}));
                 self.msgs = v;
+                None
             }
             _ => {
                 self.event("transcript_edit_rejected", json!({}));
-                self.msgs.push(json!({"role": "user", "content": "[nib] Your edit of the transcript was not a valid JSON list of messages and was ignored."}));
+                Some(json!({"role": "user", "content": "[nib] Your edit of the transcript was not a valid JSON list of messages and was ignored."}))
             }
         }
     }
@@ -580,7 +581,9 @@ impl Agent {
         let pout = self.cfg["price_out_per_m"].as_f64().unwrap_or(0.0) / 1e6;
         self.save("running");
         loop {
-            self.reload_if_edited();
+            if let Some(w) = self.reload_if_edited() {
+                self.msgs.push(w);
+            }
             self.drain_inbox();
             let over = if self.turn >= max_turns {
                 Some("max_turns")
@@ -630,6 +633,7 @@ impl Agent {
             if !calls.is_empty() {
                 am["tool_calls"] = json!(calls);
             }
+            let am_saved = am.clone();
             self.msgs.push(am);
             self.event("assistant", json!({"content": content, "calls": calls.len(), "in": pi, "out": po}));
             if calls.is_empty() && textual {
@@ -662,7 +666,9 @@ impl Agent {
                 eprintln!("nib: done {}", self.meter());
                 return 0;
             }
+            self.save("running");
             let n = calls.len();
+            let mut results = Vec::with_capacity(n);
             for (i, call) in calls.iter().enumerate() {
                 let f = &call["function"];
                 let args = match &f["arguments"] {
@@ -685,7 +691,20 @@ impl Agent {
                     out.push('\n');
                     out.push_str(&self.meter());
                 }
-                self.msgs.push(json!({"role": "tool", "tool_call_id": call["id"], "content": out}));
+                results.push((call["id"].clone(), out));
+            }
+            let edit_warn = self.reload_if_edited();
+            let has_inflight_call = self.msgs.last().and_then(|m| m["tool_calls"].as_array()).is_some_and(|tcs| {
+                calls.iter().all(|c| tcs.iter().any(|tc| tc["id"] == c["id"]))
+            });
+            if !has_inflight_call {
+                self.msgs.push(am_saved);
+            }
+            for (id, out) in results {
+                self.msgs.push(json!({"role": "tool", "tool_call_id": id, "content": out}));
+            }
+            if let Some(w) = edit_warn {
+                self.msgs.push(w);
             }
             if !self.quiet {
                 eprintln!("{}", self.meter());
@@ -1228,12 +1247,14 @@ mod tests {
         assert!(dir.join("inbox/delivered/001.msg").is_file());
 
         fs::write(dir.join("transcript.json"), r#"[{"role":"user","content":"trimmed"}]"#).unwrap();
-        agent.reload_if_edited();
+        assert!(agent.reload_if_edited().is_none());
         assert_eq!(agent.msgs.len(), 1);
         assert_eq!(agent.msgs[0]["content"], "trimmed");
 
         fs::write(dir.join("transcript.json"), "{not-json").unwrap();
-        agent.reload_if_edited();
+        if let Some(w) = agent.reload_if_edited() {
+            agent.msgs.push(w);
+        }
         assert_eq!(agent.msgs.len(), 2);
         assert!(agent.msgs[1]["content"].as_str().unwrap().contains("not a valid JSON list"));
     }
@@ -1349,5 +1370,74 @@ mod tests {
         assert_eq!(r2.1["messages"][2]["content"][0]["type"], "tool_result");
         assert!(r2.1["messages"][2]["content"][0]["content"].as_str().unwrap().contains("anth_ok"));
         assert_eq!(read_meta(&dir)["status"], "done");
+    }
+
+    #[test]
+    fn test_agent_self_edits_transcript_via_bash() {
+        let tmp = TempDir::new("self-edit");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let tpath = dir.join("transcript.json");
+        let edit_cmd = format!(
+            "python3 -c 'import json,pathlib; p=pathlib.Path({:?}); d=json.loads(p.read_text()); p.write_text(json.dumps([d[0], d[1], d[-1]]))'",
+            tpath.to_string_lossy()
+        );
+
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo BIG_LOG_PAYLOAD\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": edit_cmd}).to_string()}}]
+                }}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "compacted and done"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut agent = Agent {
+            dir: dir.clone(),
+            cfg,
+            msgs: vec![
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "compact"}),
+            ],
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+        };
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+
+        let _r1 = rx.recv().unwrap();
+        let r2 = rx.recv().unwrap();
+        let r3 = rx.recv().unwrap();
+        assert_eq!(r2.1["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(r3.1["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(r3.1["messages"][2]["tool_calls"][0]["id"], "c2");
+        assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("\"kind\":\"transcript_edited\""));
     }
 }

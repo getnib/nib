@@ -1,0 +1,32 @@
+#!/bin/sh
+# nib recipe (.nib/bin/run): isolate every named worker in its own git worktree
+# at .nib/worktrees/<name> on branch nib/<name> while sharing .nib/agents/.
+set -eu
+
+name="main"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-n" ]; then
+    name="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+
+if [ "$name" != "main" ] && git -C "$NIB_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  wt="$NIB_ROOT/.nib/worktrees/$name"
+  if [ ! -d "$wt" ]; then
+    mkdir -p "$NIB_ROOT/.nib/worktrees"
+    if git -C "$NIB_ROOT" show-ref --verify --quiet "refs/heads/nib/$name"; then
+      git -C "$NIB_ROOT" worktree add "$wt" "nib/$name" >/dev/null
+    else
+      git -C "$NIB_ROOT" worktree add -b "nib/$name" "$wt" >/dev/null
+    fi
+  fi
+  wt_esc=$(printf '%s' "$wt" | sed 's/\\/\\\\/g; s/"/\\"/g; s/'"'"'/'"'"'\\'"'"''"'"'/g')
+  shell_cfg=$(printf '["sh","-c","cd '"'"'%s'"'"' && exec bash -c \\"$1\\"","nib-wt"]' "$wt_esc")
+  exec "$NIB_BIN" _run "$@" "shell=$shell_cfg"
+fi
+
+exec "$NIB_BIN" _run "$@"
