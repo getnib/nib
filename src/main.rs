@@ -152,6 +152,7 @@ struct Agent {
     turn: u64,
     tok_in: u64,
     tok_out: u64,
+    empties: u64,
     ctx: u64,
     cost: f64,
     start: Instant,
@@ -320,9 +321,17 @@ impl Agent {
             .timeout(Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600)))
             .build();
         let mut last = String::new();
-        for attempt in 0..4u64 {
+        // A rate limit (429) clears on the provider's clock, not ours: wait far longer
+        // for it (30s doubling to 5 min, 10 tries) than for a transient error.
+        let mut limited = false;
+        let mut attempt = 0u64;
+        loop {
+            if attempt >= if limited { 10 } else { 4 } {
+                break;
+            }
             if attempt > 0 {
-                thread::sleep(Duration::from_secs(2u64.pow(attempt as u32)));
+                let s = if limited { (30 * 2u64.pow(attempt.min(4) as u32 - 1)).min(300) } else { 2u64.pow(attempt as u32) };
+                thread::sleep(Duration::from_secs(s));
             }
             let mut req = agent.post(&url);
             if !key.is_empty() {
@@ -336,6 +345,7 @@ impl Agent {
                 Err(ureq::Error::Status(code, r)) => {
                     let t = r.into_string().unwrap_or_default();
                     last = format!("HTTP {code}: {}", truncate(&t, 600));
+                    limited = code == 429;
                     if code < 500 && code != 429 && code != 408 {
                         break;
                     }
@@ -343,6 +353,7 @@ impl Agent {
                 Err(e) => last = format!("{e}"),
             }
             self.event("model_error", json!({"attempt": attempt, "error": last}));
+            attempt += 1;
         }
         Err(last)
     }
@@ -421,6 +432,15 @@ impl Agent {
                     "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the goal is reached."}));
                 continue;
             }
+            // An empty reply (no text, no tool call) is a provider hiccup, not an answer.
+            if calls.is_empty() && content.trim().is_empty() && self.empties < 6 {
+                self.empties += 1;
+                self.event("empty_reply", json!({"n": self.empties}));
+                self.msgs.pop();
+                thread::sleep(Duration::from_secs(10 * self.empties));
+                continue;
+            }
+            self.empties = 0;
             if calls.is_empty() {
                 self.event("stop", json!({"reason": "done"}));
                 self.save("done");
@@ -645,6 +665,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         turn: 0,
         tok_in: 0,
         tok_out: 0,
+        empties: 0,
         ctx: 0,
         cost: 0.0,
         start: Instant::now(),
