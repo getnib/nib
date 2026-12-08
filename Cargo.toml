@@ -4,6 +4,11 @@ version = "0.2.1"
 edition = "2021"
 description = "nib: a minimal agent loop. One shell tool, an editable transcript, a cost meter."
 license = "MIT"
+repository = "https://github.com/getnib/nib"
+homepage = "https://getnib.github.io/nib/"
+readme = "README.md"
+keywords = ["ai", "agent", "llm", "cli", "rust"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "nib"

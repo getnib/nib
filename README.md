@@ -184,6 +184,7 @@ Browse all patterns in [`recipes/README.md`](recipes/README.md).
 ## Examples
 
 - [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)) — deterministic test-harness run on `nib 0.2.1` (zero API key) cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes) via synchronous `transcript_edited`
+- [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md) — zero-API-key test harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
 - [Self-compacting transcript](examples/self-compacting/README.md) — let the model prune its own `transcript.json`
 - [Multi-agent swarm](examples/multi-agent-swarm/README.md) — detached peers, atomic inbox messaging, shared transcripts
 - [Editable `.nib/bin/run` scaffold](examples/editable-scaffold/README.md) — inject spawn logging & caps without touching Rust
