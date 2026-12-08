@@ -18,4 +18,5 @@ jobs:
       - run: cargo build --release --locked
       - run: sh -n install.sh
       - run: sh -n bench/footprint.sh
+      - run: sh -n bench/compare.sh
       - run: ./target/release/nib --version
