@@ -91,9 +91,6 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Determine tag
         id: tag
