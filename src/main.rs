@@ -388,6 +388,7 @@ impl Agent {
             self.tok_out += po;
             self.ctx = pi + po;
             self.cost += pi as f64 * pin + po as f64 * pout;
+            let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
             let mut calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -409,6 +410,15 @@ impl Agent {
             if calls.is_empty() && textual {
                 self.msgs.push(json!({"role": "user", "content":
                     "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the goal is reached."}));
+                continue;
+            }
+            // A reply cut off at the output-token limit is NOT a finished answer: the model ran
+            // out of budget mid-thought (common for reasoning models whose hidden reasoning fills
+            // the whole budget, leaving no content or tool call). Keep going instead of ending.
+            if calls.is_empty() && finish == "length" {
+                self.event("truncated", json!({"finish_reason": finish}));
+                self.msgs.push(json!({"role": "user", "content":
+                    "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the goal is reached."}));
                 continue;
             }
             if calls.is_empty() {
