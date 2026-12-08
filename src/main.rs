@@ -220,6 +220,35 @@ fn push_anthropic_user_block(out: &mut Vec<Value>, block: Value) {
     out.push(json!({"role": "user", "content": [block]}));
 }
 
+/// Make every tool result follow the assistant call that asked for it, and every call have a result.
+/// An interrupted run can leave either side alone, and providers then reject the whole history.
+fn repair_pairs(msgs: &mut Vec<Value>) {
+    let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
+    let mut open: Vec<String> = vec![];
+    let close = |out: &mut Vec<Value>, open: &mut Vec<String>| {
+        for id in open.drain(..) {
+            out.push(json!({"role": "tool", "tool_call_id": id, "content": "[nib] no result was recorded for this call (the run was interrupted)."}));
+        }
+    };
+    for m in msgs.drain(..) {
+        if m["role"] == "tool" {
+            let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
+            if let Some(i) = open.iter().position(|x| *x == id) {
+                open.remove(i);
+                out.push(m);
+            }
+            continue;
+        }
+        close(&mut out, &mut open);
+        if let Some(calls) = m["tool_calls"].as_array() {
+            open = calls.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        }
+        out.push(m);
+    }
+    close(&mut out, &mut open);
+    *msgs = out;
+}
+
 /// Translate OpenAI-style conversation history into an Anthropic Messages API payload.
 fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value]) -> Value {
     let mut systems = vec![];
@@ -503,6 +532,7 @@ impl Agent {
     }
 
     fn call_model(&mut self) -> Result<Value, String> {
+        repair_pairs(&mut self.msgs);
         let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
         let base = self.cfg["api_base"].as_str().unwrap_or("");
         let (url, body) = if is_anthropic {
@@ -878,6 +908,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     };
     let tpath = dir.join("transcript.json");
     let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    repair_pairs(&mut msgs);
     if msgs.is_empty() {
         let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
         let sys = custom.as_deref().unwrap_or(PROMPT).replace("{transcript}", &tpath.to_string_lossy()).replace("{nibdir}", &root.join(".nib").to_string_lossy());
@@ -1127,6 +1158,23 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1"), rx, handle)
+    }
+
+    #[test]
+    fn repair_pairs_drops_orphans_and_fills_missing_results() {
+        let mut m = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "tool", "tool_call_id": "gone", "content": "x"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        repair_pairs(&mut m);
+        let ids: Vec<&str> = m.iter().map(|x| x["tool_call_id"].as_str().unwrap_or("-")).collect();
+        assert_eq!(ids, vec!["-", "-", "a", "b", "-"]);
+        let mut ok = m.clone();
+        repair_pairs(&mut ok);
+        assert_eq!(ok, m);
     }
 
     #[test]
