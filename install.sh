@@ -67,7 +67,13 @@ fetch "$sums_url" "$tmp/SHA256SUMS.txt"
 
 asset="$(awk -v t="$target" '$2 ~ t "\\.tar\\.gz$" { print $2; exit }' "$tmp/SHA256SUMS.txt")"
 if [ -z "$asset" ]; then
-  echo "nib installer: no release archive found for target $target" >&2
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Prebuilt binary not yet published for $target; installing from source via cargo..."
+    exec cargo install --git "https://github.com/$REPO" --locked
+  fi
+  echo "nib installer: no prebuilt release archive for $target yet." >&2
+  echo "Install Rust and build from source:" >&2
+  echo "  cargo install --git https://github.com/$REPO --locked" >&2
   exit 1
 fi
 
