@@ -130,6 +130,16 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}\n[... {} bytes cut by nib ...]\n{}", &s[..a], b - a, &s[b..])
 }
 
+/// Pull a bash command out of a tool call the model wrote as text.
+fn text_call(content: &str) -> Option<String> {
+    let i = content.find("<parameter=command")? + "<parameter=command".len();
+    let rest = &content[i..];
+    let rest = rest.strip_prefix('>').unwrap_or(rest);
+    let end = rest.find("</parameter>").or_else(|| rest.find("</function>")).unwrap_or(rest.len());
+    let cmd = rest[..end].trim();
+    if cmd.is_empty() { None } else { Some(cmd.to_string()) }
+}
+
 struct Agent {
     dir: PathBuf,
     cfg: Value,
@@ -376,13 +386,27 @@ impl Agent {
             self.cost += pi as f64 * pin + po as f64 * pout;
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
-            let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            let mut calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            // Some small models write the tool call as text. Recover the command, or say nothing ran.
+            let textual = calls.is_empty() && (content.contains("<function=") || content.contains("tool_call>"));
+            if textual {
+                if let Some(cmd) = text_call(&content) {
+                    let args = json!({"command": cmd}).to_string();
+                    calls.push(json!({"id": format!("text-{}", self.turn), "type": "function",
+                        "function": {"name": "bash", "arguments": args}}));
+                }
+            }
             let mut am = json!({"role": "assistant", "content": content});
             if !calls.is_empty() {
                 am["tool_calls"] = json!(calls);
             }
             self.msgs.push(am);
             self.event("assistant", json!({"content": content, "calls": calls.len(), "in": pi, "out": po}));
+            if calls.is_empty() && textual {
+                self.msgs.push(json!({"role": "user", "content":
+                    "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the goal is reached."}));
+                continue;
+            }
             if calls.is_empty() {
                 self.event("stop", json!({"reason": "done"}));
                 self.save("done");
@@ -518,7 +542,12 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
             first.push_str(a.trim());
             first.push_str("\n\n");
         }
-        first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
+        // With a custom shell the commands run somewhere else, so the host path would mislead.
+        if cfg["shell"].as_array().map_or(true, |a| a.is_empty()) {
+            first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
+        } else {
+            first.push_str(&format!("You are agent \"{name}\".\n\nGoal: {}", goal_text.trim()));
+        }
         msgs.push(json!({"role": "system", "content": sys}));
         msgs.push(json!({"role": "user", "content": first}));
     } else {
