@@ -29,12 +29,28 @@ const HELP: &str = "nib - a minimal agent loop
   nib stop <NAME>                  stop an agent
   nib init                         create .nib/ with default settings
 
-Settings: .nib/config.json (then ~/.config/nib/config.json, then NIB_MODEL,
-NIB_API_BASE). Instructions: AGENTS.md next to .nib/ is prepended to the goal.
+Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
+OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, or NIB_API_BASE / NIB_API_KEY.
+Settings: .nib/config.json (then ~/.config/nib/config.json). AGENTS.md next to
+.nib/ is prepended to the goal.
 State: .nib/agents/NAME/{transcript.json,events.jsonl,meta.json,inbox/,out/}
 Scaffold: run/msg/ls/tail/stop are editable scripts in .nib/bin/ (nib init
 writes them); edit them to change how agents start, message and stop. The
 agent loop is the kernel, reached as nib _run and called via $NIB_BIN.";
+
+const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
+const DEFAULT_API_KEY_ENV: &str = "NIB_API_KEY";
+const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
+    ("ANTHROPIC_API_KEY", "https://api.anthropic.com/v1", "anthropic"),
+    ("OPENAI_API_KEY", "https://api.openai.com/v1", "openai"),
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai"),
+    ("DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "openai"),
+    (
+        "GEMINI_API_KEY",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "openai",
+    ),
+];
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -69,11 +85,16 @@ fn find_root() -> PathBuf {
     }
 }
 
+fn env_nonempty(name: &str) -> bool {
+    env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
+}
+
 fn defaults() -> Value {
     json!({
         "model": env::var("NIB_MODEL").unwrap_or_default(),
-        "api_base": env::var("NIB_API_BASE").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
-        "api_key_env": "NIB_API_KEY",
+        "api_base": env::var("NIB_API_BASE").unwrap_or_else(|_| DEFAULT_API_BASE.into()),
+        "api_key_env": DEFAULT_API_KEY_ENV,
+        "api_format": "",
         "context_window": 128000,
         "max_output_tokens": 4096,
         "max_turns": 200,
@@ -96,11 +117,39 @@ fn merge(base: &mut Value, over: &Value) {
     }
 }
 
-fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
+/// Auto-detect provider endpoint and wire format from standard API key env vars
+/// when explicit NIB_API_BASE / NIB_API_KEY configuration is absent.
+fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
+    let base = cfg["api_base"].as_str().unwrap_or("");
+    let key_env = cfg["api_key_env"].as_str().unwrap_or("");
+    if base == DEFAULT_API_BASE
+        && key_env == DEFAULT_API_KEY_ENV
+        && !has_env("NIB_API_BASE")
+        && !has_env(DEFAULT_API_KEY_ENV)
+    {
+        for (env_name, provider_base, fmt) in PROVIDER_ENVS {
+            if has_env(env_name) {
+                cfg["api_base"] = json!(provider_base);
+                cfg["api_key_env"] = json!(env_name);
+                if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                    cfg["api_format"] = json!(fmt);
+                }
+                break;
+            }
+        }
+    }
+    if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+        let resolved_base = cfg["api_base"].as_str().unwrap_or("").to_ascii_lowercase();
+        let fmt = if resolved_base.contains("api.anthropic.com") { "anthropic" } else { "openai" };
+        cfg["api_format"] = json!(fmt);
+    }
+}
+
+fn load_config_with(root: &Path, home: Option<&Path>, overrides: &[(String, String)], has_env: &dyn Fn(&str) -> bool) -> Value {
     let mut c = defaults();
     let mut files = vec![];
-    if let Ok(h) = env::var("HOME") {
-        files.push(PathBuf::from(h).join(".config/nib/config.json"));
+    if let Some(h) = home {
+        files.push(h.join(".config/nib/config.json"));
     }
     files.push(root.join(".nib/config.json"));
     for f in files {
@@ -115,7 +164,13 @@ fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
     }
+    resolve_provider(&mut c, has_env);
     c
+}
+
+fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
+    let home = env::var("HOME").ok().map(PathBuf::from);
+    load_config_with(root, home.as_deref(), overrides, &env_nonempty)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -144,6 +199,149 @@ fn text_call(content: &str) -> Option<String> {
     if cmd.is_empty() { None } else { Some(cmd.to_string()) }
 }
 
+fn anthropic_url(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    if base.ends_with("api.anthropic.com") {
+        format!("{base}/v1/messages")
+    } else {
+        format!("{base}/messages")
+    }
+}
+
+fn push_anthropic_user_block(out: &mut Vec<Value>, block: Value) {
+    if let Some(last) = out.last_mut() {
+        if last["role"].as_str() == Some("user") {
+            if let Some(arr) = last["content"].as_array_mut() {
+                arr.push(block);
+                return;
+            }
+        }
+    }
+    out.push(json!({"role": "user", "content": [block]}));
+}
+
+/// Translate OpenAI-style conversation history into an Anthropic Messages API payload.
+fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value]) -> Value {
+    let mut systems = vec![];
+    let mut converted = vec![];
+    for m in msgs {
+        match m["role"].as_str().unwrap_or("") {
+            "system" => {
+                let text = m["content"].as_str().unwrap_or("").trim();
+                if !text.is_empty() {
+                    systems.push(text.to_string());
+                }
+            }
+            "user" => {
+                let text = m["content"].as_str().unwrap_or("");
+                push_anthropic_user_block(&mut converted, json!({"type": "text", "text": text}));
+            }
+            "tool" => {
+                let id = m["tool_call_id"].as_str().unwrap_or("");
+                let content = m["content"].as_str().unwrap_or("");
+                push_anthropic_user_block(
+                    &mut converted,
+                    json!({"type": "tool_result", "tool_use_id": id, "content": content}),
+                );
+            }
+            "assistant" => {
+                let mut blocks = vec![];
+                let text = m["content"].as_str().unwrap_or("");
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+                if let Some(calls) = m["tool_calls"].as_array() {
+                    for tc in calls {
+                        let f = &tc["function"];
+                        let input = match &f["arguments"] {
+                            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+                            v if v.is_object() => v.clone(),
+                            _ => json!({}),
+                        };
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc["id"],
+                            "name": f["name"],
+                            "input": input
+                        }));
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({"type": "text", "text": " "}));
+                }
+                converted.push(json!({"role": "assistant", "content": blocks}));
+            }
+            _ => {}
+        }
+    }
+    let mut body = json!({
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": converted,
+        "tools": [{
+            "name": "bash",
+            "description": "Run a bash command. Returns stdout and stderr.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                },
+                "required": ["command"]
+            }
+        }]
+    });
+    if !systems.is_empty() {
+        body["system"] = json!(systems.join("\n\n"));
+    }
+    body
+}
+
+/// Normalize an Anthropic Messages API response into the OpenAI chat completion shape used internally.
+fn anthropic_to_openai_resp(resp: &Value) -> Value {
+    let finish = match resp["stop_reason"].as_str().unwrap_or("") {
+        "max_tokens" => "length",
+        "tool_use" => "tool_calls",
+        _ => "stop",
+    };
+    let mut texts = vec![];
+    let mut tool_calls = vec![];
+    if let Some(blocks) = resp["content"].as_array() {
+        for b in blocks {
+            match b["type"].as_str().unwrap_or("") {
+                "text" => {
+                    if let Some(t) = b["text"].as_str() {
+                        texts.push(t);
+                    }
+                }
+                "tool_use" => {
+                    let args = serde_json::to_string(&b["input"]).unwrap_or_else(|_| "{}".into());
+                    tool_calls.push(json!({
+                        "id": b["id"],
+                        "type": "function",
+                        "function": {"name": b["name"], "arguments": args}
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut message = json!({"role": "assistant", "content": texts.join("")});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = json!(tool_calls);
+    }
+    let u = &resp["usage"];
+    let pi = u["input_tokens"].as_u64().unwrap_or(0)
+        + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+        + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let po = u["output_tokens"].as_u64().unwrap_or(0);
+    json!({
+        "choices": [{"finish_reason": finish, "message": message}],
+        "usage": {"prompt_tokens": pi, "completion_tokens": po}
+    })
+}
+
 struct Agent {
     dir: PathBuf,
     cfg: Value,
@@ -158,6 +356,7 @@ struct Agent {
     start: Instant,
     bg: u64,
     quiet: bool,
+    retry_base_ms: u64,
 }
 
 impl Agent {
@@ -301,22 +500,32 @@ impl Agent {
     }
 
     fn call_model(&mut self) -> Result<Value, String> {
-        let body = json!({
-            "model": self.cfg["model"],
-            "messages": self.msgs,
-            "max_tokens": self.cfg["max_output_tokens"],
-            "tools": [{"type": "function", "function": {
-                "name": "bash",
-                "description": "Run a bash command. Returns stdout and stderr.",
-                "parameters": {"type": "object", "properties": {
-                    "command": {"type": "string"},
-                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
-                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
-                }, "required": ["command"]}
-            }}]
-        });
-        let url = format!("{}/chat/completions", self.cfg["api_base"].as_str().unwrap_or("").trim_end_matches('/'));
-        let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or("NIB_API_KEY")).unwrap_or_default();
+        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
+        let base = self.cfg["api_base"].as_str().unwrap_or("");
+        let (url, body) = if is_anthropic {
+            let model = self.cfg["model"].as_str().unwrap_or("");
+            let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(4096);
+            (anthropic_url(base), openai_to_anthropic_req(model, max_tok, &self.msgs))
+        } else {
+            (
+                format!("{}/chat/completions", base.trim_end_matches('/')),
+                json!({
+                    "model": self.cfg["model"],
+                    "messages": self.msgs,
+                    "max_tokens": self.cfg["max_output_tokens"],
+                    "tools": [{"type": "function", "function": {
+                        "name": "bash",
+                        "description": "Run a bash command. Returns stdout and stderr.",
+                        "parameters": {"type": "object", "properties": {
+                            "command": {"type": "string"},
+                            "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                            "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                        }, "required": ["command"]}
+                    }}]
+                }),
+            )
+        };
+        let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default();
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600)))
             .build();
@@ -331,15 +540,20 @@ impl Agent {
             }
             if attempt > 0 {
                 let s = if limited { (30 * 2u64.pow(attempt.min(4) as u32 - 1)).min(300) } else { 2u64.pow(attempt as u32) };
-                thread::sleep(Duration::from_secs(s));
+                thread::sleep(Duration::from_millis(s * self.retry_base_ms));
             }
             let mut req = agent.post(&url);
-            if !key.is_empty() {
+            if is_anthropic {
+                req = req.set("anthropic-version", "2023-06-01");
+                if !key.is_empty() {
+                    req = req.set("x-api-key", &key);
+                }
+            } else if !key.is_empty() {
                 req = req.set("Authorization", &format!("Bearer {key}"));
             }
             match req.send_json(&body) {
                 Ok(r) => match r.into_json::<Value>() {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => return Ok(if is_anthropic { anthropic_to_openai_resp(&v) } else { v }),
                     Err(e) => last = format!("bad response body: {e}"),
                 },
                 Err(ureq::Error::Status(code, r)) => {
@@ -437,7 +651,7 @@ impl Agent {
                 self.empties += 1;
                 self.event("empty_reply", json!({"n": self.empties}));
                 self.msgs.pop();
-                thread::sleep(Duration::from_secs(10 * self.empties));
+                thread::sleep(Duration::from_millis(10 * self.empties * self.retry_base_ms));
                 continue;
             }
             self.empties = 0;
@@ -616,13 +830,14 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
                 Ok(())
             });
         }
+        #[allow(clippy::zombie_processes)] // setsid() intentionally detaches; parent exits immediately.
         let ch = c.spawn().unwrap_or_else(|e| die(&format!("cannot start: {e}")));
         println!("{name} started, pid {}, folder {}", ch.id(), dir.display());
         return 0;
     }
     let cfg = load_config(root, &over);
     if cfg["model"].as_str().unwrap_or("").is_empty() {
-        die("no model set: put \"model\" in .nib/config.json or set NIB_MODEL");
+        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
     }
     let goal_text = match goal.strip_prefix('@') {
         Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
@@ -639,7 +854,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
             first.push_str("\n\n");
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
-        if cfg["shell"].as_array().map_or(true, |a| a.is_empty()) {
+        if cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
             first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
         } else {
             first.push_str(&format!("You are agent \"{name}\".\n\nGoal: {}", goal_text.trim()));
@@ -671,6 +886,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         start: Instant::now(),
         bg: 0,
         quiet: env::var("NIB_QUIET").is_ok(),
+        retry_base_ms: 1000,
     };
     a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&goal_text, 2000)}));
     a.run()
@@ -810,4 +1026,328 @@ fn main() {
         Some(_) => bin_dispatch(&root, "run", &args).unwrap_or_else(|| cmd_run(&root, &args)),
     };
     process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = env::temp_dir().join(format!("nib-test-{tag}-{}-{}", process::id(), now_ms()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn spawn_mock_http(responses: Vec<(u16, Value)>) -> (String, std::sync::mpsc::Receiver<(String, Value, String)>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    headers.push_str(&line);
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let req_json: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let _ = tx.send((req_line.trim().to_string(), req_json, headers));
+                let payload = body.to_string();
+                let reason = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}/v1"), rx, handle)
+    }
+
+    #[test]
+    fn test_truncate_ascii_and_utf8() {
+        assert_eq!(truncate("hello", 10), "hello");
+        let s = "αβγδεζηθικλμνξοπ";
+        let out = truncate(s, 8);
+        assert!(out.contains("bytes cut by nib"));
+        assert!(out.starts_with("αβ"));
+        assert!(out.ends_with("οπ"));
+    }
+
+    #[test]
+    fn test_text_call_recovery() {
+        let raw = "<tool_call><function=bash><parameter=command>echo ok\n</parameter></function></tool_call>";
+        assert_eq!(text_call(raw).as_deref(), Some("echo ok"));
+        assert_eq!(text_call("<parameter=command></parameter>"), None);
+        assert_eq!(text_call("plain response"), None);
+    }
+
+    #[test]
+    fn test_load_config_and_provider_autodetect() {
+        let tmp = TempDir::new("cfg");
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 42}"#).unwrap();
+
+        let cfg = load_config_with(&tmp.0, None, &[("model".into(), "claude-sonnet-4-5".into())], &|k| {
+            k == "ANTHROPIC_API_KEY"
+        });
+        assert_eq!(cfg["max_turns"], 42);
+        assert_eq!(cfg["api_base"], "https://api.anthropic.com/v1");
+        assert_eq!(cfg["api_key_env"], "ANTHROPIC_API_KEY");
+        assert_eq!(cfg["api_format"], "anthropic");
+
+        let cfg_or = load_config_with(&tmp.0, None, &[], &|k| k == "OPENROUTER_API_KEY");
+        assert_eq!(cfg_or["api_base"], "https://openrouter.ai/api/v1");
+        assert_eq!(cfg_or["api_key_env"], "OPENROUTER_API_KEY");
+        assert_eq!(cfg_or["api_format"], "openai");
+
+        let cfg_explicit = load_config_with(
+            &tmp.0,
+            None,
+            &[("api_base".into(), "http://127.0.0.1:8000/v1".into())],
+            &|k| k == "ANTHROPIC_API_KEY" || k == "NIB_API_KEY",
+        );
+        assert_eq!(cfg_explicit["api_base"], "http://127.0.0.1:8000/v1");
+        assert_eq!(cfg_explicit["api_key_env"], "NIB_API_KEY");
+        assert_eq!(cfg_explicit["api_format"], "openai");
+    }
+
+    #[test]
+    fn test_anthropic_translation() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys prompt"}),
+            json!({"role": "user", "content": "goal"}),
+            json!({
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "tc1", "content": "file.txt"}),
+            json!({"role": "user", "content": "inbox ping"}),
+        ];
+        let req = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs);
+        assert_eq!(req["system"], "sys prompt");
+        assert_eq!(req["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(req["messages"][2]["role"], "user");
+        assert_eq!(req["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(req["messages"][2]["content"][1]["type"], "text");
+        assert_eq!(req["tools"][0]["input_schema"]["required"][0], "command");
+
+        let resp = json!({
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "text", "text": "running"},
+                {"type": "tool_use", "id": "tu_9", "name": "bash", "input": {"command": "pwd"}}
+            ],
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 25}
+        });
+        let oai = anthropic_to_openai_resp(&resp);
+        assert_eq!(oai["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(oai["choices"][0]["message"]["content"], "running");
+        assert_eq!(oai["choices"][0]["message"]["tool_calls"][0]["id"], "tu_9");
+        assert_eq!(oai["usage"]["prompt_tokens"], 150);
+        assert_eq!(oai["usage"]["completion_tokens"], 25);
+
+        let max_tok_resp = json!({"stop_reason": "max_tokens", "content": [], "usage": {"input_tokens": 10, "output_tokens": 4096}});
+        assert_eq!(anthropic_to_openai_resp(&max_tok_resp)["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn test_write_scaffold_no_clobber() {
+        let tmp = TempDir::new("scaffold");
+        cmd_init(&tmp.0);
+        let run_path = tmp.0.join(".nib/bin/run");
+        assert!(run_path.is_file());
+        assert_ne!(fs::metadata(&run_path).unwrap().permissions().mode() & 0o111, 0);
+
+        fs::write(&run_path, "#!/bin/sh\n# custom\n").unwrap();
+        cmd_init(&tmp.0);
+        assert_eq!(fs::read_to_string(&run_path).unwrap(), "#!/bin/sh\n# custom\n");
+    }
+
+    #[test]
+    fn test_drain_inbox_and_reload_if_edited() {
+        let tmp = TempDir::new("inbox");
+        let dir = tmp.0.join("agent");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut agent = Agent {
+            dir: dir.clone(),
+            cfg: defaults(),
+            msgs: vec![json!({"role": "system", "content": "s"})],
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+        };
+        agent.save("running");
+
+        fs::write(dir.join("inbox/002.msg"), "second").unwrap();
+        fs::write(dir.join("inbox/001.msg"), "first").unwrap();
+        agent.drain_inbox();
+        assert_eq!(agent.msgs.len(), 3);
+        assert_eq!(agent.msgs[1]["content"], "first");
+        assert_eq!(agent.msgs[2]["content"], "second");
+        assert!(dir.join("inbox/delivered/001.msg").is_file());
+
+        fs::write(dir.join("transcript.json"), r#"[{"role":"user","content":"trimmed"}]"#).unwrap();
+        agent.reload_if_edited();
+        assert_eq!(agent.msgs.len(), 1);
+        assert_eq!(agent.msgs[0]["content"], "trimmed");
+
+        fs::write(dir.join("transcript.json"), "{not-json").unwrap();
+        agent.reload_if_edited();
+        assert_eq!(agent.msgs.len(), 2);
+        assert!(agent.msgs[1]["content"].as_str().unwrap().contains("not a valid JSON list"));
+    }
+
+    #[test]
+    fn test_agent_run_openai_retries_and_tool_loop() {
+        let tmp = TempDir::new("oai-run");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (429, json!({"error": "rate limit"})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "   "}}], "usage": {"prompt_tokens": 5, "completion_tokens": 0}})),
+            (200, json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "partial"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 10}})),
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo nib_ok\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "finished"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 4}})),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut agent = Agent {
+            dir: dir.clone(),
+            cfg,
+            msgs: vec![
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "run echo"}),
+            ],
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+        };
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+
+        let mut reqs = vec![];
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[0].0.starts_with("POST /v1/chat/completions"));
+        assert!(agent.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("nib_ok")));
+        assert_eq!(read_meta(&dir)["status"], "done");
+    }
+
+    #[test]
+    fn test_agent_run_anthropic_loop() {
+        let tmp = TempDir::new("anth-run");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "tu1", "name": "bash", "input": {"command": "printf anth_ok"}}],
+                "usage": {"input_tokens": 12, "output_tokens": 8}
+            })),
+            (200, json!({
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "all good"}],
+                "usage": {"input_tokens": 25, "output_tokens": 6}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("claude-sonnet-4-5");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("anthropic");
+        let mut agent = Agent {
+            dir: dir.clone(),
+            cfg,
+            msgs: vec![
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "go"}),
+            ],
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+        };
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+
+        let r1 = rx.recv().unwrap();
+        let r2 = rx.recv().unwrap();
+        assert!(r1.0.starts_with("POST /v1/messages"));
+        assert!(r1.2.to_ascii_lowercase().contains("anthropic-version: 2023-06-01"));
+        assert_eq!(r2.1["messages"][2]["content"][0]["type"], "tool_result");
+        assert!(r2.1["messages"][2]["content"][0]["content"].as_str().unwrap().contains("anth_ok"));
+        assert_eq!(read_meta(&dir)["status"], "done");
+    }
 }

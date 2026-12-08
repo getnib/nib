@@ -1,0 +1,12 @@
+# Changelog
+
+## v0.2.0
+
+- **Zero-config provider auto-detection:** automatically selects endpoint and wire format when `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, or `GEMINI_API_KEY` is exported alongside `NIB_MODEL`.
+- **Native Anthropic Messages API:** speaks `/v1/messages` (`x-api-key` + `anthropic-version: 2023-06-01`) out of the box, including tool calls, parallel `tool_result` merging, `max_tokens` continuation, and system prompt extraction.
+- **Test suite:** added unit and mock-HTTP integration tests covering config resolution, Anthropic/OpenAI loops, retries, inbox delivery, transcript editing, and scaffold preservation.
+- **Distribution:** added `install.sh`, cross-platform GitHub Release binaries (Linux/macOS x86_64 & arm64) with `SHA256SUMS.txt`, reproducible `bench/footprint.sh`, examples, and documentation site.
+
+## v0.1.0
+
+- Initial minimal Rust agent loop with single `bash` tool, editable `transcript.json`, live meter, editable `.nib/bin/` multi-agent scaffold, output-limit continuation, text tool-call recovery, and 429/empty-reply resilience.

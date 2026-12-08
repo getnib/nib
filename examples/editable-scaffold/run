@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in .nib/bin/run replacement that logs every agent launch and enforces
+# a default turn/cost cap unless the caller overrides it.
+set -eu
+
+mkdir -p "$NIB_ROOT/.nib"
+printf '%s\tpid=%s\tcaller=%s\targs=%s\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" "${NIB_AGENT:-user}" "$*" \
+  >> "$NIB_ROOT/.nib/spawn.log"
+
+exec "$NIB_BIN" _run "$@" max_turns=80 max_cost_usd=2.0
