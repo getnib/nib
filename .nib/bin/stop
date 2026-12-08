@@ -1,0 +1,4 @@
+#!/bin/sh
+# nib scaffold: stop an agent. Kernel handles pid + status; edit to add
+# draining or a graceful handoff before the kill.
+exec "$NIB_BIN" _stop "$@"

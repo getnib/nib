@@ -1,6 +1,7 @@
 // nib: a minimal agent loop. One tool (bash), a transcript the model can edit,
 // a meter line after every turn. State lives in ./.nib/.
 use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,7 +31,10 @@ const HELP: &str = "nib - a minimal agent loop
 
 Settings: .nib/config.json (then ~/.config/nib/config.json, then NIB_MODEL,
 NIB_API_BASE). Instructions: AGENTS.md next to .nib/ is prepended to the goal.
-State: .nib/agents/NAME/{transcript.json,events.jsonl,meta.json,inbox/,out/}";
+State: .nib/agents/NAME/{transcript.json,events.jsonl,meta.json,inbox/,out/}
+Scaffold: run/msg/ls/tail/stop are editable scripts in .nib/bin/ (nib init
+writes them); edit them to change how agents start, message and stop. The
+agent loop is the kernel, reached as nib _run and called via $NIB_BIN.";
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -467,6 +471,67 @@ fn agent_names(root: &Path) -> Vec<String> {
     v
 }
 
+// The scaffold: the multi-agent layer lives as editable scripts in .nib/bin/,
+// so an agent can read and rewrite how it starts, messages and stops peers.
+// The irreducible agent loop stays in the binary, reached as `nib _run` etc.;
+// scripts call it through $NIB_BIN. A script is only a default: edit freely.
+const SCAFFOLD: &[(&str, &str)] = &[
+    (
+        "run",
+        "#!/bin/sh\n# nib scaffold: start an agent; -d detaches, -n NAME names it.\n# The agent loop is the kernel: \"$NIB_BIN\" _run. Edit this to change how\n# peers are spawned (resources, wrappers, bookkeeping) without touching it.\nexec \"$NIB_BIN\" _run \"$@\"\n",
+    ),
+    (
+        "msg",
+        "#!/bin/sh\n# nib scaffold: deliver a message to an agent's inbox by atomic rename.\n# usage: msg <NAME|all> <text...>   Edit to change routing or framing.\nset -e\nto=$1; shift\nfrom=${NIB_AGENT:-user}\ntext=\"[message from $from] $*\"\ndeliver() {\n  d=\"$NIB_ROOT/.nib/agents/$1/inbox\"\n  [ -d \"$d\" ] || { echo \"nib: no agent $1\" >&2; return; }\n  stem=\"$(date +%s%N)-$$\"\n  printf '%s' \"$text\" > \"$d/$stem.tmp\" && mv \"$d/$stem.tmp\" \"$d/$stem.msg\" && echo \"sent to $1\"\n}\nif [ \"$to\" = all ]; then\n  for a in \"$NIB_ROOT\"/.nib/agents/*/; do\n    n=$(basename \"$a\"); [ \"$n\" = \"$from\" ] || deliver \"$n\"\n  done\nelse\n  deliver \"$to\"\nfi\n",
+    ),
+    (
+        "tail",
+        "#!/bin/sh\n# nib scaffold: last N events of an agent (default 10). Edit freely.\nn=${2:-10}\ntail -n \"$n\" \"$NIB_ROOT/.nib/agents/$1/events.jsonl\"\n",
+    ),
+    (
+        "ls",
+        "#!/bin/sh\n# nib scaffold: list agents. Delegates formatting to the kernel; edit to\n# change columns or add your own status rollup.\nexec \"$NIB_BIN\" _ls \"$@\"\n",
+    ),
+    (
+        "stop",
+        "#!/bin/sh\n# nib scaffold: stop an agent. Kernel handles pid + status; edit to add\n# draining or a graceful handoff before the kill.\nexec \"$NIB_BIN\" _stop \"$@\"\n",
+    ),
+];
+
+fn write_scaffold(root: &Path) {
+    let bin = root.join(".nib/bin");
+    if fs::create_dir_all(&bin).is_err() {
+        return;
+    }
+    for (name, body) in SCAFFOLD {
+        let p = bin.join(name);
+        if p.exists() {
+            continue; // never clobber an agent's edits
+        }
+        if fs::write(&p, body).is_ok() {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// If .nib/bin/<cmd> is an executable file, run it instead of the built-in and
+/// return its exit code. $NIB_BIN points at the real binary so the script can
+/// call the kernel (_run, _ls, ...). None means fall back to the built-in.
+fn bin_dispatch(root: &Path, cmd: &str, args: &[String]) -> Option<i32> {
+    let script = root.join(".nib/bin").join(cmd);
+    let meta = fs::metadata(&script).ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
+    let mut c = Command::new(&script);
+    c.args(args).env("NIB_BIN", &exe).env("NIB_ROOT", root);
+    if let Some(bindir) = exe.parent() {
+        c.env("PATH", format!("{}:{}", bindir.display(), env::var("PATH").unwrap_or_default()));
+    }
+    Some(c.status().ok()?.code().unwrap_or(1))
+}
+
 fn cmd_init(root: &Path) {
     let d = root.join(".nib");
     fs::create_dir_all(d.join("agents")).unwrap_or_else(|e| die(&format!("cannot create .nib: {e}")));
@@ -474,6 +539,7 @@ fn cmd_init(root: &Path) {
     if !c.exists() {
         let _ = fs::write(&c, serde_json::to_string_pretty(&defaults()).unwrap());
     }
+    write_scaffold(root);
     println!("{}", d.display());
 }
 
@@ -509,7 +575,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
         let log = fs::File::create(dir.join("run.log")).unwrap_or_else(|e| die(&format!("{e}")));
         let mut c = Command::new(exe);
-        c.arg("run").arg("-n").arg(&name).arg(&goal);
+        c.arg("_run").arg("-n").arg(&name).arg(&goal);
         for (k, v) in &over {
             c.arg(format!("{k}={v}"));
         }
@@ -664,24 +730,53 @@ fn main() {
             cmd_init(&root);
             0
         }
-        Some("run") => cmd_run(&root, &args[1..]),
-        Some("ls") => {
+        // Reserved kernel commands: always built-in, never dispatched to
+        // .nib/bin/, so scaffold scripts can call back without recursing.
+        Some("_run") => cmd_run(&root, &args[1..]),
+        Some("_ls") => {
             cmd_ls(&root);
             0
         }
-        Some("msg") => {
+        Some("_msg") => {
             cmd_msg(&root, &args[1..]);
             0
         }
-        Some("tail") => {
+        Some("_tail") => {
             cmd_tail(&root, &args[1..]);
             0
         }
-        Some("stop") => {
+        Some("_stop") => {
             cmd_stop(&root, &args[1..]);
             0
         }
-        Some(_) => cmd_run(&root, &args),
+        // Scaffold commands: run .nib/bin/<cmd> if present, else the built-in.
+        Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) => {
+            if let Some(code) = bin_dispatch(&root, c, &args[1..]) {
+                code
+            } else {
+                match c {
+                    "run" => cmd_run(&root, &args[1..]),
+                    "ls" => {
+                        cmd_ls(&root);
+                        0
+                    }
+                    "msg" => {
+                        cmd_msg(&root, &args[1..]);
+                        0
+                    }
+                    "tail" => {
+                        cmd_tail(&root, &args[1..]);
+                        0
+                    }
+                    _ => {
+                        cmd_stop(&root, &args[1..]);
+                        0
+                    }
+                }
+            }
+        }
+        // Bare goal: `nib "<goal>"` -> the run scaffold, then built-in run.
+        Some(_) => bin_dispatch(&root, "run", &args).unwrap_or_else(|| cmd_run(&root, &args)),
     };
     process::exit(code);
 }
