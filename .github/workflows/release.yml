@@ -83,7 +83,8 @@ jobs:
 
   publish-macos:
     needs: publish-linux
-    runs-on: macos-15
+    runs-on: macos-15-intel
+    timeout-minutes: 15
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
