@@ -8,16 +8,18 @@
 <p align="center">
   <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
   <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
-  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C030%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C049%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
   <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.26%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
 
 <p align="center">
   <a href="https://getnib.github.io/nib/">Website</a> ·
+  <a href="https://getnib.github.io/nib/trace.html">Interactive Trace</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#the-editable-scaffold">Editable Scaffold</a> ·
+  <a href="#drop-in-nibbin-recipes">Recipes</a> ·
   <a href="examples/providers/README.md">Providers</a> ·
   <a href="bench/footprint.sh">Benchmark</a>
 </p>
@@ -28,7 +30,7 @@
 
 [FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
 
-**`nib` delivers the core thesis in 1 Rust file (`1,030` lines of implementation, `3` crates, `2.26 MB` binary, `2.47 ms` cold start)** — and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.
+**`nib` delivers the core thesis in 1 Rust file (`1,049` lines of implementation, `3` crates, `2.26 MB` binary, `2.57 ms` cold start)** — and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.
 
 <p align="center">
   <img src="assets/demo.svg" alt="nib launching detached workers, editing transcript.json, and finishing with a live cost meter" width="880">
@@ -36,11 +38,11 @@
 
 ## Why `nib`?
 
-| | `nib` (`v0.2.0`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.1`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
 | --- | --- | --- | --- |
-| **Source footprint** | **1 Rust file** (`1,030` core LOC) | 329 files (`Python` + desktop + web) | 50–500+ files |
+| **Source footprint** | **1 Rust file** (`1,049` core LOC) | 329 files (`Python` + desktop + web) | 50–500+ files |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, `libc`) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
-| **Binary / Cold start** | **`2.26 MB` · `2.47 ms` · `2.31 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Binary / Cold start** | **`2.26 MB` · `2.57 ms` · `2.31 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10–30 rigid built-in tools |
 | **Context compaction** | **Model edits `transcript.json` directly** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
 | **Multi-agent swarms** | **Native + self-editable `.nib/bin/`** | Single agent loop | Hardcoded orchestrator |
@@ -168,8 +170,20 @@ Precedence: CLI `key=value` > `.nib/config.json` > `~/.config/nib/config.json` >
 | `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
 | `request_timeout_s` | `600` | HTTP request timeout in seconds |
 
+## Drop-In `.nib/bin/` Recipes
+
+Copy any recipe into `.nib/bin/` and make it executable — **zero Rust recompilation required**:
+
+- [`recipes/git-worktree/`](recipes/git-worktree/README.md) — automatically isolate each named worker into its own git worktree & branch on spawn
+- [`recipes/docker-per-agent/`](recipes/docker-per-agent/README.md) — wrap every spawned worker's `bash` tool inside a dedicated Docker container
+- [`recipes/swarm-board/`](recipes/swarm-board/README.md) — replace `nib ls` with a status board showing each worker's goal, turn, tokens, cost, and PID
+- [`recipes/autoresearch-loop/`](recipes/autoresearch-loop/README.md) — keep/discard iterative research loop driven directly by `nib run`
+
+Browse all patterns in [`recipes/README.md`](recipes/README.md).
+
 ## Examples
 
+- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)) — deterministic test-harness run on `nib 0.2.1` (zero API key) cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes) via synchronous `transcript_edited`
 - [Self-compacting transcript](examples/self-compacting/README.md) — let the model prune its own `transcript.json`
 - [Multi-agent swarm](examples/multi-agent-swarm/README.md) — detached peers, atomic inbox messaging, shared transcripts
 - [Editable `.nib/bin/run` scaffold](examples/editable-scaffold/README.md) — inject spawn logging & caps without touching Rust

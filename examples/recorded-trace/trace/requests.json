@@ -1,0 +1,27 @@
+[
+  {
+    "turn_req": 1,
+    "messages_count": 2,
+    "payload_bytes": 1681
+  },
+  {
+    "turn_req": 2,
+    "messages_count": 4,
+    "payload_bytes": 3439
+  },
+  {
+    "turn_req": 3,
+    "messages_count": 6,
+    "payload_bytes": 25230
+  },
+  {
+    "turn_req": 4,
+    "messages_count": 4,
+    "payload_bytes": 2277
+  },
+  {
+    "turn_req": 5,
+    "messages_count": 6,
+    "payload_bytes": 4069
+  }
+]

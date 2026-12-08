@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nib — Deterministic Test-Harness Trace (Zero API Key)</title>
+  <meta name="description" content="Interactive walkthrough of nib 0.2.1 editing its own transcript.json mid-turn via bash, cutting HTTP payload bytes by 91.0% (25,230 to 2,277 bytes). Reproducible locally with zero API keys.">
+  <meta property="og:title" content="nib — Self-Compacting Trace Viewer">
+  <meta property="og:description" content="Turn-by-turn walkthrough from examples/recorded-trace/reproduce.py on nib 0.2.1: synchronous transcript_edited (7 -> 3 messages, -91.0% HTTP payload).">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://getnib.github.io/nib/trace.html">
+  <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@0xcindersec">
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #121824;
+      --border: #232e42;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #ff9f43;
+      --blue: #38bdf8;
+      --green: #4ade80;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #151e30 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 36px 20px 80px; }
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 36px; flex-wrap: wrap; gap: 14px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 22px; text-decoration: none; color: var(--text); }
+    .nav { display: flex; gap: 18px; align-items: center; font-size: 14px; flex-wrap: wrap; }
+    .nav a { color: var(--muted); text-decoration: none; }
+    .nav a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--accent); color: #0b0e14; font-weight: 700;
+      padding: 8px 15px; border-radius: 10px; text-decoration: none; font-size: 14px;
+    }
+    .badge {
+      display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.04em;
+      text-transform: uppercase; color: var(--blue); background: #0f2136;
+      border: 1px solid #1e3a5f; border-radius: 999px; padding: 4px 12px; margin-bottom: 14px;
+    }
+    h1 { font-size: clamp(28px, 4.4vw, 42px); line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 12px; }
+    .lead { font-size: 17px; color: var(--muted); max-width: 780px; margin: 0 0 22px; }
+    .notice {
+      background: #101928; border: 1px solid #263650; border-left: 4px solid var(--blue);
+      border-radius: 10px; padding: 14px 18px; font-size: 14px; color: var(--muted); margin-bottom: 28px;
+    }
+    .notice strong { color: var(--text); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 14px; margin: 26px 0 34px;
+    }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .stat-num { font-size: 26px; font-weight: 800; color: var(--accent); line-height: 1.15; }
+    .stat-num.green { color: var(--green); }
+    .stat-num.blue { color: var(--blue); }
+    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 6px; }
+    .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px; margin-bottom: 26px;
+    }
+    .panel h2 { margin: 0 0 14px; font-size: 18px; }
+    .bar-row { display: grid; grid-template-columns: 115px 1fr 140px; align-items: center; gap: 12px; margin: 10px 0; font-size: 13px; }
+    @media (max-width: 640px) { .bar-row { grid-template-columns: 80px 1fr 110px; } }
+    .bar-track { height: 22px; background: #090c11; border: 1px solid #1d2638; border-radius: 7px; overflow: hidden; }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #ff9f43); border-radius: 6px; }
+    .bar-fill.peak { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+    .bar-fill.pruned { background: linear-gradient(90deg, #22c55e, #4ade80); }
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+    .tab-btn {
+      background: #101521; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 9px; padding: 7px 14px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .tab-btn.active { background: #1a2334; color: var(--accent); border-color: var(--accent); }
+    .turn-card {
+      background: #0f1420; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px 18px; margin-bottom: 14px;
+    }
+    .turn-card.edited { border-color: var(--green); box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.2); }
+    .turn-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+    .pill {
+      display: inline-block; font-size: 11.5px; font-weight: 700; padding: 2px 9px;
+      border-radius: 999px; background: #1d2638; color: var(--text);
+    }
+    .pill.green { background: #0f2e1d; color: var(--green); border: 1px solid #1e5b37; }
+    .pill.amber { background: #2d1e0d; color: var(--accent); border: 1px solid #5c3a14; }
+    .meta-line { font-size: 12.5px; color: var(--muted); }
+    details { margin-top: 10px; }
+    summary { cursor: pointer; font-size: 13px; color: var(--blue); user-select: none; }
+    pre.code {
+      margin: 10px 0 0; padding: 14px; border-radius: 9px; background: #090c11;
+      border: 1px solid #1d2638; color: #cbd5e1; font-size: 12.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+    }
+    footer { margin-top: 52px; padding-top: 22px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    footer a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand mono" href="./">
+        <svg width="28" height="28" viewBox="0 0 112 112" aria-hidden="true">
+          <rect width="112" height="112" rx="24" fill="#151C28" stroke="#283448" stroke-width="3"/>
+          <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="#FF9F43"/>
+          <line x1="56" y1="18" x2="56" y2="56" stroke="#0B0E14" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="56" cy="60" r="6" fill="#0B0E14"/>
+        </svg>
+        nib
+      </a>
+      <nav class="nav">
+        <a href="./">Overview</a>
+        <a href="https://github.com/getnib/nib/tree/main/recipes">Recipes</a>
+        <a href="https://github.com/getnib/nib/tree/main/examples/recorded-trace">Reproduce</a>
+        <a class="btn" href="https://github.com/getnib/nib">★ Star on GitHub</a>
+      </nav>
+    </header>
+
+    <div class="badge mono">Deterministic Test-Harness Trace · Zero API Key · nib 0.2.1</div>
+    <h1>Self-Compacting Context in One Turn</h1>
+    <p class="lead">
+      Captured by running the real <code>nib 0.2.1</code> binary against a local mock OpenAI server
+      (<code>examples/recorded-trace/reproduce.py</code>). In Turn 3, the agent prunes a noisy 25 KB build log
+      directly from <code>.nib/agents/main/transcript.json</code> via <code>bash</code>, shrinking Turn 4's
+      outbound HTTP request by <strong>91.0%</strong> before fixing the bug.
+    </p>
+
+    <div class="notice">
+      <strong>Scope note:</strong> All bash executions, files, events, and HTTP payload byte counts below are real outputs from
+      <code>nib 0.2.1</code> executed inside <code>reproduce.py</code> against a deterministic <code>127.0.0.1</code> harness
+      (zero live LLM API key required). Run <code>python3 examples/recorded-trace/reproduce.py</code> in the repo to verify every byte locally.
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="stat-num green mono">7 → 3 msgs</div><div class="stat-lbl">synchronous <code>transcript_edited</code> in Turn 3</div></div>
+      <div class="stat"><div class="stat-num green mono">-91.0%</div><div class="stat-lbl">HTTP payload: 25,230 → 2,277 bytes</div></div>
+      <div class="stat"><div class="stat-num blue mono">5 / 5 OK</div><div class="stat-lbl">unit tests verified in Turn 4 (0.001s)</div></div>
+      <div class="stat"><div class="stat-num mono">$0.0309</div><div class="stat-lbl">simulated meter across 5 turns ($0 live spend)</div></div>
+    </div>
+
+    <div class="panel">
+      <h2>Outbound HTTP Request Size per Model Turn (<code>requests.json</code>)</h2>
+      <div id="payloadBars"></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="showTab('timeline', this)">Turn Timeline (events.jsonl)</button>
+      <button class="tab-btn" onclick="showTab('transcript', this)">Final transcript.json (Pruned)</button>
+      <button class="tab-btn" onclick="showTab('meta', this)">Final meta.json &amp; Repro Command</button>
+    </div>
+
+    <div id="view-timeline"></div>
+    <div id="view-transcript" style="display:none;"></div>
+    <div id="view-meta" style="display:none;"></div>
+
+    <footer>
+      <span>Deterministic harness trace on nib 0.2.1 · MIT License</span>
+      <span><a href="https://github.com/getnib/nib/blob/main/examples/recorded-trace/reproduce.py">examples/recorded-trace/reproduce.py</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const REQUESTS = [
+      {"turn_req": 1, "messages_count": 2, "payload_bytes": 1681},
+      {"turn_req": 2, "messages_count": 4, "payload_bytes": 3439},
+      {"turn_req": 3, "messages_count": 6, "payload_bytes": 25230},
+      {"turn_req": 4, "messages_count": 4, "payload_bytes": 2277},
+      {"turn_req": 5, "messages_count": 6, "payload_bytes": 4069}
+    ];
+
+    const EVENTS = [
+      {"goal":"Run python3 -m unittest, read build.log, prune noisy output from transcript.json, fix semver.py, and verify all 5 tests pass.","kind":"start","model":"deterministic-harness","t":1796750515275,"turn":0},
+      {"calls":1,"content":"Running tests first to see what fails.","in":420,"kind":"assistant","out":48,"t":1796750515278,"turn":1},
+      {"bytes":1400,"command":"python3 -m unittest -v","kind":"tool","ms":215,"t":1796750516388,"turn":1},
+      {"calls":1,"content":"Checking build.log for environment notes.","in":859,"kind":"assistant","out":48,"t":1796750517087,"turn":2},
+      {"bytes":21156,"command":"cat build.log","kind":"tool","ms":35,"t":1796750518863,"turn":2},
+      {"calls":1,"content":"Pruned noisy build.log from transcript.json before patching.","in":6307,"kind":"assistant","out":48,"t":1796750519902,"turn":3},
+      {"bytes":23,"command":"python3 -c 'import json,pathlib; p=pathlib.Path(\".nib/agents/main/transcript.json\"); d=json.loads(p.read_text()); pruned=[d[0], d[1], d[-1]]; p.write_text(json.dumps(pruned, indent=2)); print(f\"pruned {len(d)} -> {len(pruned)} messages\")'","kind":"tool","ms":1187,"t":1796750522637,"turn":3},
+      {"after":3,"before":7,"kind":"transcript_edited","t":1796750522637,"turn":3},
+      {"calls":1,"content":"Applying SemVer prerelease fixes and re-running tests.","in":569,"kind":"assistant","out":48,"t":1796750524677,"turn":4},
+      {"bytes":486,"command":"cat <<'EOF' > semver.py\ndef parse(version: str):\n    core, *pre = version.lstrip(\"v\").split(\"-\", 1)\n    parts = [int(x) for x in core.split(\".\")]\n    while len(parts) < 3:\n        parts.append(0)\n    pre_parts = pre[0].split(\".\") if pre else []\n    return tuple(parts[:3]), pre_parts\n\n\ndef _key(part: str):\n    return (0, int(part)) if part.isdigit() else (1, part)\n\n\ndef compare(a: str, b: str) -> int:\n    (ma, mi_a, pa), pre_a = parse(a)\n    (mb, mi_b, pb), pre_b = parse(b)\n    if (ma, mi_a, pa) != (mb, mi_b, pb):\n        return -1 if (ma, mi_a, pa) < (mb, mi_b, pb) else 1\n    if pre_a == pre_b:\n        return 0\n    if not pre_a:\n        return 1\n    if not pre_b:\n        return -1\n    for x, y in zip(pre_a, pre_b):\n        kx, ky = _key(x), _key(y)\n        if kx != ky:\n            return -1 if kx < ky else 1\n    return -1 if len(pre_a) < len(pre_b) else 1\nEOF\npython3 -m unittest -v","kind":"tool","ms":2423,"t":1796750528763,"turn":4},
+      {"calls":0,"content":"Fixed both prerelease ordering bugs in semver.py (prerelease < release and numeric segment comparison), pruned build.log from transcript.json, and verified all 5 unit tests pass.","in":1017,"kind":"assistant","out":36,"t":1796750529881,"turn":5},
+      {"kind":"stop","reason":"done","t":1796750529881,"turn":5}
+    ];
+
+    const META = {"cost_usd":0.030935999999999998,"ctx":1053,"elapsed_s":14,"model":"deterministic-harness","pid":2062281,"status":"done","tok_in":9172,"tok_out":228,"turn":5,"updated_ms":1796750530248};
+
+    const TRANSCRIPT = [
+      {
+        "content": "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal as fast and as cheaply as you can.\n\nTool: bash(command, timeout_s?, background?). background=true returns at once with a pid and a log file.\n\nYour context is the file /workspace/demo/.nib/agents/main/transcript.json. nib rewrites it after every turn. You may edit it to drop or shorten anything; if it changed, your version is what gets sent next.\n\nAfter each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Other agents and the user can send you messages; they arrive as user messages. `nib --help` lists the commands for starting and messaging other agents. Everything nib stores is under /workspace/demo/.nib.\n\nWhen the goal is reached, reply without calling a tool. That reply ends the run, so say what was produced and where.",
+        "role": "system"
+      },
+      {
+        "content": "You are agent \"main\". Working directory: /workspace/demo\n\nGoal: Run python3 -m unittest, read build.log, prune noisy output from transcript.json, fix semver.py, and verify all 5 tests pass.",
+        "role": "user"
+      },
+      {
+        "content": "Pruned noisy build.log from transcript.json before patching.",
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"command\": \"python3 -c 'import json,pathlib; p=pathlib.Path(\\\".nib/agents/main/transcript.json\\\"); d=json.loads(p.read_text()); pruned=[d[0], d[1], d[-1]]; p.write_text(json.dumps(pruned, indent=2)); print(f\\\"pruned {len(d)} -> {len(pruned)} messages\\\")'\"}",
+              "name": "bash"
+            },
+            "id": "call_3",
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "content": "pruned 7 -> 3 messages\n\n[turn 3 | ctx 6.4k/128.0k | tok 7.6k in 144 out | $0.0249 | 7s]",
+        "role": "tool",
+        "tool_call_id": "call_3"
+      },
+      {
+        "content": "Applying SemVer prerelease fixes and re-running tests.",
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"command\": \"cat <<'EOF' > semver.py\\ndef parse(version: str):\\n    core, *pre = version.lstrip(\\\"v\\\").split(\\\"-\\\", 1)\\n    parts = [int(x) for x in core.split(\\\".\\\")]\\n    while len(parts) < 3:\\n        parts.append(0)\\n    pre_parts = pre[0].split(\\\".\\\") if pre else []\\n    return tuple(parts[:3]), pre_parts\\n\\n\\ndef _key(part: str):\\n    return (0, int(part)) if part.isdigit() else (1, part)\\n\\n\\ndef compare(a: str, b: str) -> int:\\n    (ma, mi_a, pa), pre_a = parse(a)\\n    (mb, mi_b, pb), pre_b = parse(b)\\n    if (ma, mi_a, pa) != (mb, mi_b, pb):\\n        return -1 if (ma, mi_a, pa) < (mb, mi_b, pb) else 1\\n    if pre_a == pre_b:\\n        return 0\\n    if not pre_a:\\n        return 1\\n    if not pre_b:\\n        return -1\\n    for x, y in zip(pre_a, pre_b):\\n        kx, ky = _key(x), _key(y)\\n        if kx != ky:\\n            return -1 if kx < ky else 1\\n    return -1 if len(pre_a) < len(pre_b) else 1\\nEOF\\npython3 -m unittest -v\"}",
+              "name": "bash"
+            },
+            "id": "call_4",
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "content": "test_basic_order (test_semver.TestSemver.test_basic_order) ... ok\ntest_equality (test_semver.TestSemver.test_equality) ... ok\ntest_mixed_prerelease (test_semver.TestSemver.test_mixed_prerelease) ... ok\ntest_numeric_prerelease_order (test_semver.TestSemver.test_numeric_prerelease_order) ... ok\ntest_prerelease_before_release (test_semver.TestSemver.test_prerelease_before_release) ... ok\n\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nOK\n\n[turn 4 | ctx 617/128.0k | tok 8.2k in 192 out | $0.0273 | 13s]",
+        "role": "tool",
+        "tool_call_id": "call_4"
+      },
+      {
+        "content": "Fixed both prerelease ordering bugs in semver.py (prerelease < release and numeric segment comparison), pruned build.log from transcript.json, and verified all 5 unit tests pass.",
+        "role": "assistant"
+      }
+    ];
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+
+    function renderBars() {
+      const maxBytes = Math.max(...REQUESTS.map(r => r.payload_bytes));
+      const html = REQUESTS.map(r => {
+        const pct = Math.max(4, Math.round((r.payload_bytes / maxBytes) * 100));
+        const cls = r.turn_req === 3 ? 'peak' : (r.turn_req === 4 ? 'pruned' : '');
+        const tag = r.turn_req === 3 ? ' (peak)' : (r.turn_req === 4 ? ' (-91.0%)' : '');
+        return `
+          <div class="bar-row">
+            <span class="mono">Turn ${r.turn_req} (${r.messages_count}m)</span>
+            <div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
+            <span class="mono" style="text-align:right;">${r.payload_bytes.toLocaleString()} B${tag}</span>
+          </div>`;
+      }).join('');
+      document.getElementById('payloadBars').innerHTML = html;
+    }
+
+    function renderTimeline() {
+      const turns = new Map();
+      for (const ev of EVENTS) {
+        const key = ev.turn;
+        if (!turns.has(key)) turns.set(key, []);
+        turns.get(key).push(ev);
+      }
+      const cards = [];
+      for (const [turn, list] of turns.entries()) {
+        const req = REQUESTS.find(r => r.turn_req === turn);
+        const edited = list.find(e => e.kind === 'transcript_edited');
+        const assist = list.find(e => e.kind === 'assistant');
+        const tool = list.find(e => e.kind === 'tool');
+        const start = list.find(e => e.kind === 'start');
+        const stop = list.find(e => e.kind === 'stop');
+
+        const badges = [];
+        if (req) badges.push(`<span class="pill mono">${req.messages_count} msgs · ${req.payload_bytes.toLocaleString()} B req</span>`);
+        if (edited) badges.push(`<span class="pill green mono">transcript_edited: ${edited.before} → ${edited.after} msgs</span>`);
+        if (stop) badges.push(`<span class="pill green mono">stop: ${esc(stop.reason)}</span>`);
+        if (start) badges.push(`<span class="pill amber mono">model: ${esc(start.model)}</span>`);
+
+        let body = '';
+        if (start) body += `<p style="margin:6px 0 0;"><strong>Goal:</strong> ${esc(start.goal)}</p>`;
+        if (assist) body += `<p style="margin:8px 0 0;"><strong>Assistant:</strong> ${esc(assist.content)} <span class="meta-line mono">(${assist.in} in / ${assist.out} out)</span></p>`;
+        if (tool) {
+          body += `<details${turn === 3 || turn === 4 ? ' open' : ''}>
+            <summary class="mono">bash (${tool.ms} ms, ${tool.bytes.toLocaleString()} B stdout)</summary>
+            <pre class="code mono">${esc(tool.command)}</pre>
+          </details>`;
+        }
+
+        cards.push(`
+          <div class="turn-card ${edited ? 'edited' : ''}">
+            <div class="turn-head">
+              <strong class="mono">Turn ${turn}</strong>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">${badges.join('')}</div>
+            </div>
+            ${body}
+          </div>`);
+      }
+      document.getElementById('view-timeline').innerHTML = cards.join('');
+    }
+
+    function renderTranscript() {
+      const blocks = TRANSCRIPT.map((m, i) => `
+        <div class="turn-card">
+          <div class="turn-head">
+            <span class="pill mono">#${i} · ${esc(m.role)}</span>
+            ${m.tool_call_id ? `<span class="meta-line mono">${esc(m.tool_call_id)}</span>` : ''}
+          </div>
+          <pre class="code mono">${esc(JSON.stringify(m, null, 2))}</pre>
+        </div>`).join('');
+      document.getElementById('view-transcript').innerHTML = blocks;
+    }
+
+    function renderMeta() {
+      document.getElementById('view-meta').innerHTML = `
+        <div class="panel">
+          <h2>Final <code>meta.json</code></h2>
+          <pre class="code mono">${esc(JSON.stringify(META, null, 2))}</pre>
+          <h2 style="margin-top:20px;">Reproduce Locally (Zero API Key)</h2>
+          <pre class="code mono">git clone https://github.com/getnib/nib
+cd nib
+cargo build --release --locked
+NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py --out examples/recorded-trace/trace</pre>
+        </div>`;
+    }
+
+    function showTab(name, btn) {
+      for (const id of ['timeline', 'transcript', 'meta']) {
+        document.getElementById('view-' + id).style.display = id === name ? 'block' : 'none';
+      }
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    renderBars();
+    renderTimeline();
+    renderTranscript();
+    renderMeta();
+  </script>
+</body>
+</html>

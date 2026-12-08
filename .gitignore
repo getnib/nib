@@ -1,2 +1,4 @@
 target/
 .nib/
+__pycache__/
+*.pyc

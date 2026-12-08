@@ -1,0 +1,12 @@
+#!/bin/sh
+# nib recipe (.nib/bin/run): repeat an autonomous experiment loop across iterations.
+# Set NIB_ITERS (default 5) or pass normal nib args; stops early on exit != 0.
+set -eu
+
+iters="${NIB_ITERS:-5}"
+i=1
+while [ "$i" -le "$iters" ]; do
+  echo "=== nib loop iteration $i/$iters ==="
+  "$NIB_BIN" _run "$@"
+  i=$((i + 1))
+done

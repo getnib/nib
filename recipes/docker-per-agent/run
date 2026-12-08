@@ -1,0 +1,27 @@
+#!/bin/sh
+# nib recipe (.nib/bin/run): run each agent inside an isolated Docker container
+# mounting $NIB_ROOT at /work with networking disabled by default.
+set -eu
+
+name="main"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-n" ]; then
+    name="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+
+cid="nib-${name}-$$"
+image="${NIB_DOCKER_IMAGE:-ubuntu:24.04}"
+net="${NIB_DOCKER_NET:-none}"
+
+if ! docker inspect "$cid" >/dev/null 2>&1; then
+  docker run -d --rm --name "$cid" --network "$net" \
+    -v "$NIB_ROOT:/work" -w /work "$image" sleep "${NIB_DOCKER_TTL:-3600}" >/dev/null
+fi
+
+shell_cfg="[\"docker\",\"exec\",\"-i\",\"$cid\",\"bash\",\"-c\"]"
+exec "$NIB_BIN" _run "$@" "shell=$shell_cfg"

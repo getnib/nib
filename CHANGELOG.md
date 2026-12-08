@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.1
+
+- **Synchronous `transcript.json` self-editing fix:** save the in-flight `assistant` message before executing `bash` and reload any changes immediately after `bash` completes (preserving pairing with the current turn's `tool` result), so models compacting `transcript.json` inside a `bash` tool call take effect on the very next turn and emit `transcript_edited`.
+- **Drop-in `.nib/bin/` recipes:** added `recipes/` covering parallel git-worktree isolation (`recipes/git-worktree/`), per-agent `--network none` Docker sandboxes (`recipes/docker-per-agent/`), swarm spend/event boards (`recipes/swarm-board/`), and autonomous experiment loops (`recipes/autoresearch-loop/`).
+- **Reproducible trace harness & viewer:** added zero-API-key `examples/recorded-trace/reproduce.py` and interactive viewer at `docs/trace.html`.
+
 ## v0.2.0
 
 - **Zero-config provider auto-detection:** automatically selects endpoint and wire format when `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, or `GEMINI_API_KEY` is exported alongside `NIB_MODEL`.
