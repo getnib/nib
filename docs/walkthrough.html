@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inside nib: A 1,049-LOC Systems-Rust AI Agent Kernel</title>
+  <meta name="description" content="Line-by-line Rust systems walkthrough of nib v0.2.1: zero-SDK Anthropic/OpenAI translation, libc process-group timeouts, atomic self-editable transcript.json (-91% payload), and .nib/bin/ shell hooks in 3 crates and 2.26 MB.">
+  <meta property="og:title" content="Inside nib: A 1,049-LOC Systems-Rust AI Agent Kernel">
+  <meta property="og:description" content="How 1 Rust file and 3 crates (serde_json, ureq, libc) achieve a 2.57 ms cold start, -91.0% context compaction, and self-modifying multi-agent swarms.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://getnib.github.io/nib/walkthrough.html">
+  <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@0xcindersec">
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #121824;
+      --border: #232e42;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #ff9f43;
+      --blue: #38bdf8;
+      --green: #4ade80;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #151e30 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 36px 20px 80px; }
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 42px; flex-wrap: wrap; gap: 14px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 22px; text-decoration: none; color: var(--text); }
+    .nav { display: flex; gap: 18px; align-items: center; font-size: 14px; flex-wrap: wrap; }
+    .nav a { color: var(--muted); text-decoration: none; }
+    .nav a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--accent); color: #0b0e14; font-weight: 700;
+      padding: 8px 15px; border-radius: 10px; text-decoration: none; font-size: 14px;
+    }
+    .badge {
+      display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.04em;
+      text-transform: uppercase; color: var(--blue); background: #0f2136;
+      border: 1px solid #1e3a5f; border-radius: 999px; padding: 4px 12px; margin-bottom: 14px;
+    }
+    h1 { font-size: clamp(28px, 4.5vw, 44px); line-height: 1.15; letter-spacing: -0.025em; margin: 0 0 14px; }
+    .accent { color: var(--accent); }
+    .lead { font-size: 17.5px; color: var(--muted); max-width: 780px; margin: 0 0 26px; }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 14px; margin: 24px 0 36px;
+    }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .stat-num { font-size: 24px; font-weight: 800; color: var(--accent); line-height: 1.15; }
+    .stat-lbl { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+    article section {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 24px 26px; margin-bottom: 22px;
+    }
+    h2 { margin: 0 0 10px; font-size: 21px; color: var(--text); display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+    .loc { font-size: 12.5px; color: var(--blue); font-weight: 600; }
+    p { margin: 0 0 14px; color: #cbd5e1; font-size: 15px; }
+    p:last-child { margin-bottom: 0; }
+    code { color: #e2e8f0; background: #0d131d; padding: 1px 5px; border-radius: 5px; font-size: 0.9em; }
+    pre {
+      margin: 14px 0; padding: 16px; border-radius: 10px; background: #090c11;
+      border: 1px solid #1d2638; color: #cbd5e1; font-size: 12.8px; line-height: 1.5; overflow-x: auto;
+    }
+    .callout {
+      border-left: 3px solid var(--green); background: #0e1a18; padding: 12px 16px;
+      border-radius: 8px; margin-top: 14px; font-size: 14px; color: #cbd5e1;
+    }
+    a.ext { color: var(--blue); text-decoration: none; }
+    a.ext:hover { text-decoration: underline; }
+    footer { margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    footer a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand mono" href="./">
+        <svg width="28" height="28" viewBox="0 0 112 112" aria-hidden="true">
+          <rect width="112" height="112" rx="24" fill="#151C28" stroke="#283448" stroke-width="3"/>
+          <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="#FF9F43"/>
+          <line x1="56" y1="18" x2="56" y2="56" stroke="#0B0E14" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="56" cy="60" r="6" fill="#0B0E14"/>
+        </svg>
+        nib
+      </a>
+      <nav class="nav">
+        <a href="./">Overview</a>
+        <a href="./trace.html">Trace Viewer</a>
+        <a href="https://github.com/getnib/nib/tree/main/recipes">Recipes</a>
+        <a href="https://github.com/getnib/nib/blob/main/src/main.rs">src/main.rs</a>
+        <a href="https://github.com/getnib/nib/releases">Releases</a>
+        <a class="btn" href="https://github.com/getnib/nib">★ Star on GitHub</a>
+      </nav>
+    </header>
+
+    <div class="badge mono">Rust Walkthrough · v0.2.1</div>
+    <h1>Inside <span class="accent">nib</span>: 1,049 Lines of Agent Kernel</h1>
+    <p class="lead">
+      Most AI coding harnesses pull in async runtimes, provider SDK trees, and dozens of built-in tools.
+      <code>nib</code> tests the opposite design from <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a>:
+      keep the Rust kernel to one file (<code>src/main.rs</code>) and three direct crates
+      (<code>serde_json</code>, <code>ureq</code>, <code>libc</code>), expose only <code>bash</code>,
+      put the live conversation on disk as <code>transcript.json</code>, and push orchestration out to
+      self-editable POSIX scripts under <code>.nib/bin/</code>.
+    </p>
+
+    <div class="stats">
+      <div class="stat"><div class="stat-num mono">1,049 LOC</div><div class="stat-lbl">core Rust before #[cfg(test)]</div></div>
+      <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
+      <div class="stat"><div class="stat-num mono">2.26 MB</div><div class="stat-lbl">LTO + strip release binary</div></div>
+      <div class="stat"><div class="stat-num mono">2.57 ms</div><div class="stat-lbl">median cold start (2.31 MB RSS)</div></div>
+      <div class="stat"><div class="stat-num mono">-91.0%</div><div class="stat-lbl">Turn 4 payload via transcript edit</div></div>
+    </div>
+
+    <article>
+      <section>
+        <h2>1. Zero-SDK Dual-Wire Translation <span class="loc mono">src/main.rs:202–343</span></h2>
+        <p>
+          Instead of pulling in heavy async HTTP clients or official provider SDKs, <code>nib</code> uses
+          blocking <code>ureq</code> (<code>v2</code> with JSON support) and stores conversation state internally
+          in OpenAI chat-completion message shape. When configured for Anthropic (or auto-detected from
+          <code>ANTHROPIC_API_KEY</code> in <code>resolve_provider</code>), <code>openai_to_anthropic_req</code>
+          normalizes the request payload in ~75 lines.
+        </p>
+        <p>
+          One subtle invariant in Anthropic's Messages API is strict alternation of <code>user</code> and
+          <code>assistant</code> turns: consecutive <code>user</code> prompts and <code>tool_result</code> blocks
+          must coalesce into one <code>user</code> content array. <code>push_anthropic_user_block</code> handles
+          that cleanly in place:
+        </p>
+        <pre class="mono">fn push_anthropic_user_block(out: &amp;mut Vec&lt;Value&gt;, block: Value) {
+    if let Some(last) = out.last_mut() {
+        if last["role"].as_str() == Some("user") {
+            if let Some(arr) = last["content"].as_array_mut() {
+                arr.push(block);
+                return;
+            }
+        }
+    }
+    out.push(json!({"role": "user", "content": [block]}));
+}</pre>
+        <p>
+          On the way back, <code>anthropic_to_openai_resp</code> maps <code>stop_reason</code>
+          (<code>tool_use</code> → <code>tool_calls</code>, <code>max_tokens</code> → <code>length</code>)
+          and sums <code>input_tokens + cache_creation_input_tokens + cache_read_input_tokens</code> so the
+          context and cost meter stays accurate across prompt-cached calls.
+        </p>
+      </section>
+
+      <section>
+        <h2>2. Process-Group Isolation &amp; Timeout Killing <span class="loc mono">src/main.rs:439–501</span></h2>
+        <p>
+          Because <code>bash</code> is the model's only tool, subprocess cleanup has to be airtight. Every command
+          spawns with <code>.process_group(0)</code> via <code>std::os::unix::process::CommandExt</code> so the child
+          and all its descendants share a fresh process group ID equal to <code>child.id()</code>.
+        </p>
+        <p>
+          Foreground commands poll <code>child.try_wait()</code> with exponential sleep backoff
+          (<code>2 ms</code> doubling up to <code>50 ms</code>). If the deadline expires, <code>nib</code>
+          signals the negative PID to kill the whole process group and avoid orphaned subshells:
+        </p>
+        <pre class="mono">let deadline = Instant::now() + Duration::from_secs(t);
+let mut nap = 2u64;
+let status = loop {
+    match child.try_wait() {
+        Ok(Some(st)) =&gt; break Some(st),
+        Ok(None) =&gt; {}
+        Err(_) =&gt; break None,
+    }
+    if Instant::now() &gt;= deadline {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = child.wait();
+        break None;
+    }
+    thread::sleep(Duration::from_millis(nap));
+    nap = (nap * 2).min(50);
+};</pre>
+        <p>
+          If <code>background=true</code> is requested, <code>nib</code> spawns a tiny reaper thread calling
+          <code>child.wait()</code> and returns the PID plus log path immediately. Large outputs over
+          <code>output_max_chars</code> (default <code>20,000</code>) are middle-truncated with the full log
+          preserved in <code>.nib/agents/&lt;name&gt;/out/</code>.
+        </p>
+      </section>
+
+      <section>
+        <h2>3. Atomic Writes &amp; Model-Editable Transcripts <span class="loc mono">src/main.rs:64–69, 372–401, 696–702</span></h2>
+        <p>
+          <code>nib</code> gives the model direct read/write ownership of its own context window at
+          <code>.nib/agents/&lt;name&gt;/transcript.json</code>. Persistence uses temp-file-then-<code>rename(2)</code>
+          (<code>write_atomic</code>) so an external reader or peer agent never sees a half-written JSON file.
+        </p>
+        <pre class="mono">fn write_atomic(path: &amp;Path, data: &amp;str) {
+    let tmp = path.with_extension(format!("tmp{}", process::id()));
+    if fs::write(&amp;tmp, data).is_ok() {
+        let _ = fs::rename(&amp;tmp, path);
+    }
+}</pre>
+        <p>
+          Before each model turn <em>and</em> immediately after tool calls finish, <code>Agent::reload_if_edited</code>
+          reads <code>transcript.json</code> and checks whether it differs from <code>self.last_written</code>.
+          If valid non-empty JSON is found, <code>nib</code> records a <code>transcript_edited</code> event and
+          swaps <code>self.msgs</code> live. When a model edits out an earlier bulky log mid-turn, lines 697–702 check
+          whether the edited tail still carries the in-flight <code>tool_calls</code> IDs before appending the tool
+          outputs—preventing orphaned <code>tool_call_id</code> messages.
+        </p>
+        <div class="callout">
+          <strong>Verified locally ($0 mock harness):</strong> Running
+          <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> triggers a live
+          <code>transcript_edited</code> (<code>7 → 3</code> messages) on Turn 3, cutting Turn 4 HTTP request bytes
+          by <strong>91.0%</strong> (<code>25,230 → 2,277 B</code>) before passing all 5 unit tests.
+          Inspect every byte in the <a class="ext" href="./trace.html">Interactive Trace Viewer</a>.
+        </div>
+      </section>
+
+      <section>
+        <h2>4. Self-Modifying <code>.nib/bin/</code> Scaffold &amp; Lock-Free Inbox <span class="loc mono">src/main.rs:737–796, 837–856, 933–1046</span></h2>
+        <p>
+          Multi-agent coordination in <code>nib</code> separates mechanism from policy. Running <code>nib init</code>
+          drops five plain POSIX scripts into <code>.nib/bin/</code> (<code>run</code>, <code>msg</code>,
+          <code>ls</code>, <code>tail</code>, <code>stop</code>) that default to calling <code>$NIB_BIN _run</code>,
+          <code>_msg</code>, etc. In <code>main()</code>, underscore-prefixed subcommands always bypass script dispatch
+          to guarantee termination:
+        </p>
+        <pre class="mono">// Reserved kernel commands: always built-in, never dispatched to
+// .nib/bin/, so scaffold scripts can call back without recursing.
+Some("_run") =&gt; cmd_run(&amp;root, &amp;args[1..]),
+...
+// Scaffold commands: run .nib/bin/&lt;cmd&gt; if present, else the built-in.
+Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
+    if let Some(code) = bin_dispatch(&amp;root, c, &amp;args[1..]) {
+        code
+    } else { ... }</pre>
+        <p>
+          Agents rewrite <code>.nib/bin/run</code> at runtime to inject git worktrees, Docker wrappers, or spawn
+          logging without recompiling Rust. Detached peers (<code>nib run -d</code>) call <code>libc::setsid()</code>
+          in <code>pre_exec</code>, and peer messaging (<code>nib msg</code>) writes <code>&lt;stem&gt;.tmp</code> and
+          atomically renames to <code>.msg</code> inside the target agent's <code>inbox/</code>, which
+          <code>Agent::drain_inbox</code> moves to <code>inbox/delivered/</code> on the next turn.
+        </p>
+      </section>
+
+      <section>
+        <h2>5. Provider Resilience Without Prompt Bloat <span class="loc mono">src/main.rs:530–668</span></h2>
+        <p>
+          Smaller open-weight or reasoning models often trip naive agent loops. <code>nib</code> embeds four
+          lightweight guards directly in <code>call_model</code> and <code>Agent::run</code>:
+        </p>
+        <p>
+          • <strong>Distinguished backoff:</strong> HTTP <code>429</code> waits on a provider clock (<code>30s</code>
+          doubling up to <code>300s</code>, 10 attempts) while <code>5xx</code>/transport hiccups retry quickly
+          (<code>2s</code> doubling, 4 attempts).<br>
+          • <strong>Textual tool-call recovery:</strong> If a model emits <code>&lt;function=</code> or
+          <code>tool_call&gt;</code> markup instead of structured JSON tool calls, <code>text_call</code> extracts the
+          command—or tells the model nothing ran.<br>
+          • <strong>Mid-thought continuation:</strong> When hidden reasoning hits <code>finish_reason == "length"</code>
+          with zero tool calls, <code>nib</code> emits a <code>truncated</code> event and nudges continuation instead of
+          exiting prematurely.<br>
+          • <strong>Empty-reply recovery:</strong> Blank assistant completions are popped and retried up to 6 times.
+        </p>
+      </section>
+
+      <section>
+        <h2>Verify Locally in Seconds (Zero API Keys)</h2>
+        <pre class="mono">git clone https://github.com/getnib/nib &amp;&amp; cd nib
+cargo build --release &amp;&amp; cargo test
+./bench/footprint.sh
+NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py
+NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py</pre>
+        <p>
+          Release optimization in <code>Cargo.toml</code> (<code>opt-level = 3</code>, <code>lto = true</code>,
+          <code>codegen-units = 1</code>, <code>strip = true</code>, <code>panic = "abort"</code>) produces the
+          <code>2.26 MB</code> binary benchmarked above on Linux <code>x86_64</code>.
+        </p>
+      </section>
+    </article>
+
+    <footer>
+      <span>MIT License · Follows FreeHand (arXiv:2612.02442)</span>
+      <span><a href="https://github.com/getnib/nib">github.com/getnib/nib</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
+    </footer>
+  </div>
+</body>
+</html>
