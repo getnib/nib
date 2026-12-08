@@ -1,6 +1,6 @@
 [package]
 name = "nibsh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "nib: a minimal agent loop. One shell tool, an editable transcript, a cost meter."
 license = "MIT"

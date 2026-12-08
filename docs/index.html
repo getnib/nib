@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nib — The Bitter Lesson, actually minimal.</title>
+  <meta name="description" content="A minimal Rust AI agent harness: 1 file (1,030 core LOC), 3 crates, 2.26 MB binary, 2.47 ms startup, 1 bash tool, editable transcript.json, and self-modifying multi-agent swarms.">
+  <meta property="og:title" content="nib — The Bitter Lesson, actually minimal.">
+  <meta property="og:description" content="1 Rust file · 3 crates · 2.26 MB binary · 2.47 ms startup · 1 bash tool · editable transcript · self-modifying multi-agent swarms.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://getnib.github.io/nib/">
+  <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@0xcindersec">
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #121824;
+      --border: #232e42;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #ff9f43;
+      --blue: #38bdf8;
+      --green: #4ade80;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #151e30 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 36px 20px 80px; }
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 48px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 22px; text-decoration: none; color: var(--text); }
+    .nav { display: flex; gap: 18px; align-items: center; font-size: 14px; }
+    .nav a { color: var(--muted); text-decoration: none; }
+    .nav a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--accent); color: #0b0e14; font-weight: 700;
+      padding: 9px 16px; border-radius: 10px; text-decoration: none; font-size: 14px;
+    }
+    .btn-ghost {
+      display: inline-flex; align-items: center; gap: 8px;
+      border: 1px solid var(--border); color: var(--text); font-weight: 600;
+      padding: 9px 16px; border-radius: 10px; text-decoration: none; font-size: 14px;
+    }
+    h1 { font-size: clamp(34px, 5vw, 54px); line-height: 1.1; letter-spacing: -0.03em; margin: 0 0 16px; }
+    .accent { color: var(--accent); }
+    .lead { font-size: 19px; color: var(--muted); max-width: 720px; margin: 0 0 28px; }
+    .install-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: #0f1420; border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 18px; margin-bottom: 14px; overflow-x: auto;
+    }
+    .install-cmd { color: var(--text); font-size: 14px; white-space: nowrap; }
+    .copy-btn {
+      background: #1d2638; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 14px; margin: 36px 0;
+    }
+    .stat {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    }
+    .stat-num { font-size: 28px; font-weight: 800; color: var(--accent); line-height: 1.1; }
+    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 6px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin: 32px 0; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; color: var(--text); }
+    .card p { margin: 0; font-size: 14.5px; color: var(--muted); }
+    .inspector {
+      display: grid; grid-template-columns: 240px 1fr; gap: 16px;
+      background: #0f1420; border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin: 32px 0;
+    }
+    @media (max-width: 720px) { .inspector { grid-template-columns: 1fr; } }
+    .tree-btn {
+      display: block; width: 100%; text-align: left; background: transparent; border: 0;
+      color: var(--muted); padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px;
+    }
+    .tree-btn.active, .tree-btn:hover { background: #1a2334; color: var(--accent); }
+    pre.code {
+      margin: 0; padding: 16px; border-radius: 10px; background: #090c11;
+      border: 1px solid #1d2638; color: #cbd5e1; font-size: 13px; overflow-x: auto;
+    }
+    footer { margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    footer a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand mono" href="https://github.com/getnib/nib">
+        <svg width="28" height="28" viewBox="0 0 112 112" aria-hidden="true">
+          <rect width="112" height="112" rx="24" fill="#151C28" stroke="#283448" stroke-width="3"/>
+          <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="#FF9F43"/>
+          <line x1="56" y1="18" x2="56" y2="56" stroke="#0B0E14" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="56" cy="60" r="6" fill="#0B0E14"/>
+        </svg>
+        nib
+      </a>
+      <nav class="nav">
+        <a href="https://github.com/getnib/nib#quickstart">Docs</a>
+        <a href="https://github.com/getnib/nib/tree/main/examples">Examples</a>
+        <a href="https://github.com/getnib/nib/releases">Releases</a>
+        <a class="btn" href="https://github.com/getnib/nib">★ Star on GitHub</a>
+      </nav>
+    </header>
+
+    <h1>The Bitter Lesson,<br><span class="accent">actually minimal.</span></h1>
+    <p class="lead">
+      One Rust file. One <code>bash</code> tool. A transcript the model edits itself. A cost meter.
+      Plus native multi-agent swarms whose coordination scripts live on disk so agents can rewrite them.
+    </p>
+
+    <div class="install-box">
+      <code class="install-cmd" id="installCmd">curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh</code>
+      <button class="copy-btn" onclick="copyInstall(this)">Copy</button>
+    </div>
+    <div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px;">
+      <a class="btn" href="https://github.com/getnib/nib">View on GitHub →</a>
+      <a class="btn-ghost mono" href="https://github.com/getnib/homebrew-tap">brew install getnib/tap/nib</a>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="stat-num mono">1,030</div><div class="stat-lbl">lines of core Rust (1 file)</div></div>
+      <div class="stat"><div class="stat-num mono">2.26 MB</div><div class="stat-lbl">stripped release binary</div></div>
+      <div class="stat"><div class="stat-num mono">2.47 ms</div><div class="stat-lbl">median cold start (20 runs)</div></div>
+      <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Zero Harness Cage</h3>
+        <p>No 20k-token prompt, no 25 redundant tools, no forced summarization. Just <code>bash(command, timeout_s?, background?)</code> and the live meter.</p>
+      </div>
+      <div class="card">
+        <h3>Editable <code>.nib/bin/</code> Scaffold</h3>
+        <p><code>run</code>, <code>msg</code>, <code>ls</code>, <code>tail</code>, and <code>stop</code> are plain shell scripts calling <code>$NIB_BIN _run</code>. Agents customize their own swarm mechanics live.</p>
+      </div>
+      <div class="card">
+        <h3>Zero-SDK Providers</h3>
+        <p>Export <code>NIB_MODEL</code> with <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>, <code>GEMINI_API_KEY</code>, or Ollama.</p>
+      </div>
+    </div>
+
+    <h2 style="margin-top:44px;">Inspect <code>.nib/</code> State on Disk</h2>
+    <div class="inspector">
+      <div>
+        <button class="tree-btn mono active" onclick="showFile('transcript', this)">.nib/agents/main/transcript.json</button>
+        <button class="tree-btn mono" onclick="showFile('run', this)">.nib/bin/run</button>
+        <button class="tree-btn mono" onclick="showFile('msg', this)">.nib/bin/msg</button>
+        <button class="tree-btn mono" onclick="showFile('config', this)">.nib/config.json</button>
+      </div>
+      <pre class="code mono" id="inspectorCode"></pre>
+    </div>
+
+    <footer>
+      <span>MIT License · Follows FreeHand (arXiv:2612.02442)</span>
+      <span><a href="https://github.com/getnib/nib">github.com/getnib/nib</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const FILES = {
+      transcript: `[
+  {"role": "system", "content": "You are an agent running in nib..."},
+  {"role": "user", "content": "Goal: fix failing tests and prune noisy logs"},
+  {"role": "assistant", "content": "Trimmed 4 stale cargo outputs; running cargo test now."},
+  {"role": "tool", "tool_call_id": "call_7", "content": "test result: ok. 29 passed; 0 failed\\n[turn 4 | ctx 9.4k/128.0k | $0.0442 | 19s]"}
+]`,
+      run: `#!/bin/sh
+# nib scaffold: start an agent; -d detaches, -n NAME names it.
+# Edit this script freely; the compiled kernel stays at $NIB_BIN _run.
+exec "$NIB_BIN" _run "$@"`,
+      msg: `#!/bin/sh
+# Lock-free message delivery: write temp file, then atomic rename(2) to .msg
+set -e
+to=$1; shift
+from=\${NIB_AGENT:-user}
+d="$NIB_ROOT/.nib/agents/$to/inbox"
+stem="$(date +%s%N)-$$"
+printf '%s' "[message from $from] $*" > "$d/$stem.tmp" && mv "$d/$stem.tmp" "$d/$stem.msg"`,
+      config: `{
+  "model": "claude-sonnet-4-5",
+  "api_base": "https://api.anthropic.com/v1",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "api_format": "anthropic",
+  "max_turns": 200,
+  "max_cost_usd": 5.0
+}`
+    };
+    function showFile(key, btn) {
+      document.getElementById('inspectorCode').textContent = FILES[key];
+      document.querySelectorAll('.tree-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    function copyInstall(btn) {
+      navigator.clipboard.writeText(document.getElementById('installCmd').textContent);
+      btn.textContent = 'Copied!';
+      setTimeout(() => btn.textContent = 'Copy', 1500);
+    }
+    showFile('transcript', document.querySelector('.tree-btn'));
+  </script>
+</body>
+</html>

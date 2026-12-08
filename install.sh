@@ -1,0 +1,110 @@
+#!/bin/sh
+set -eu
+
+REPO="getnib/nib"
+INSTALL_DIR="${NIB_INSTALL_DIR:-$HOME/.local/bin}"
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "nib installer: missing required command '$1'" >&2
+    exit 1
+  }
+}
+
+need uname
+need tar
+need mktemp
+
+if command -v curl >/dev/null 2>&1; then
+  fetch() { curl -fsSL "$1" -o "$2"; }
+elif command -v wget >/dev/null 2>&1; then
+  fetch() { wget -qO "$2" "$1"; }
+else
+  echo "nib installer: need curl or wget" >&2
+  exit 1
+fi
+
+os="$(uname -s)"
+arch="$(uname -m)"
+
+case "$os" in
+  Linux)  os_part="unknown-linux-gnu" ;;
+  Darwin) os_part="apple-darwin" ;;
+  *)
+    echo "nib installer: unsupported OS '$os' (build from source with cargo)" >&2
+    exit 1
+    ;;
+esac
+
+case "$arch" in
+  x86_64|amd64)  arch_part="x86_64" ;;
+  arm64|aarch64) arch_part="aarch64" ;;
+  *)
+    echo "nib installer: unsupported architecture '$arch' (build from source with cargo)" >&2
+    exit 1
+    ;;
+esac
+
+target="${arch_part}-${os_part}"
+version="${NIB_VERSION:-latest}"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+if [ "$version" = "latest" ]; then
+  base_url="https://github.com/$REPO/releases/latest/download"
+  sums_url="$base_url/SHA256SUMS.txt"
+else
+  case "$version" in
+    v*) tag="$version" ;;
+    *)  tag="v$version" ;;
+  esac
+  base_url="https://github.com/$REPO/releases/download/$tag"
+  sums_url="$base_url/SHA256SUMS.txt"
+fi
+
+fetch "$sums_url" "$tmp/SHA256SUMS.txt"
+
+asset="$(awk -v t="$target" '$2 ~ t "\\.tar\\.gz$" { print $2; exit }' "$tmp/SHA256SUMS.txt")"
+if [ -z "$asset" ]; then
+  echo "nib installer: no release archive found for target $target" >&2
+  exit 1
+fi
+
+expected="$(awk -v a="$asset" '$2 == a { print $1; exit }' "$tmp/SHA256SUMS.txt")"
+if [ -z "$expected" ]; then
+  echo "nib installer: missing checksum for $asset" >&2
+  exit 1
+fi
+
+echo "Downloading $asset..."
+fetch "$base_url/$asset" "$tmp/$asset"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  actual="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+else
+  echo "nib installer: need sha256sum or shasum to verify download" >&2
+  exit 1
+fi
+
+if [ "$actual" != "$expected" ]; then
+  echo "nib installer: checksum mismatch for $asset" >&2
+  echo "  expected: $expected" >&2
+  echo "  actual:   $actual" >&2
+  exit 1
+fi
+
+tar -xzf "$tmp/$asset" -C "$tmp"
+mkdir -p "$INSTALL_DIR"
+install -m 0755 "$tmp/nib" "$INSTALL_DIR/nib"
+
+echo "Installed nib to $INSTALL_DIR/nib ($("$INSTALL_DIR/nib" --version))"
+case ":${PATH:-}:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    echo "Add it to PATH:"
+    echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    ;;
+esac

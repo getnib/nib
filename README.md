@@ -1,85 +1,187 @@
-# nib
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <img src="assets/hero-light.svg" alt="nib — The Bitter Lesson, actually minimal." width="880">
+  </picture>
+</p>
 
-A minimal agent loop. One tool, an editable transcript, a cost meter.
+<p align="center">
+  <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
+  <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C030%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.26%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
+</p>
 
-nib sends the conversation to a model, runs the bash commands it asks for, and
-appends the results. That is the whole harness. There are no skills, no planner
-and no built-in subagent tool. The model decides how to reach the goal,
-including whether to start more agents.
+<p align="center">
+  <a href="https://getnib.github.io/nib/">Website</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#the-editable-scaffold">Editable Scaffold</a> ·
+  <a href="examples/providers/README.md">Providers</a> ·
+  <a href="bench/footprint.sh">Benchmark</a>
+</p>
 
-## What it gives the model
+---
 
-- **One tool:** `bash(command, timeout_s?, background?)`. Every call has a
-  timeout. `background=true` returns at once with a pid and a log file.
-- **Its own context as a file.** The transcript is plain JSON on disk. The model
-  can shorten or reorganize it; nib sends the edited version next turn.
-- **A meter.** After each turn nib appends one line: turn, context size,
-  tokens, cost, elapsed time.
-- **Other agents.** `nib run -d -n helper "<goal>"` starts another agent.
-  `nib msg helper "<text>"` sends it a message. Agents can read each other's
-  transcripts at any time.
+**The Bitter Lesson for AI agents, kept actually minimal.**
 
-## Use
+[FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
+
+**`nib` delivers the core thesis in 1 Rust file (`1,030` lines of implementation, `3` crates, `2.26 MB` binary, `2.47 ms` cold start)** — and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.
+
+<p align="center">
+  <img src="assets/demo.svg" alt="nib launching detached workers, editing transcript.json, and finishing with a live cost meter" width="880">
+</p>
+
+## Why `nib`?
+
+| | `nib` (`v0.2.0`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
+| --- | --- | --- | --- |
+| **Source footprint** | **1 Rust file** (`1,030` core LOC) | 329 files (`Python` + desktop + web) | 50–500+ files |
+| **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, `libc`) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
+| **Binary / Cold start** | **`2.26 MB` · `2.47 ms` · `2.31 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10–30 rigid built-in tools |
+| **Context compaction** | **Model edits `transcript.json` directly** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
+| **Multi-agent swarms** | **Native + self-editable `.nib/bin/`** | Single agent loop | Hardcoded orchestrator |
+| **Anthropic + OpenAI wire** | **Zero-SDK built-in** | Official `anthropic` SDK + OpenAI | Separate provider SDKs |
+
+<sub>`nib` metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
+
+---
+
+## Install
+
+### Shell (macOS & Linux, x86_64 & arm64)
 
 ```sh
-export NIB_MODEL=<model> NIB_API_BASE=<OpenAI-compatible base URL> NIB_API_KEY=<key>
-nib "find why the tests fail and fix them"
+curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 ```
 
+Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`).
+
+### Homebrew
+
+```sh
+brew install getnib/tap/nib
 ```
+
+### Cargo
+
+```sh
+cargo install --git https://github.com/getnib/nib --locked
+```
+
+---
+
+## Quickstart
+
+Set `NIB_MODEL` and any provider key — `nib` auto-detects the endpoint and wire format:
+
+```sh
+# Anthropic (native /v1/messages)
+export ANTHROPIC_API_KEY=sk-ant-...
+export NIB_MODEL=claude-sonnet-4-5
+nib "find why the tests fail and fix them"
+
+# OpenAI / OpenRouter / DeepSeek / Gemini
+export OPENAI_API_KEY=sk-...
+export NIB_MODEL=gpt-4o
+nib "find why the tests fail and fix them"
+
+# Local models via Ollama, llama.cpp, or vLLM
+export NIB_API_BASE=http://localhost:11434/v1
+export NIB_MODEL=qwen3:8b
+nib "refactor parser.rs and run cargo test"
+```
+
+See [examples/providers/](examples/providers/README.md) for OpenRouter, DeepSeek, Gemini, and explicit pricing config.
+
+---
+
+## What It Gives the Model
+
+- **One tool (`bash`):** `bash(command, timeout_s?, background?)`. Every call has a timeout; `background=true` returns immediately with a PID and log file. Text-formatted tool calls emitted by small models are automatically recovered.
+- **Its own context as a file:** The conversation lives at `.nib/agents/<name>/transcript.json`. Before every turn, `nib` checks if the file changed on disk and adopts the model's edited version.
+- **A meter:** After every tool turn, `nib` appends `[turn N | ctx X/Y | tok in/out | $cost | Ns]`.
+- **Resilience without prompt bloat:** Exponential backoff on `HTTP 429`, empty-reply retries, and automatic continuation nudges when a reasoning model hits `max_output_tokens` mid-thought.
+- **Native multi-agent coordination:** Any agent can run `nib run -d -n worker "<goal>"`, send messages with `nib msg worker "<text>"`, inspect `nib ls` / `nib tail worker`, or read a peer's `transcript.json` directly.
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="nib architecture: compiled kernel and self-editable .nib/bin shell scaffold" width="880">
+</p>
+
+## The Editable Scaffold
+
+Run `nib init` to materialize `.nib/bin/`:
+
+```text
+.nib/
+  bin/
+    run    msg    ls    tail    stop     # executable shell scripts (editable!)
+  config.json                            # runtime settings (gitignored)
+  agents/<name>/
+    transcript.json                      # model-editable context
+    events.jsonl                         # model calls, tool calls, inbox events
+    meta.json                            # status, turn, tokens, cost, pid
+    inbox/                               # lock-free atomic .msg delivery
+    out/                                 # truncated & background logs
+```
+
+When `.nib/bin/<cmd>` is executable, `nib <cmd> ...` dispatches to that script with `$NIB_BIN` pointing at the compiled kernel (`nib _run`, `nib _ls`, `nib _msg`, `nib _tail`, `nib _stop`). Agents can rewrite `.nib/bin/run` or `.nib/bin/msg` mid-run to add per-agent worktrees, container wrappers, budget caps, or custom routing — **without recompiling Rust**.
+
+If an `AGENTS.md` file sits next to `.nib/`, `nib` prepends it to the goal. If `.nib/prompt.md` exists, it replaces the built-in system prompt.
+
+---
+
+## CLI Reference
+
+```text
 nib <goal>                       run an agent named 'main' in the foreground
 nib run [-n NAME] [-d] <goal|@file> [key=value ...]
-nib ls                           agents: status, turn, cost, minutes
-nib msg <NAME|all> <text>        deliver a message to an agent
-nib tail <NAME> [N]              last N events of an agent
-nib stop <NAME>                  stop an agent
-nib init                         create .nib/ with default settings
+                                 -d detaches; key=value overrides settings
+nib ls                           list agents: status, turn, cost, minutes
+nib msg <NAME|all> <text>        deliver a message to an agent's inbox
+nib tail <NAME> [N]              print last N events of an agent (default 10)
+nib stop <NAME>                  stop a running agent
+nib init                         create .nib/ with default config & editable scaffold
 ```
-
-If an `AGENTS.md` file sits next to `.nib/`, nib puts it in front of the goal.
-If `.nib/prompt.md` exists it replaces the built-in system prompt.
-
-## The .nib folder
-
-```
-.nib/
-  config.json                  settings
-  agents/<name>/
-    transcript.json            the model's context; it may edit this
-    events.jsonl               every model call, tool call and message
-    meta.json                  status, turn, tokens, cost
-    inbox/                     messages waiting; delivered/ once read
-    out/                       output of long or background commands
-```
-
-Messages are safe under concurrency: a sender writes a file into the target's
-inbox with an atomic rename, and only the agent that owns a transcript ever
-appends to it.
 
 ## Settings
 
-`.nib/config.json`, then `~/.config/nib/config.json`, then `key=value` on the
-command line.
+Precedence: CLI `key=value` > `.nib/config.json` > `~/.config/nib/config.json` > environment variables.
 
-| key | default | meaning |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `$NIB_MODEL` | model name |
-| `api_base` | `$NIB_API_BASE` | OpenAI-compatible chat completions endpoint |
-| `api_key_env` | `NIB_API_KEY` | environment variable holding the key |
-| `context_window` | 128000 | shown in the meter |
-| `max_turns` | 200 | stop after this many turns |
-| `max_cost_usd`, `max_minutes` | 0 (off) | budget limits |
-| `timeout_s`, `max_timeout_s` | 120, 3600 | default and maximum command timeout |
-| `output_max_chars` | 20000 | longer output is cut in the middle and saved to `out/` |
-| `shell` | `["bash","-c"]` | argv prefix that receives each command, for example a `docker exec` wrapper |
-| `price_in_per_m`, `price_out_per_m` | 0 | dollars per million tokens, for the meter |
+| `model` | `$NIB_MODEL` | Model name |
+| `api_base` | `$NIB_API_BASE` or auto-detected | API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, etc.) |
+| `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
+| `api_format` | `""` (auto) | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
+| `context_window` | `128000` | Shown in the meter |
+| `max_output_tokens` | `4096` | Max output tokens per completion |
+| `max_turns` | `200` | Stop after N turns (`0` off) |
+| `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
+| `max_minutes` | `0.0` | Wall-clock limit (`0` off) |
+| `timeout_s`, `max_timeout_s` | `120`, `3600` | Default and max `bash` timeout |
+| `output_max_chars` | `20000` | Larger output is middle-truncated and saved to `out/` |
+| `shell` | `["bash", "-c"]` | Argv prefix wrapping every `bash` command (e.g. `docker exec`) |
+| `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
+| `request_timeout_s` | `600` | HTTP request timeout in seconds |
+
+## Examples
+
+- [Self-compacting transcript](examples/self-compacting/README.md) — let the model prune its own `transcript.json`
+- [Multi-agent swarm](examples/multi-agent-swarm/README.md) — detached peers, atomic inbox messaging, shared transcripts
+- [Editable `.nib/bin/run` scaffold](examples/editable-scaffold/README.md) — inject spawn logging & caps without touching Rust
+- [Docker sandbox](examples/docker-sandbox/README.md) — run commands inside an isolated container via `"shell"`
+- [Providers](examples/providers/README.md) — Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, Ollama
+
+> **Security note:** `nib` runs the model's `bash` commands directly with your permissions and does not prompt before executing. Use [`examples/docker-sandbox/`](examples/docker-sandbox/README.md) or a VM when working on untrusted code. See [SECURITY.md](SECURITY.md).
 
 ## Credit
 
-The design follows FreeHand (Microsoft, arXiv 2612.02442): one shell tool,
-model-managed context and a status meter. nib is a separate implementation in
-Rust that adds background commands, multiple agents and messaging.
+The core design follows **FreeHand** ([arXiv:2612.02442](https://arxiv.org/abs/2612.02442)): one shell tool, model-managed context, and a status meter. `nib` is an independent Rust implementation adding native Anthropic + zero-config provider routing, background commands, lock-free multi-agent messaging, and an editable `.nib/bin/` orchestration layer.
 
 ## License
 
-MIT
+[MIT](LICENSE)

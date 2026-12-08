@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="nib — The Bitter Lesson, actually minimal">
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#EEF2F6"/>
+    </linearGradient>
+    <linearGradient id="nib-accent-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <pattern id="grid-light" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#E2E8F0" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="960" height="220" rx="16" fill="url(#bg-light)" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect width="960" height="220" rx="16" fill="url(#grid-light)" opacity="0.7"/>
+
+  <g transform="translate(64, 52)">
+    <rect x="0" y="0" width="112" height="112" rx="24" fill="#0F172A"/>
+    <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="url(#nib-accent-l)"/>
+    <line x1="56" y1="18" x2="56" y2="56" stroke="#0F172A" stroke-width="3.5" stroke-linecap="round"/>
+    <circle cx="56" cy="60" r="6" fill="#0F172A"/>
+    <rect x="38" y="88" width="36" height="8" rx="3" fill="#F8FAFC"/>
+  </g>
+
+  <text x="206" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="64" font-weight="800" fill="#0F172A" letter-spacing="-2">nib</text>
+  <rect x="342" y="66" width="108" height="28" rx="14" fill="#FFF7ED" stroke="#EA580C" stroke-opacity="0.6"/>
+  <text x="396" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#C2410C">v0.2.0 · RUST</text>
+
+  <text x="208" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#334155">The Bitter Lesson, actually minimal.</text>
+  <text x="208" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#475569">1 Rust file · 1 bash tool · editable transcript · self-modifying multi-agent scaffold</text>
+</svg>
