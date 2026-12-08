@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.2
+
+- **Interrupted tool-call recovery (`repair_pairs`):** closes dangling `tool_calls` IDs and drops orphaned `tool` results before every model request so resumed runs do not fail with provider HTTP 400 errors.
+- **Repeat-command loop guard:** appends a nudge to the tool result starting on the 4th consecutive identical shell command so stuck loops break early.
+- **Startup benchmark & packaging:** added `bench/compare.sh` (cold start and RSS comparison across `nib`, `/bin/sh`, `python3`, and `node`), `flake.nix` for `nix run github:getnib/nib`, and architecture notes at `docs/walkthrough.html`.
+
 ## v0.2.1
 
 - **Synchronous `transcript.json` self-editing fix:** save the in-flight `assistant` message before executing `bash` and reload any changes immediately after `bash` completes (preserving pairing with the current turn's `tool` result), so models compacting `transcript.json` inside a `bash` tool call take effect on the very next turn and emit `transcript_edited`.
