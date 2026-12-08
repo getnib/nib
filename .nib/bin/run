@@ -1,0 +1,5 @@
+#!/bin/sh
+# nib scaffold: start an agent; -d detaches, -n NAME names it.
+# The agent loop is the kernel: "$NIB_BIN" _run. Edit this to change how
+# peers are spawned (resources, wrappers, bookkeeping) without touching it.
+exec "$NIB_BIN" _run "$@"

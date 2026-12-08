@@ -1,0 +1,20 @@
+#!/bin/sh
+# nib scaffold: deliver a message to an agent's inbox by atomic rename.
+# usage: msg <NAME|all> <text...>   Edit to change routing or framing.
+set -e
+to=$1; shift
+from=${NIB_AGENT:-user}
+text="[message from $from] $*"
+deliver() {
+  d="$NIB_ROOT/.nib/agents/$1/inbox"
+  [ -d "$d" ] || { echo "nib: no agent $1" >&2; return; }
+  stem="$(date +%s%N)-$$"
+  printf '%s' "$text" > "$d/$stem.tmp" && mv "$d/$stem.tmp" "$d/$stem.msg" && echo "sent to $1"
+}
+if [ "$to" = all ]; then
+  for a in "$NIB_ROOT"/.nib/agents/*/; do
+    n=$(basename "$a"); [ "$n" = "$from" ] || deliver "$n"
+  done
+else
+  deliver "$to"
+fi

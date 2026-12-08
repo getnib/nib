@@ -1,0 +1,5 @@
+# nib runtime state is not versioned; the editable scaffold is.
+agents/
+config.json
+prompt.md
+*.log

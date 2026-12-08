@@ -1,0 +1,4 @@
+#!/bin/sh
+# nib scaffold: last N events of an agent (default 10). Edit freely.
+n=${2:-10}
+tail -n "$n" "$NIB_ROOT/.nib/agents/$1/events.jsonl"

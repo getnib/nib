@@ -1,0 +1,4 @@
+#!/bin/sh
+# nib scaffold: list agents. Delegates formatting to the kernel; edit to
+# change columns or add your own status rollup.
+exec "$NIB_BIN" _ls "$@"
