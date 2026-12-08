@@ -33,7 +33,7 @@
 **`nib` delivers the core thesis in 1 Rust file (`1,049` lines of implementation, `3` crates, `2.26 MB` binary, `2.57 ms` cold start)** — and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.
 
 <p align="center">
-  <img src="assets/demo.svg" alt="nib launching detached workers, editing transcript.json, and finishing with a live cost meter" width="880">
+  <img src="assets/demo.gif" alt="nib rewriting .nib/bin/run, detaching peers, compacting transcript.json by 91%, and finishing with a live cost meter" width="880">
 </p>
 
 ## Why `nib`?
@@ -49,6 +49,16 @@
 | **Anthropic + OpenAI wire** | **Zero-SDK built-in** | Official `anthropic` SDK + OpenAI | Separate provider SDKs |
 
 <sub>`nib` metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
+
+## Reproducible Benchmarks (`v0.2.1`)
+
+Every claim in this repo can be verified locally in seconds with **zero API key** (`$0`):
+
+| Check | Command | Verified Result (`nib 0.2.1`) |
+| --- | --- | --- |
+| **Footprint & cold start** | `./bench/footprint.sh` | `1,049` core LOC · `3` crates · `2.26 MB` binary · `2.57 ms` idle cold start · `2.31 MB` RSS |
+| **Self-compacting `transcript.json`** | `NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
+| **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 
 ---
 
