@@ -16,6 +16,7 @@
 <p align="center">
   <a href="https://getnib.github.io/nib/">Website</a> ·
   <a href="https://getnib.github.io/nib/trace.html">Interactive Trace</a> ·
+  <a href="https://getnib.github.io/nib/walkthrough.html">Rust Walkthrough</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#the-editable-scaffold">Editable Scaffold</a> ·
@@ -193,6 +194,7 @@ Browse all patterns in [`recipes/README.md`](recipes/README.md).
 
 ## Examples
 
+- [Inside `nib`: 1,049-LOC Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html) — line-by-line dive into zero-SDK Anthropic/OpenAI translation, `libc` process-group timeouts, atomic `transcript.json` reloading, and `.nib/bin/` dispatch
 - [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)) — deterministic test-harness run on `nib 0.2.1` (zero API key) cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes) via synchronous `transcript_edited`
 - [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md) — zero-API-key test harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
 - [Self-compacting transcript](examples/self-compacting/README.md) — let the model prune its own `transcript.json`
