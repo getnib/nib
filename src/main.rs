@@ -357,6 +357,8 @@ struct Agent {
     bg: u64,
     quiet: bool,
     retry_base_ms: u64,
+    last_cmd: String,
+    repeats: u64,
 }
 
 impl Agent {
@@ -684,7 +686,19 @@ impl Agent {
                     if !self.quiet {
                         eprintln!("$ {}", truncate(args["command"].as_str().unwrap_or(""), 300));
                     }
-                    self.bash(&args)
+                    let mut o = self.bash(&args);
+                    // a model stuck on one command gets told so; the same input will not give a new result
+                    let cmd = args["command"].as_str().unwrap_or("").to_string();
+                    if cmd == self.last_cmd {
+                        self.repeats += 1;
+                        if self.repeats >= 3 {
+                            o.push_str(&format!("\n[nib] this exact command has now run {} times in a row. Repeating it will not change the result; run a different command.", self.repeats + 1));
+                        }
+                    } else {
+                        self.last_cmd = cmd;
+                        self.repeats = 0;
+                    }
+                    o
                 };
                 self.event("tool", json!({"command": args["command"], "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
                 if i + 1 == n {
@@ -906,6 +920,8 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         bg: 0,
         quiet: env::var("NIB_QUIET").is_ok(),
         retry_base_ms: 1000,
+        last_cmd: String::new(),
+        repeats: 0,
     };
     a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&goal_text, 2000)}));
     a.run()
@@ -1235,6 +1251,8 @@ mod tests {
             bg: 0,
             quiet: true,
             retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
         };
         agent.save("running");
 
@@ -1303,6 +1321,8 @@ mod tests {
             bg: 0,
             quiet: true,
             retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
         };
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
@@ -1359,6 +1379,8 @@ mod tests {
             bg: 0,
             quiet: true,
             retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
         };
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
@@ -1428,6 +1450,8 @@ mod tests {
             bg: 0,
             quiet: true,
             retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
         };
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
