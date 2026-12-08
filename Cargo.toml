@@ -1,0 +1,22 @@
+[package]
+name = "nibsh"
+version = "0.1.0"
+edition = "2021"
+description = "nib: a minimal agent loop. One shell tool, an editable transcript, a cost meter."
+license = "MIT"
+
+[[bin]]
+name = "nib"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
