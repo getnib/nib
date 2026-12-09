@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Global config preservation across `nib init` & REPL `/goal` hint:** customized keys in `~/.config/nib/config.json` (`api_base`, `api_key_env`, `max_turns`, `max_cost_usd`, etc.) are no longer overwritten by untouched `nib init` default-template keys in `.nib/config.json` (while explicit edits and sparse overrides in `.nib/config.json` still take precedence), and the interactive banner now surfaces `/goal`.
 - **Interactive SSE reasoning progress:** `ThinkingIndicator` now surfaces live elapsed time and character counts for `delta.reasoning_content` / `delta.reasoning` (OpenAI SSE) and `thinking` / `thinking_delta` (Anthropic SSE) without leaking reasoning traces into visible transcript content.
 - **Documentation refresh:** updated `docs/walkthrough.html` to `v0.2.6` metrics, Windows Job Object timeout coverage, interactive SSE streaming, and standalone `/goal` documentation.
 

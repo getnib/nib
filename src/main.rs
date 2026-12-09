@@ -325,8 +325,11 @@ fn defaults() -> Value {
     defaults_with(&|k| env::var(k).ok())
 }
 
-fn merge_config(base: &mut Value, over: &Value) {
+fn merge_config(base: &mut Value, over: &Value, defs: &Value) {
     if let (Some(b), Some(o)) = (base.as_object_mut(), over.as_object()) {
+        let is_init_template = defs
+            .as_object()
+            .is_some_and(|d| o.keys().filter(|k| d.contains_key(*k)).count() >= 12);
         for (k, v) in o {
             if matches!(k.as_str(), "model" | "api_format" | "reasoning_effort")
                 && v.as_str() == Some("")
@@ -335,6 +338,9 @@ fn merge_config(base: &mut Value, over: &Value) {
                 continue;
             }
             if k == "model_cmd" && v.is_null() && b.get(k).is_some_and(|x| !x.is_null()) {
+                continue;
+            }
+            if is_init_template && defs.get(k) == Some(v) && b.get(k) != Some(v) {
                 continue;
             }
             b.insert(k.clone(), v.clone());
@@ -371,7 +377,8 @@ fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
 }
 
 fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, String)], get_env: &dyn Fn(&str) -> Option<String>) -> Value {
-    let mut c = defaults_with(&|_| None);
+    let defs = defaults_with(&|_| None);
+    let mut c = defs.clone();
     let mut files = vec![];
     if let Some(h) = home {
         files.push(h.join(".config/nib/config.json"));
@@ -380,7 +387,7 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
             match serde_json::from_str::<Value>(&s) {
-                Ok(v) => merge_config(&mut c, &v),
+                Ok(v) => merge_config(&mut c, &v, &defs),
                 Err(e) => eprintln!("nib: ignoring {}: {e}", f.display()),
             }
         }
@@ -2872,10 +2879,10 @@ fn run_interactive_loop(
     let skills = find_skills(root, home_dir().as_deref());
     if agent.color {
         println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills (\x1b[36m/skills\x1b[0m)", skills.len());
-        println!("\x1b[2mcommands: /help /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
+        println!("\x1b[2mcommands: /help /goal /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
     } else {
         println!("nib {ver} · {mod_s} · {} skills (/skills)", skills.len());
-        println!("commands: /help /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn");
+        println!("commands: /help /goal /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn");
     }
     if let Some(notice) = interactive_resume_notice(agent, name) {
         if agent.color {
@@ -4187,13 +4194,37 @@ print(json.dumps(out))
         let home = TempDir::new("cfg-prec-home");
         fs::create_dir_all(home.0.join(".config/nib")).unwrap();
         fs::create_dir_all(tmp.0.join(".nib")).unwrap();
-        fs::write(home.0.join(".config/nib/config.json"), r#"{"model": "global-model", "max_turns": 15}"#).unwrap();
+        fs::write(
+            home.0.join(".config/nib/config.json"),
+            r#"{"model": "global-model", "api_base": "http://127.0.0.1:11434/v1", "api_key_env": "CUSTOM_KEY", "max_turns": 15, "max_cost_usd": 2.5}"#,
+        )
+        .unwrap();
         let blank_init = defaults_with(&|_| None);
         fs::write(tmp.0.join(".nib/config.json"), serde_json::to_string_pretty(&blank_init).unwrap()).unwrap();
 
         let kept_global = load_config_env(&tmp.0, Some(&home.0), &[], &|_| None);
         assert_eq!(kept_global["model"], "global-model");
+        assert_eq!(kept_global["api_base"], "http://127.0.0.1:11434/v1");
+        assert_eq!(kept_global["api_key_env"], "CUSTOM_KEY");
+        assert_eq!(kept_global["max_turns"], 15);
+        assert_eq!(kept_global["max_cost_usd"], 2.5);
 
+        let mut edited_init = blank_init.clone();
+        edited_init["max_turns"] = json!(50);
+        fs::write(tmp.0.join(".nib/config.json"), serde_json::to_string_pretty(&edited_init).unwrap()).unwrap();
+        let partial_local = load_config_env(&tmp.0, Some(&home.0), &[], &|_| None);
+        assert_eq!(partial_local["model"], "global-model");
+        assert_eq!(partial_local["api_base"], "http://127.0.0.1:11434/v1");
+        assert_eq!(partial_local["api_key_env"], "CUSTOM_KEY");
+        assert_eq!(partial_local["max_turns"], 50);
+        assert_eq!(partial_local["max_cost_usd"], 2.5);
+
+        fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 200}"#).unwrap();
+        let sparse_local = load_config_env(&tmp.0, Some(&home.0), &[], &|_| None);
+        assert_eq!(sparse_local["max_turns"], 200);
+        assert_eq!(sparse_local["model"], "global-model");
+
+        fs::write(tmp.0.join(".nib/config.json"), serde_json::to_string_pretty(&blank_init).unwrap()).unwrap();
         let env_wins = load_config_env(&tmp.0, Some(&home.0), &[], &|k| match k {
             "NIB_MODEL" => Some("gpt-4o".into()),
             "NIB_API_BASE" => Some("http://127.0.0.1:19999/v1".into()),
