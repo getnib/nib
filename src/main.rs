@@ -11,12 +11,50 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     process, thread,
 };
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_CTRL_C: AtomicBool = AtomicBool::new(false);
+
+fn is_global_cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
+fn clear_cancelled() {
+    CANCELLED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" fn on_sigint(_: libc::c_int) {
+    CANCELLED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_sigint_handler() {
+    INTERACTIVE_CTRL_C.store(true, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sigint as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(windows)]
+fn install_sigint_handler() {
+    INTERACTIVE_CTRL_C.store(true, Ordering::SeqCst);
+    win::install_ctrl_c();
+}
 
 #[cfg(windows)]
 mod win {
@@ -39,6 +77,21 @@ mod win {
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    extern "system" fn on_ctrl_c(ctrl_type: u32) -> i32 {
+        if ctrl_type == 0 && super::INTERACTIVE_CTRL_C.load(super::Ordering::SeqCst) {
+            super::CANCELLED.store(true, super::Ordering::SeqCst);
+            return 1;
+        }
+        0
+    }
+
+    pub fn install_ctrl_c() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl_c), 1);
+        }
     }
 
     pub struct JobGuard(Handle);
@@ -134,6 +187,8 @@ When the goal is reached, reply without calling a tool. That reply ends the run,
 
 const HELP: &str = "nib - a minimal agent loop
 
+  nib                              start interactive CLI session (in a terminal)
+  nib -i [-n NAME] [goal] [k=v..]  start interactive CLI session explicitly
   nib <goal>                       run an agent named 'main' in the foreground
   nib run [-n NAME] [-d] <goal|@file> [key=value ...]
                                    -d detaches; key=value overrides settings
@@ -144,6 +199,7 @@ const HELP: &str = "nib - a minimal agent loop
   nib init                         create .nib/ with default settings
   nib skills                       list skills the agent is told about
 
+Interactive commands: /help /skills /ls /diff /compact /cost /model /msg /clear /exit
 Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
 OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or
 NIB_API_BASE / NIB_API_KEY / model_cmd (stdio adapter).
@@ -593,38 +649,354 @@ fn validate_model_resp(v: Value) -> Result<Value, String> {
     Ok(v)
 }
 
-fn wait_with_timeout(child: &mut process::Child, timeout: Duration) -> Option<process::ExitStatus> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum WaitOutcome {
+    Exited(process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+fn wait_with_timeout_poll(
+    child: &mut process::Child,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    mut on_tick: impl FnMut(),
+) -> WaitOutcome {
     #[cfg(unix)]
     let pid = child.id() as i32;
     #[cfg(windows)]
     let job = win::assign_job(child.as_raw_handle());
     let deadline = Instant::now() + timeout;
     let mut nap = 2u64;
+    let kill_child = |child: &mut process::Child| {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ref j) = job {
+                win::kill_job(j);
+            } else {
+                let _ = child.kill();
+            }
+        }
+        let _ = child.wait();
+    };
     loop {
         match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
+            Ok(Some(st)) => {
+                on_tick();
+                return WaitOutcome::Exited(st);
+            }
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => {
+                on_tick();
+                return WaitOutcome::TimedOut;
+            }
+        }
+        on_tick();
+        if cancelled() {
+            kill_child(child);
+            return WaitOutcome::Cancelled;
         }
         if Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            #[cfg(windows)]
-            {
-                if let Some(ref j) = job {
-                    win::kill_job(j);
-                } else {
-                    let _ = child.kill();
-                }
-            }
-            let _ = child.wait();
-            return None;
+            kill_child(child);
+            return WaitOutcome::TimedOut;
         }
         thread::sleep(Duration::from_millis(nap));
         nap = (nap * 2).min(50);
     }
+}
+
+fn sleep_interruptible(dur: Duration, cancelled: &dyn Fn() -> bool) -> bool {
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        if cancelled() {
+            return false;
+        }
+        let rem = end.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    !cancelled()
+}
+
+fn parse_openai_sse<R: BufRead>(
+    mut reader: R,
+    cancelled: &dyn Fn() -> bool,
+    mut on_text: impl FnMut(&str),
+) -> Result<(Value, bool), String> {
+    let mut content = String::new();
+    let mut finish = String::new();
+    let mut usage = Value::Null;
+    let mut calls: Vec<(Option<String>, String, String)> = vec![];
+    let mut was_cancelled = false;
+    let mut line = String::new();
+    loop {
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                return Err(format!("stream read: {e}"));
+            }
+        }
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        let s = line.trim_end_matches(['\r', '\n']);
+        let Some(data) = s.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+            return Err(format!("model error: {}", truncate(&msg, 600)));
+        }
+        if v.get("usage").is_some_and(|u| !u.is_null()) {
+            usage = v["usage"].clone();
+        }
+        if let Some(c0) = v["choices"].as_array().and_then(|c| c.first()) {
+            if let Some(fr) = c0["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+                finish = fr.to_string();
+            }
+            let d = &c0["delta"];
+            if let Some(t) = d["content"].as_str().filter(|s| !s.is_empty()) {
+                on_text(t);
+                content.push_str(t);
+            }
+            if let Some(arr) = d["tool_calls"].as_array() {
+                for tc in arr {
+                    let idx = tc["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+                    while calls.len() <= idx {
+                        calls.push((None, String::new(), String::new()));
+                    }
+                    if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                        calls[idx].0 = Some(id.to_string());
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        calls[idx].1.push_str(name);
+                    }
+                    if let Some(args) = tc["function"]["arguments"].as_str() {
+                        calls[idx].2.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+    let tool_calls: Vec<Value> = calls
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, name, _))| !name.is_empty())
+        .map(|(i, (id, name, args))| {
+            let args = if args.is_empty() { "{}".into() } else { args };
+            json!({
+                "id": id.unwrap_or_else(|| format!("call_{i}")),
+                "type": "function",
+                "function": {"name": name, "arguments": args}
+            })
+        })
+        .collect();
+    let has_calls = !tool_calls.is_empty();
+    let mut msg = json!({"role": "assistant", "content": content});
+    if has_calls {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    if finish.is_empty() {
+        finish = if has_calls { "tool_calls".into() } else { "stop".into() };
+    }
+    Ok((json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage}), was_cancelled))
+}
+
+fn parse_anthropic_sse<R: BufRead>(
+    mut reader: R,
+    cancelled: &dyn Fn() -> bool,
+    mut on_text: impl FnMut(&str),
+) -> Result<(Value, bool), String> {
+    let mut text = String::new();
+    let mut blocks: Vec<(String, String, String, String)> = vec![];
+    let mut stop_reason = String::new();
+    let (mut in_tok, mut cache_create, mut cache_read, mut out_tok) = (0u64, 0u64, 0u64, 0u64);
+    let mut was_cancelled = false;
+    let mut line = String::new();
+    loop {
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                return Err(format!("stream read: {e}"));
+            }
+        }
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        let s = line.trim_end_matches(['\r', '\n']);
+        let Some(data) = s.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        match v["type"].as_str().unwrap_or("") {
+            "error" => {
+                let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                return Err(format!("model error: {}", truncate(&msg, 600)));
+            }
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                in_tok = u["input_tokens"].as_u64().unwrap_or(in_tok);
+                cache_create = u["cache_creation_input_tokens"].as_u64().unwrap_or(cache_create);
+                cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(cache_read);
+                out_tok = u["output_tokens"].as_u64().unwrap_or(out_tok);
+            }
+            "content_block_start" => {
+                let idx = v["index"].as_u64().unwrap_or(blocks.len() as u64) as usize;
+                while blocks.len() <= idx {
+                    blocks.push((String::new(), String::new(), String::new(), String::new()));
+                }
+                let cb = &v["content_block"];
+                let bt = cb["type"].as_str().unwrap_or("").to_string();
+                if bt == "tool_use" {
+                    let init = if cb["input"].is_object() && !cb["input"].as_object().is_some_and(|m| m.is_empty()) {
+                        cb["input"].to_string()
+                    } else {
+                        String::new()
+                    };
+                    blocks[idx] = (
+                        bt,
+                        cb["id"].as_str().unwrap_or("").to_string(),
+                        cb["name"].as_str().unwrap_or("").to_string(),
+                        init,
+                    );
+                } else if bt == "text" {
+                    blocks[idx].0 = bt;
+                    if let Some(t) = cb["text"].as_str().filter(|s| !s.is_empty()) {
+                        on_text(t);
+                        text.push_str(t);
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let d = &v["delta"];
+                match d["type"].as_str().unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(t) = d["text"].as_str().filter(|s| !s.is_empty()) {
+                            on_text(t);
+                            text.push_str(t);
+                        }
+                    }
+                    "input_json_delta" if idx < blocks.len() => {
+                        if let Some(pj) = d["partial_json"].as_str() {
+                            blocks[idx].3.push_str(pj);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(sr) = v["delta"]["stop_reason"].as_str() {
+                    stop_reason = sr.to_string();
+                }
+                if let Some(ot) = v["usage"]["output_tokens"].as_u64() {
+                    out_tok = ot;
+                }
+            }
+            "message_stop" => break,
+            _ => {}
+        }
+    }
+    let tool_calls: Vec<Value> = blocks
+        .into_iter()
+        .filter(|(bt, _, name, _)| bt == "tool_use" && !name.is_empty())
+        .map(|(_, id, name, args)| {
+            let args = if args.is_empty() { "{}".into() } else { args };
+            json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
+        })
+        .collect();
+    let has_calls = !tool_calls.is_empty();
+    let finish = match stop_reason.as_str() {
+        "max_tokens" => "length",
+        "tool_use" => "tool_calls",
+        _ => if has_calls { "tool_calls" } else { "stop" },
+    };
+    let mut msg = json!({"role": "assistant", "content": text});
+    if has_calls {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    let pi = in_tok + cache_create + cache_read;
+    Ok((
+        json!({
+            "choices": [{"finish_reason": finish, "message": msg}],
+            "usage": {
+                "prompt_tokens": pi,
+                "completion_tokens": out_tok,
+                "prompt_tokens_details": {"cached_tokens": cache_read}
+            }
+        }),
+        was_cancelled,
+    ))
+}
+
+fn flush_preview_lines(
+    chunk: &[u8],
+    partial: &mut String,
+    shown: &mut usize,
+    skipped: &mut usize,
+    color: bool,
+    flush_partial: bool,
+) {
+    if !chunk.is_empty() {
+        partial.push_str(&String::from_utf8_lossy(chunk));
+    }
+    let print_line = |ln: &str, shown: &mut usize, skipped: &mut usize| {
+        if *shown < 12 {
+            if color {
+                println!("  \x1b[2m│\x1b[0m {ln}");
+            } else {
+                println!("  │ {ln}");
+            }
+            *shown += 1;
+        } else {
+            *skipped += 1;
+        }
+    };
+    while let Some(nl) = partial.find('\n') {
+        let ln = partial[..nl].trim_end_matches('\r').to_string();
+        print_line(&ln, shown, skipped);
+        partial.drain(..=nl);
+    }
+    if flush_partial && !partial.is_empty() {
+        let ln = partial.trim_end_matches('\r').to_string();
+        print_line(&ln, shown, skipped);
+        partial.clear();
+    }
+    let _ = io::stdout().flush();
 }
 
 struct Agent {
@@ -642,6 +1014,10 @@ struct Agent {
     start: Instant,
     bg: u64,
     quiet: bool,
+    interactive: bool,
+    color: bool,
+    cancel: Arc<AtomicBool>,
+    use_global_cancel: bool,
     retry_base_ms: u64,
     last_cmd: String,
     repeats: u64,
@@ -711,6 +1087,23 @@ impl Agent {
         }
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || (self.use_global_cancel && is_global_cancelled())
+    }
+
+    fn status_bar(&self) -> String {
+        let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
+        let model = self.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+        let pct = self.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
+        let cached = if self.tok_cached > 0 { format!(" ({} cached)", k(self.tok_cached)) } else { String::new() };
+        let line = format!(
+            "─ {} · turn {} · ctx {}/{} ({}%) · tok {}{}/{} · ${:.4} ─",
+            model, self.turn, k(self.ctx), k(win), pct, k(self.tok_in), cached, k(self.tok_out), self.cost
+        );
+        if self.color { format!("\x1b[2m{line}\x1b[0m") } else { line }
+    }
+
     fn meter(&self) -> String {
         let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
         let cached = if self.tok_cached > 0 { format!(" ({} cached)", k(self.tok_cached)) } else { String::new() };
@@ -769,13 +1162,52 @@ impl Agent {
             Err(e) => return format!("error: cannot start bash: {e}"),
         };
         let pid = child.id() as i32;
+        if self.interactive {
+            let preview = truncate(cmd, 240);
+            if self.color {
+                println!("\x1b[36m$\x1b[0m \x1b[1m{preview}\x1b[0m");
+            } else {
+                println!("$ {preview}");
+            }
+            let _ = io::stdout().flush();
+        }
         if background {
             thread::spawn(move || {
                 let _ = child.wait();
             });
-            return format!("started in background: pid {pid}, output in {}", out_path.display());
+            let msg = format!("started in background: pid {pid}, output in {}", out_path.display());
+            if self.interactive {
+                println!("  │ {msg}");
+            }
+            return msg;
         }
-        let status = wait_with_timeout(&mut child, Duration::from_secs(t));
+        let interactive = self.interactive;
+        let color = self.color;
+        let mut shown_pos = 0u64;
+        let mut shown_lines = 0usize;
+        let mut skipped_lines = 0usize;
+        let mut partial = String::new();
+        let cancel_flag = self.cancel.clone();
+        let use_global = self.use_global_cancel;
+        let is_canc = || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
+        let outcome = wait_with_timeout_poll(&mut child, Duration::from_secs(t), &is_canc, || {
+            if !interactive {
+                return;
+            }
+            if let Ok(mut f) = fs::File::open(&out_path) {
+                use io::Seek;
+                if f.seek(io::SeekFrom::Start(shown_pos)).is_ok() {
+                    let mut buf = Vec::new();
+                    if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                        shown_pos += buf.len() as u64;
+                        flush_preview_lines(&buf, &mut partial, &mut shown_lines, &mut skipped_lines, color, false);
+                    }
+                }
+            }
+        });
+        if interactive {
+            flush_preview_lines(&[], &mut partial, &mut shown_lines, &mut skipped_lines, color, true);
+        }
         let raw = fs::read(&out_path).unwrap_or_default();
         let text = String::from_utf8_lossy(&raw);
         let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
@@ -785,14 +1217,41 @@ impl Agent {
         } else {
             let _ = fs::remove_file(&out_path);
         }
-        match status {
-            Some(st) if st.success() => {
+        if interactive && skipped_lines > 0 {
+            if raw.len() > max {
+                println!("  │ ... (+{skipped_lines} more lines, log: {})", out_path.display());
+            } else {
+                println!("  │ ... (+{skipped_lines} more lines)");
+            }
+        }
+        match outcome {
+            WaitOutcome::Exited(st) if st.success() => {
                 if res.is_empty() {
                     res = "(ok, no output)".into();
                 }
             }
-            Some(st) => res.push_str(&format!("\n[exit {}]", st.code().unwrap_or(-1))),
-            None => res.push_str(&format!("\n[killed after {t}s timeout; use a larger timeout_s (max {max_t}) or background=true]")),
+            WaitOutcome::Exited(st) => {
+                let code = st.code().unwrap_or(-1);
+                if interactive {
+                    println!("  │ [exit {code}]");
+                }
+                res.push_str(&format!("\n[exit {code}]"));
+            }
+            WaitOutcome::TimedOut => {
+                if interactive {
+                    println!("  │ [killed after {t}s timeout]");
+                }
+                res.push_str(&format!("\n[killed after {t}s timeout; use a larger timeout_s (max {max_t}) or background=true]"));
+            }
+            WaitOutcome::Cancelled => {
+                if interactive {
+                    println!("  │ [interrupted]");
+                }
+                if !res.is_empty() {
+                    res.push('\n');
+                }
+                res.push_str("[interrupted by user while executing bash]");
+            }
         }
         res
     }
@@ -823,8 +1282,18 @@ impl Agent {
         let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
         let mut last = String::new();
         for attempt in 0..4u64 {
+            if self.cancelled() {
+                return Err("interrupted by user".into());
+            }
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(2u64.pow(attempt as u32) * self.retry_base_ms));
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                let ok = sleep_interruptible(Duration::from_millis(2u64.pow(attempt as u32) * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                });
+                if !ok {
+                    return Err("interrupted by user".into());
+                }
             }
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -863,20 +1332,28 @@ impl Agent {
                 }
                 buf
             });
-            let status = wait_with_timeout(&mut child, timeout);
+            let cancel_flag = self.cancel.clone();
+            let use_global = self.use_global_cancel;
+            let outcome = wait_with_timeout_poll(
+                &mut child,
+                timeout,
+                &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
+                || {},
+            );
             let _ = w_thread.join();
             let out_bytes = out_thread.join().unwrap_or_default();
             let err_bytes = err_thread.join().unwrap_or_default();
-            match status {
-                None => last = format!("model_cmd timed out after {}s", timeout.as_secs()),
-                Some(st) if st.success() => match serde_json::from_slice::<Value>(&out_bytes) {
+            match outcome {
+                WaitOutcome::Cancelled => return Err("interrupted by user".into()),
+                WaitOutcome::TimedOut => last = format!("model_cmd timed out after {}s", timeout.as_secs()),
+                WaitOutcome::Exited(st) if st.success() => match serde_json::from_slice::<Value>(&out_bytes) {
                     Ok(v) => match validate_model_resp(v) {
                         Ok(ok_v) => return Ok(ok_v),
                         Err(e) => last = e,
                     },
                     Err(e) => last = format!("model_cmd invalid JSON: {e}"),
                 },
-                Some(st) => {
+                WaitOutcome::Exited(st) => {
                     let err_s = String::from_utf8_lossy(&err_bytes);
                     let out_s = String::from_utf8_lossy(&out_bytes);
                     let detail = if err_s.trim().is_empty() { out_s.trim() } else { err_s.trim() };
@@ -892,7 +1369,7 @@ impl Agent {
         Err(last)
     }
 
-    fn call_model(&mut self) -> Result<Value, String> {
+    fn call_model(&mut self) -> Result<(Value, bool), String> {
         repair_pairs(&mut self.msgs);
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         if win > 0 && self.ctx * 4 > win * 3 {
@@ -903,17 +1380,15 @@ impl Agent {
         }
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
-            return self.call_model_cmd(&argv, &body);
+            return self.call_model_cmd(&argv, &body).map(|v| (v, false));
         }
         let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
         let base = self.cfg["api_base"].as_str().unwrap_or("");
-        let (url, body) = if is_anthropic {
-            let model = self.cfg["model"].as_str().unwrap_or("");
-            let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(16384);
-            let cache = self.cfg["prompt_cache"].as_bool().unwrap_or(true);
-            (anthropic_url(base), openai_to_anthropic_req(model, max_tok, &self.msgs, cache))
+        let mut want_stream = self.interactive || self.cfg["stream"].as_bool() == Some(true);
+        let url = if is_anthropic {
+            anthropic_url(base)
         } else {
-            (format!("{}/chat/completions", base.trim_end_matches('/')), self.openai_req_body())
+            format!("{}/chat/completions", base.trim_end_matches('/'))
         };
         let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default();
         let agent = ureq::AgentBuilder::new()
@@ -926,6 +1401,9 @@ impl Agent {
         let mut retry_after_s: Option<u64> = None;
         let mut attempt = 0u64;
         loop {
+            if self.cancelled() {
+                return Err("interrupted by user".into());
+            }
             if attempt >= if limited { 10 } else { 4 } {
                 break;
             }
@@ -937,7 +1415,27 @@ impl Agent {
                 } else {
                     2u64.pow(attempt as u32)
                 };
-                thread::sleep(Duration::from_millis(s * self.retry_base_ms));
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                }) {
+                    return Err("interrupted by user".into());
+                }
+            }
+            let mut body = if is_anthropic {
+                let model = self.cfg["model"].as_str().unwrap_or("");
+                let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(16384);
+                let cache = self.cfg["prompt_cache"].as_bool().unwrap_or(true);
+                openai_to_anthropic_req(model, max_tok, &self.msgs, cache)
+            } else {
+                self.openai_req_body()
+            };
+            if want_stream {
+                body["stream"] = json!(true);
+                if !is_anthropic {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
             }
             let mut req = agent.post(&url);
             if is_anthropic {
@@ -949,25 +1447,63 @@ impl Agent {
                 req = req.set("Authorization", &format!("Bearer {key}"));
             }
             match req.send_json(&body) {
-                Ok(r) => match r.into_json::<Value>() {
-                    Ok(v) => {
-                        if is_anthropic {
-                            if v.get("error").is_some_and(|e| !e.is_null()) || v["type"].as_str() == Some("error") {
-                                let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string());
-                                last = format!("model error: {}", truncate(&msg, 600));
-                            } else {
-                                return Ok(anthropic_to_openai_resp(&v));
-                            }
+                Ok(r) => {
+                    let is_sse = r.content_type().to_ascii_lowercase().contains("text/event-stream");
+                    if is_sse {
+                        let interactive = self.interactive;
+                        let mut streamed = false;
+                        let cancel_flag = self.cancel.clone();
+                        let use_global = self.use_global_cancel;
+                        let is_canc = || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
+                        let reader = BufReader::new(r.into_reader());
+                        let parsed = if is_anthropic {
+                            parse_anthropic_sse(reader, &is_canc, |chunk| {
+                                if interactive {
+                                    print!("{chunk}");
+                                    let _ = io::stdout().flush();
+                                    streamed = true;
+                                }
+                            })
                         } else {
-                            match validate_model_resp(v) {
-                                Ok(ok_v) => return Ok(ok_v),
-                                Err(e) => last = e,
+                            parse_openai_sse(reader, &is_canc, |chunk| {
+                                if interactive {
+                                    print!("{chunk}");
+                                    let _ = io::stdout().flush();
+                                    streamed = true;
+                                }
+                            })
+                        };
+                        match parsed {
+                            Ok((_, true)) => return Err("interrupted by user".into()),
+                            Ok((v, false)) => return Ok((v, streamed)),
+                            Err(e) => last = e,
+                        }
+                    } else {
+                        match r.into_json::<Value>() {
+                            Ok(v) => {
+                                if is_anthropic {
+                                    if v.get("error").is_some_and(|e| !e.is_null()) || v["type"].as_str() == Some("error") {
+                                        let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                                        last = format!("model error: {}", truncate(&msg, 600));
+                                    } else {
+                                        return Ok((anthropic_to_openai_resp(&v), false));
+                                    }
+                                } else {
+                                    match validate_model_resp(v) {
+                                        Ok(ok_v) => return Ok((ok_v, false)),
+                                        Err(e) => last = e,
+                                    }
+                                }
                             }
+                            Err(e) => last = format!("bad response body: {e}"),
                         }
                     }
-                    Err(e) => last = format!("bad response body: {e}"),
-                },
+                }
                 Err(ureq::Error::Status(code, r)) => {
+                    if code == 400 && want_stream {
+                        want_stream = false;
+                        continue;
+                    }
                     retry_after_s = if code == 429 { parse_retry_after(r.header("retry-after")) } else { None };
                     let t = r.into_string().unwrap_or_default();
                     last = format!("HTTP {code}: {}", truncate(&t, 600));
@@ -995,6 +1531,15 @@ impl Agent {
         let pout = self.cfg["price_out_per_m"].as_f64().unwrap_or(0.0) / 1e6;
         self.save("running");
         loop {
+            if self.interactive && self.cancelled() {
+                repair_pairs(&mut self.msgs);
+                self.event("interrupted", json!({}));
+                self.save("idle");
+                clear_cancelled();
+                self.cancel.store(false, Ordering::SeqCst);
+                println!("\n[interrupted — ready for next prompt]");
+                return 130;
+            }
             if let Some(w) = self.reload_if_edited() {
                 self.msgs.push(w);
             }
@@ -1010,20 +1555,32 @@ impl Agent {
             };
             if let Some(why) = over {
                 self.event("stop", json!({"reason": why}));
-                self.save("limit");
+                self.save(if self.interactive { "idle" } else { "limit" });
                 eprintln!("nib: stopped at {why} {}", self.meter());
                 return 2;
             }
             self.turn += 1;
-            let resp = match self.call_model() {
+            let (resp, streamed) = match self.call_model() {
                 Ok(v) => v,
                 Err(e) => {
+                    if self.interactive && self.cancelled() {
+                        repair_pairs(&mut self.msgs);
+                        self.event("interrupted", json!({}));
+                        self.save("idle");
+                        clear_cancelled();
+                        self.cancel.store(false, Ordering::SeqCst);
+                        println!("\n[interrupted — ready for next prompt]");
+                        return 130;
+                    }
                     self.event("stop", json!({"reason": "model_error", "error": e}));
-                    self.save("error");
+                    self.save(if self.interactive { "idle" } else { "error" });
                     eprintln!("nib: model call failed: {e}");
                     return 1;
                 }
             };
+            if self.interactive && streamed {
+                println!();
+            }
             let u = &resp["usage"];
             let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
             let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
@@ -1071,15 +1628,26 @@ impl Agent {
                 self.empties += 1;
                 self.event("empty_reply", json!({"n": self.empties}));
                 self.msgs.pop();
-                thread::sleep(Duration::from_millis(10 * self.empties * self.retry_base_ms));
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                let _ = sleep_interruptible(Duration::from_millis(10 * self.empties * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                });
                 continue;
             }
             self.empties = 0;
             if calls.is_empty() {
                 self.event("stop", json!({"reason": "done"}));
-                self.save("done");
-                println!("{content}");
-                eprintln!("nib: done {}", self.meter());
+                if self.interactive {
+                    if !streamed && !content.trim().is_empty() {
+                        println!("{content}");
+                    }
+                    self.save("idle");
+                } else {
+                    self.save("done");
+                    println!("{content}");
+                    eprintln!("nib: done {}", self.meter());
+                }
                 return 0;
             }
             self.save("running");
@@ -1097,7 +1665,7 @@ impl Agent {
                 } else if args.is_null() {
                     "error: arguments were not valid JSON".to_string()
                 } else {
-                    if !self.quiet {
+                    if !self.quiet && !self.interactive {
                         eprintln!("$ {}", truncate(args["command"].as_str().unwrap_or(""), 300));
                     }
                     let mut o = self.bash(&args);
@@ -1120,6 +1688,9 @@ impl Agent {
                     out.push_str(&self.meter());
                 }
                 results.push((call["id"].clone(), out));
+                if self.interactive && self.cancelled() {
+                    break;
+                }
             }
             let edit_warn = self.reload_if_edited();
             let has_inflight_call = self.msgs.last().and_then(|m| m["tool_calls"].as_array()).is_some_and(|tcs| {
@@ -1134,7 +1705,16 @@ impl Agent {
             if let Some(w) = edit_warn {
                 self.msgs.push(w);
             }
-            if !self.quiet {
+            if self.interactive && self.cancelled() {
+                repair_pairs(&mut self.msgs);
+                self.event("interrupted", json!({}));
+                self.save("idle");
+                clear_cancelled();
+                self.cancel.store(false, Ordering::SeqCst);
+                println!("\n[interrupted — ready for next prompt]");
+                return 130;
+            }
+            if !self.quiet && !self.interactive {
                 eprintln!("{}", self.meter());
             }
             self.save("running");
@@ -1308,6 +1888,48 @@ fn cmd_init(root: &Path) {
     println!("{}", d.display());
 }
 
+fn build_initial_messages(root: &Path, cfg: &Value, name: &str, tpath: &Path, goal_text: &str) -> Vec<Value> {
+    let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
+    let sys = custom
+        .as_deref()
+        .unwrap_or(PROMPT)
+        .replace("{transcript}", &tpath.to_string_lossy())
+        .replace("{nibdir}", &root.join(".nib").to_string_lossy());
+    let mut first = String::new();
+    if let Ok(a) = fs::read_to_string(root.join("AGENTS.md")) {
+        first.push_str(a.trim());
+        first.push_str("\n\n");
+    }
+    if cfg["skills"].as_str() != Some("off") {
+        let home = home_dir();
+        first.push_str(&skills_block(&find_skills(root, home.as_deref())));
+    }
+    // With a custom shell the commands run somewhere else, so the host path would mislead.
+    if cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
+        first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
+    } else {
+        first.push_str(&format!("You are agent \"{name}\".\n\nGoal: {}", goal_text.trim()));
+    }
+    vec![json!({"role": "system", "content": sys}), json!({"role": "user", "content": first})]
+}
+
+fn check_model_configured(cfg: &Value) {
+    if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
+        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-4.7 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+    }
+}
+
+fn setup_agent_env(root: &Path, name: &str) {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(bin) = exe.parent() {
+            env::set_var("PATH", prepend_path(bin));
+        }
+    }
+    env::set_var("NIB_ROOT", root);
+    env::set_var("NIB_AGENT", name);
+    let _ = env::set_current_dir(root);
+}
+
 fn cmd_run(root: &Path, args: &[String]) -> i32 {
     let (mut name, mut detach, mut goal, mut over) = ("main".to_string(), false, None::<String>, vec![]);
     let mut i = 0;
@@ -1360,9 +1982,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         return 0;
     }
     let cfg = load_config(root, &over);
-    if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
-        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-4.7 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
-    }
+    check_model_configured(&cfg);
     let goal_text = match goal.strip_prefix('@') {
         Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
         None => goal,
@@ -1372,36 +1992,11 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     repair_pairs(&mut msgs);
     let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
     if msgs.is_empty() {
-        let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
-        let sys = custom.as_deref().unwrap_or(PROMPT).replace("{transcript}", &tpath.to_string_lossy()).replace("{nibdir}", &root.join(".nib").to_string_lossy());
-        let mut first = String::new();
-        if let Ok(a) = fs::read_to_string(root.join("AGENTS.md")) {
-            first.push_str(a.trim());
-            first.push_str("\n\n");
-        }
-        if cfg["skills"].as_str() != Some("off") {
-            let home = home_dir();
-            first.push_str(&skills_block(&find_skills(root, home.as_deref())));
-        }
-        // With a custom shell the commands run somewhere else, so the host path would mislead.
-        if cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
-            first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
-        } else {
-            first.push_str(&format!("You are agent \"{name}\".\n\nGoal: {}", goal_text.trim()));
-        }
-        msgs.push(json!({"role": "system", "content": sys}));
-        msgs.push(json!({"role": "user", "content": first}));
+        msgs = build_initial_messages(root, &cfg, &name, &tpath, &goal_text);
     } else {
         msgs.push(json!({"role": "user", "content": goal_text}));
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(bin) = exe.parent() {
-            env::set_var("PATH", prepend_path(bin));
-        }
-    }
-    env::set_var("NIB_ROOT", root);
-    env::set_var("NIB_AGENT", &name);
-    let _ = env::set_current_dir(root);
+    setup_agent_env(root, &name);
     let mut a = Agent {
         dir,
         cfg,
@@ -1417,12 +2012,294 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         start: Instant::now(),
         bg: 0,
         quiet: env::var("NIB_QUIET").is_ok(),
+        interactive: false,
+        color: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        use_global_cancel: false,
         retry_base_ms: 1000,
         last_cmd: String::new(),
         repeats: 0,
     };
     a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&goal_text, 2000)}));
     a.run()
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SlashAction {
+    Continue,
+    Exit,
+}
+
+fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    match cmd {
+        "/help" | "/h" | "/?" => {
+            println!("Interactive commands:");
+            println!("  /help               show this help");
+            println!("  /skills             list discovered SKILL.md files");
+            println!("  /ls                 list agents (status, turn, cost, min)");
+            println!("  /diff               show git status and diff in workspace");
+            println!("  /compact [keep]     elide stale tool outputs (default keep=6)");
+            println!("  /cost               show tokens, cached tokens, cost, transcript size");
+            println!("  /model [NAME]       show or switch model for next turn");
+            println!("  /msg <NAME|all> <t> send an inbox message to another agent");
+            println!("  /clear              reset conversation history for a new task");
+            println!("  /exit | /quit       save state and exit");
+        }
+        "/skills" => {
+            let sk = find_skills(root, home_dir().as_deref());
+            if sk.is_empty() {
+                println!("(no skills found in .nib/skills/ or ~/.config/nib/skills/)");
+            } else {
+                for (n, d, p) in sk {
+                    println!("  {n:<28} {d} ({})", p.display());
+                }
+            }
+        }
+        "/ls" => {
+            if bin_dispatch(root, "ls", &[]).is_none() {
+                cmd_ls(root);
+            }
+        }
+        "/diff" => {
+            let run_git = |args: &[&str]| -> String {
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .output()
+                    .map(|o| {
+                        let s = String::from_utf8_lossy(&o.stdout);
+                        let e = String::from_utf8_lossy(&o.stderr);
+                        if s.trim().is_empty() { e.to_string() } else { s.to_string() }
+                    })
+                    .unwrap_or_else(|e| format!("git unavailable: {e}"))
+            };
+            let st = run_git(&["status", "-s"]);
+            let diff = run_git(&["diff"]);
+            if st.trim().is_empty() && diff.trim().is_empty() {
+                println!("(clean working tree)");
+            } else {
+                if !st.trim().is_empty() {
+                    println!("{}", st.trim_end());
+                }
+                if !diff.trim().is_empty() {
+                    println!("{}", truncate(diff.trim_end(), 4000));
+                }
+            }
+        }
+        "/compact" => {
+            let keep: usize = rest.parse().unwrap_or(6);
+            let before_bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
+            let elided = elide_old(&mut agent.msgs, keep);
+            let after_bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
+            agent.event("compacted", json!({"elided": elided, "before": before_bytes, "after": after_bytes, "keep": keep}));
+            agent.save("idle");
+            println!("compacted: elided {elided} stale tool outputs ({before_bytes} -> {after_bytes} B, {} msgs)", agent.msgs.len());
+        }
+        "/cost" => {
+            let bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
+            let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
+            let pct = agent.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
+            println!(
+                "model={} turn={} ctx={}/{} ({}%) tok_in={} cached={} tok_out={} cost=${:.4} elapsed={}s transcript={}B",
+                agent.cfg["model"].as_str().unwrap_or(""),
+                agent.turn,
+                agent.ctx,
+                win,
+                pct,
+                agent.tok_in,
+                agent.tok_cached,
+                agent.tok_out,
+                agent.cost,
+                agent.start.elapsed().as_secs(),
+                bytes
+            );
+        }
+        "/model" => {
+            if rest.is_empty() {
+                println!("model: {}", agent.cfg["model"].as_str().unwrap_or("(unset)"));
+            } else {
+                agent.cfg["model"] = json!(rest);
+                println!("model -> {rest}");
+            }
+        }
+        "/msg" => {
+            let mut mp = rest.splitn(2, char::is_whitespace);
+            let to = mp.next().unwrap_or("").trim();
+            let text = mp.next().unwrap_or("").trim();
+            if to.is_empty() || text.is_empty() {
+                println!("usage: /msg <NAME|all> <text>");
+            } else {
+                let margs = vec![to.to_string(), text.to_string()];
+                if bin_dispatch(root, "msg", &margs).is_none() {
+                    cmd_msg(root, &margs);
+                }
+            }
+        }
+        "/clear" => {
+            agent.msgs.clear();
+            agent.ctx = 0;
+            agent.last_written.clear();
+            agent.save("idle");
+            println!("conversation cleared");
+        }
+        "/exit" | "/quit" => {
+            agent.save("done");
+            return SlashAction::Exit;
+        }
+        _ => println!("unknown command {cmd} (try /help)"),
+    }
+    SlashAction::Continue
+}
+
+fn run_interactive_loop(
+    agent: &mut Agent,
+    root: &Path,
+    name: &str,
+    initial_goal: Option<&str>,
+    reader: &mut dyn BufRead,
+) -> i32 {
+    let ver = env!("CARGO_PKG_VERSION");
+    let mod_s = agent.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
+    let skills = find_skills(root, home_dir().as_deref());
+    if agent.color {
+        println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills (\x1b[36m/skills\x1b[0m)", skills.len());
+        println!("\x1b[2mcommands: /help /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
+    } else {
+        println!("nib {ver} · {mod_s} · {} skills (/skills)", skills.len());
+        println!("commands: /help /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn");
+    }
+
+    let run_prompt = |agent: &mut Agent, prompt_text: &str| {
+        if agent.msgs.is_empty() {
+            let tpath = agent.dir.join("transcript.json");
+            agent.msgs = build_initial_messages(root, &agent.cfg, name, &tpath, prompt_text);
+        } else {
+            agent.msgs.push(json!({"role": "user", "content": prompt_text}));
+        }
+        let _ = agent.run();
+    };
+
+    if let Some(g) = initial_goal.map(str::trim).filter(|s| !s.is_empty()) {
+        run_prompt(agent, g);
+    }
+
+    loop {
+        println!("\n{}", agent.status_bar());
+        if agent.color {
+            print!("\x1b[38;5;208m\x1b[1mnib>\x1b[0m ");
+        } else {
+            print!("nib> ");
+        }
+        let _ = io::stdout().flush();
+        if agent.use_global_cancel {
+            clear_cancelled();
+        }
+        agent.cancel.store(false, Ordering::SeqCst);
+
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                println!();
+                agent.save("done");
+                return 0;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if agent.use_global_cancel {
+                    clear_cancelled();
+                }
+                agent.cancel.store(false, Ordering::SeqCst);
+                println!();
+                continue;
+            }
+            Err(e) => {
+                eprintln!("nib: input error: {e}");
+                agent.save("error");
+                return 1;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            if handle_slash(agent, root, trimmed) == SlashAction::Exit {
+                return 0;
+            }
+            continue;
+        }
+        run_prompt(agent, trimmed);
+    }
+}
+
+fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
+    let (mut name, mut goal, mut over) = ("main".to_string(), None::<String>, vec![]);
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-n" && i + 1 < args.len() {
+            name = args[i + 1].clone();
+            i += 1;
+        } else if let Some((k, v)) = a.split_once('=').filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            over.push((k.to_string(), v.to_string()));
+        } else if goal.is_none() {
+            goal = Some(a.clone());
+        } else {
+            die(&format!("unexpected argument: {a}"));
+        }
+        i += 1;
+    }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        die("bad agent name");
+    }
+    let dir = agents_dir(root).join(&name);
+    if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
+        die(&format!("agent {name} is already running; use nib msg {name} <text>"));
+    }
+    fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
+    let cfg = load_config(root, &over);
+    check_model_configured(&cfg);
+    let goal_text = goal.map(|g| match g.strip_prefix('@') {
+        Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
+        None => g,
+    });
+    let tpath = dir.join("transcript.json");
+    let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    repair_pairs(&mut msgs);
+    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
+    setup_agent_env(root, &name);
+    install_sigint_handler();
+    let color = (io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1");
+    let mut a = Agent {
+        dir,
+        cfg,
+        msgs,
+        last_written: String::new(),
+        turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
+        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
+        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
+        empties: 0,
+        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
+        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
+        start: Instant::now(),
+        bg: 0,
+        quiet: false,
+        interactive: true,
+        color,
+        cancel: Arc::new(AtomicBool::new(false)),
+        use_global_cancel: true,
+        retry_base_ms: 1000,
+        last_cmd: String::new(),
+        repeats: 0,
+    };
+    a.event("start", json!({"model": a.cfg["model"], "interactive": true}));
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    run_interactive_loop(&mut a, root, &name, goal_text.as_deref(), &mut locked)
 }
 
 fn cmd_ls(root: &Path) {
@@ -1505,10 +2382,19 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let root = find_root();
     let code = match args.first().map(|s| s.as_str()) {
-        None | Some("-h") | Some("--help") | Some("help") => {
+        None => {
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                cmd_interactive(&root, &[])
+            } else {
+                println!("{HELP}");
+                0
+            }
+        }
+        Some("-h") | Some("--help") | Some("help") => {
             println!("{HELP}");
             0
         }
+        Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..]),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
             0
@@ -1578,7 +2464,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
     struct TempDir(PathBuf);
@@ -1611,6 +2496,10 @@ mod tests {
             start: Instant::now(),
             bg: 0,
             quiet: true,
+            interactive: false,
+            color: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            use_global_cancel: false,
             retry_base_ms: 1,
             last_cmd: String::new(),
             repeats: 0,
@@ -2203,6 +3092,10 @@ print(json.dumps(out))
             start: Instant::now(),
             bg: 0,
             quiet: true,
+            interactive: false,
+            color: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            use_global_cancel: false,
             retry_base_ms: 1,
             last_cmd: String::new(),
             repeats: 0,
@@ -2214,5 +3107,146 @@ print(json.dumps(out))
         assert_eq!(meta["tok_in"], 150);
         assert_eq!(meta["tok_out"], 35);
         assert_eq!(meta["tok_cached"], 70);
+    }
+
+    #[test]
+    fn test_openai_sse_streaming_text_and_tool_calls() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"ba\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"sh\",\"arguments\":\"and\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut streamed = String::new();
+        let (resp, cancelled) = parse_openai_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t)).unwrap();
+        assert!(!cancelled);
+        assert_eq!(streamed, "Hello ");
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(resp["choices"][0]["message"]["content"], "Hello ");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["id"], "call_abc");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
+        assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 60);
+    }
+
+    #[test]
+    fn test_anthropic_sse_streaming_text_and_tool_use() {
+        let sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":80}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Check \"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut streamed = String::new();
+        let (resp, cancelled) = parse_anthropic_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t)).unwrap();
+        assert!(!cancelled);
+        assert_eq!(streamed, "Check ");
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["id"], "tu_1");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"pwd\"}");
+        assert_eq!(resp["usage"]["prompt_tokens"], 95);
+        assert_eq!(resp["usage"]["completion_tokens"], 15);
+        assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 80);
+    }
+
+    #[test]
+    fn test_cancel_flag_interrupts_bash() {
+        let tmp = TempDir::new("cancel-bash");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut agent = test_agent(dir, defaults(), vec![]);
+        agent.interactive = true;
+        let flag = agent.cancel.clone();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let py = test_python();
+        let res = agent.bash(&json!({"command": format!("{py} -c \"import time; time.sleep(10)\""), "timeout_s": 20}));
+        stopper.join().unwrap();
+        assert!(res.contains("[interrupted by user while executing bash]"), "unexpected res: {res}");
+    }
+
+    #[test]
+    fn test_interactive_repl_slash_commands_and_multiturn_streaming() {
+        let tmp = TempDir::new("repl");
+        let root = &tmp.0;
+        let dir = root.join(".nib/agents/main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::create_dir_all(root.join(".nib/skills/demo")).unwrap();
+        fs::write(root.join(".nib/skills/demo/SKILL.md"), "---\nname: demo\ndescription: Demo skill.\n---\nBody\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_responses = vec![
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Running check.\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo repl_ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Verified repl_ok.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":45,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":35}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Follow-up complete.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":55,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":45}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ];
+        let handle = thread::spawn(move || {
+            for sse in sse_responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("stream-test");
+        cfg["api_base"] = json!(format!("http://{addr}/v1"));
+        cfg["api_format"] = json!("openai");
+        let mut agent = test_agent(dir.clone(), cfg, vec![]);
+        agent.interactive = true;
+
+        let script = "/help\n/skills\n/ls\nrun echo check\n/cost\n/compact 2\nnow finish up\n/exit\n";
+        let mut cursor = io::Cursor::new(script.as_bytes());
+        let rc = run_interactive_loop(&mut agent, root, "main", None, &mut cursor);
+        handle.join().unwrap();
+
+        assert_eq!(rc, 0);
+        assert_eq!(agent.turn, 3);
+        assert_eq!(agent.tok_cached, 90);
+        assert_eq!(read_meta(&dir)["status"], "done");
+        assert!(agent.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("repl_ok")));
     }
 }
