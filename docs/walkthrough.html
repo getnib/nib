@@ -103,7 +103,7 @@
       </nav>
     </header>
 
-    <div class="badge mono">Architecture Notes · main (v0.2.6+)</div>
+    <div class="badge mono">Architecture Notes · v0.2.7</div>
     <h1>Inside <span class="accent">nib</span>: 1 Rust file, 3 crates</h1>
     <p class="lead">
       <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in one
@@ -115,11 +115,11 @@
     </p>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">5,201 LOC</div><div class="stat-lbl">core Rust on main (7,017 w/ tests)</div></div>
+      <div class="stat"><div class="stat-num mono">5,201 LOC</div><div class="stat-lbl">core Rust in v0.2.7 (7,017 w/ tests)</div></div>
       <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc (Unix)</div></div>
-      <div class="stat"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO + strip release binary (main)</div></div>
+      <div class="stat"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO + strip release binary (v0.2.7)</div></div>
       <div class="stat"><div class="stat-num mono">2.24 ms</div><div class="stat-lbl">median cold start (2.80 MB RSS)</div></div>
-      <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on main (-91.0% in v0.2.1 trace)</div></div>
+      <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on v0.2.7 (-91.0% in v0.2.1 trace)</div></div>
     </div>
 
     <article>
@@ -219,7 +219,7 @@
           <strong>Local verification ($0 mock server, not a live LLM run):</strong>
           <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> triggers
           <code>transcript_edited</code> (<code>7 -&gt; 3</code> messages) on Turn 3, cutting Turn 4 HTTP request bytes by
-          <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>main</code>) before all 5 SemVer unit tests
+          <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>v0.2.7</code>) before all 5 SemVer unit tests
           pass. Inspect the recorded <code>v0.2.1</code> capture (<code>-91.0%</code>, <code>25,230 -&gt; 2,277 B</code>)
           request-by-request in the <a class="ext" href="./trace.html">Trace Viewer</a>.
         </div>
@@ -299,7 +299,7 @@ NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py
 python3 bench/compaction.py</pre>
         <p>
           Release builds enable LTO, single codegen unit, symbol stripping, and <code>panic = "abort"</code> in
-          <code>Cargo.toml</code>, yielding a <code>2.63 MB</code> Linux <code>x86_64</code> binary on <code>main</code>
+          <code>Cargo.toml</code>, yielding a <code>2.63 MB</code> Linux <code>x86_64</code> binary in <code>v0.2.7</code>
           with a median cold start of <code>2.24 ms</code> via <code>./bench/footprint.sh</code> (and <code>4.18 ms</code> vs
           <code>46.49 ms</code> for <code>python3 -c ''</code> and <code>65.85 ms</code> for <code>node -e ''</code> via
           <code>./bench/compare.sh</code>).

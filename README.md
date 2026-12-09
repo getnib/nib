@@ -35,7 +35,7 @@
 `nib` ships the entire harness in **1 Rust file** (`5,201` lines of core implementation, `7,017` lines total with `35` unit & integration tests, `3` direct crates, `2.63 MB` stripped binary, `2.24 ms` median cold start). It gives the model **one `bash` tool**, an **editable `transcript.json`** on disk, a live **cost and context meter**, built-in **subscription auto-detection** (`nib setup`), **`nib acp`** stdio support for modern agent IDEs, standalone **`/goal`** continuation loops, and **self-editable `.nib/bin/` swarms**.
 
 <p align="center">
-  <img src="assets/anim_live_cli.gif" alt="nib interactive CLI: 2.02 ms boot, SSE streaming with one bash tool, Ctrl-C interrupt, !shell escape, /goal continuation, and multi-agent swarms" width="880">
+  <img src="assets/anim_live_cli.gif" alt="nib v0.2.7 interactive CLI: 2.24 ms boot, SSE streaming with one bash tool, Ctrl-C interrupt, !shell escape, /goal continuation, and multi-agent swarms" width="880">
 </p>
 
 ---
@@ -106,7 +106,7 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
   <img src="assets/anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired dev pilot: nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10)" width="880">
 </p>
 
-### Verified `nib` Runtime &amp; Compaction Suite (`main`, `$0` Mock)
+### Verified `nib` Runtime &amp; Compaction Suite (`v0.2.7`, `$0` Mock)
 
 Every runtime, startup, compaction, swarm, and CI check below runs locally in seconds with **zero API key**:
 
@@ -123,7 +123,7 @@ Every runtime, startup, compaction, swarm, and CI check below runs locally in se
 
 ## Why `nib`?
 
-| | `nib` (`main`) | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.7`) | Typical TS / Python Harnesses |
 | --- | --- | --- |
 | **Source footprint** | **1 Rust file** (`5,201` core LOC, `7,017` total) | 50-500+ source files across UI, SDKs, wrappers |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Node / Python runtime + dozens of packages |
@@ -355,7 +355,7 @@ Browse all patterns in [`recipes/README.md`](recipes/README.md).
 ## Examples
 
 - [Inside `nib`: 1-File Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html): zero-SDK Anthropic/OpenAI translation, process-group timeouts, lock-safe `transcript.json`, and `.nib/bin/` dispatch
-- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)): deterministic test-harness trace cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes on `v0.2.1`; `-90.0%` on current `main`) via synchronous `transcript_edited`
+- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)): deterministic test-harness trace cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes on `v0.2.1`; `-90.0%` on `v0.2.7`) via synchronous `transcript_edited`
 - [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md): zero-API-key harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
 - [Self-compacting transcript](examples/self-compacting/README.md): let the model prune its own `transcript.json`
 - [Multi-agent swarm](examples/multi-agent-swarm/README.md): detached peers, atomic inbox messaging, shared transcripts
