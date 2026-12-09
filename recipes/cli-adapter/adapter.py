@@ -61,7 +61,7 @@ def forward_openai(req: dict[str, Any]) -> dict[str, Any]:
 
 def run_claude_cli(req: dict[str, Any]) -> dict[str, Any]:
     bin_path = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
-    model = str(req.get("model") or "claude-sonnet-4-5")
+    model = str(req.get("model") or "claude-sonnet-5-5")
     effort = str(req.get("reasoning_effort") or "").strip()
     sys_parts = [
         "EXTERNAL TOOL MODE: You have no built-in tools. Use tool_calls to run `bash` "

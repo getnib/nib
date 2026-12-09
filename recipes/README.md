@@ -2,7 +2,7 @@
 
 `nib` keeps its Rust kernel tiny (`nib _run`, `_edit`, `_ls`, `_msg`, `_tail`, `_stop`) and exposes the multi-agent orchestration layer as plain executable shell scripts in `.nib/bin/`.
 
-Drop any recipe below into `.nib/bin/` and make it executable (`chmod +x`) — **no Rust recompilation needed**:
+Drop any recipe below into `.nib/bin/` and make it executable (`chmod +x`), **no Rust recompilation needed**:
 
 | Recipe | File | What it does |
 | --- | --- | --- |

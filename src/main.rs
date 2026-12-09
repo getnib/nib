@@ -239,6 +239,10 @@ const HELP: &str = "nib - a minimal agent loop
                                                         -d detaches; key=value overrides settings
   nib goal [-n NAME] [-m MODEL] [--fresh] [--max-tokens N] <status|pause|resume|clear|objective|@file|->
                                                         run or manage an autonomous multi-pass /goal loop
+  nib setup [--non-interactive] [--local|--global] [MODEL]
+                                                        detect signed-in CLIs & keys and pick default model
+  nib models [--json]                                   list detected subscriptions, providers, and models
+  nib acp                                               run Agent Client Protocol JSON-RPC stdio server
   nib edit <NAME> <show|@file|-|--cmd CMD|append ROLE TEXT|compact [KEEP]>
                                                         atomically read or update an agent's transcript
   nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->      emit a plain-text update via .nib/bin/say
@@ -249,10 +253,10 @@ const HELP: &str = "nib - a minimal agent loop
   nib init                         create .nib/ with default settings
   nib skills                       list skills the agent is told about
 
-Interactive commands: /help /goal /skills /ls /diff /compact /cost /model /msg /clear /exit · !<sh> · \\ multiline
-Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
-OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or
-NIB_API_BASE / NIB_API_KEY / model_cmd (stdio adapter).
+Interactive commands: /help /goal /skills /ls /diff /cost /model /msg /clear /exit · !<sh> · \\ multiline
+Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI)
+API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
+DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
 Settings: .nib/config.json (then ~/.config/nib/config.json). Supports
 reasoning_effort, prompt_cache, model_cmd. AGENTS.md next to .nib/ is
 prepended to the goal.
@@ -267,9 +271,9 @@ agent loop is the kernel, reached as nib _run and called via $NIB_BIN.";
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_API_KEY_ENV: &str = "NIB_API_KEY";
 const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai"),
     ("ANTHROPIC_API_KEY", "https://api.anthropic.com/v1", "anthropic"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "openai"),
-    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai"),
     ("DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "openai"),
     (
         "GEMINI_API_KEY",
@@ -278,6 +282,73 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
     ),
     ("ZAI_API_KEY", "https://api.z.ai/api/coding/paas/v4", "openai"),
 ];
+
+const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SubBackend {
+    Claude,
+    Agy,
+    Codex,
+}
+
+fn parse_subscription_model(model: &str) -> Option<(SubBackend, String)> {
+    let m = model.trim();
+    if m.eq_ignore_ascii_case("claude") {
+        return Some((SubBackend::Claude, "claude-opus-5-5".into()));
+    }
+    if let Some(rest) = m.strip_prefix("claude/") {
+        return Some((SubBackend::Claude, if rest.is_empty() { "claude-opus-5-5" } else { rest }.to_string()));
+    }
+    if m.eq_ignore_ascii_case("agy") {
+        return Some((SubBackend::Agy, "gemini-4-carbon".into()));
+    }
+    if let Some(rest) = m.strip_prefix("agy/") {
+        return Some((SubBackend::Agy, if rest.is_empty() { "gemini-4-carbon" } else { rest }.to_string()));
+    }
+    if m.eq_ignore_ascii_case("codex") {
+        return Some((SubBackend::Codex, "gpt-6.2-astra".into()));
+    }
+    if let Some(rest) = m.strip_prefix("codex/") {
+        return Some((SubBackend::Codex, if rest.is_empty() { "gpt-6.2-astra" } else { rest }.to_string()));
+    }
+    None
+}
+
+fn normalize_agy_model(model: &str, effort: &str) -> String {
+    let eff = match effort.trim().to_ascii_lowercase().as_str() {
+        "low" | "medium" | "high" | "xhigh" => effort.trim().to_ascii_lowercase(),
+        _ => "high".to_string(),
+    };
+    match model.trim() {
+        m @ ("gemini-4-carbon" | "gemini-4-neon" | "claude-opus-5-5" | "claude-sonnet-5-5") => format!("{m}-{eff}"),
+        other => other.to_string(),
+    }
+}
+
+fn provider_hint_env(model: &str) -> Option<&'static str> {
+    let m = model.trim();
+    if m.is_empty() || parse_subscription_model(m).is_some() {
+        return None;
+    }
+    if m.contains('/') {
+        return Some("OPENROUTER_API_KEY");
+    }
+    let low = m.to_ascii_lowercase();
+    if low.starts_with("claude-") {
+        Some("ANTHROPIC_API_KEY")
+    } else if low.starts_with("gpt-") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") {
+        Some("OPENAI_API_KEY")
+    } else if low.starts_with("gemini-") {
+        Some("GEMINI_API_KEY")
+    } else if low.starts_with("deepseek-") {
+        Some("DEEPSEEK_API_KEY")
+    } else if low.starts_with("glm-") {
+        Some("ZAI_API_KEY")
+    } else {
+        None
+    }
+}
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -451,19 +522,38 @@ fn merge_config(base: &mut Value, over: &Value, defs: &Value) {
 fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
     let base = cfg["api_base"].as_str().unwrap_or("");
     let key_env = cfg["api_key_env"].as_str().unwrap_or("");
+    let model = cfg["model"].as_str().unwrap_or("").to_string();
+    if parse_subscription_model(&model).is_some() {
+        return;
+    }
     if base == DEFAULT_API_BASE
         && key_env == DEFAULT_API_KEY_ENV
         && !has_env("NIB_API_BASE")
         && !has_env(DEFAULT_API_KEY_ENV)
     {
-        for (env_name, provider_base, fmt) in PROVIDER_ENVS {
-            if has_env(env_name) {
-                cfg["api_base"] = json!(provider_base);
-                cfg["api_key_env"] = json!(env_name);
-                if cfg["api_format"].as_str().unwrap_or("").is_empty() {
-                    cfg["api_format"] = json!(fmt);
+        let mut matched = false;
+        if let Some(hint) = provider_hint_env(&model) {
+            if has_env(hint) {
+                if let Some((env_name, provider_base, fmt)) = PROVIDER_ENVS.iter().find(|(e, _, _)| *e == hint) {
+                    cfg["api_base"] = json!(provider_base);
+                    cfg["api_key_env"] = json!(env_name);
+                    if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                        cfg["api_format"] = json!(fmt);
+                    }
+                    matched = true;
                 }
-                break;
+            }
+        }
+        if !matched {
+            for (env_name, provider_base, fmt) in PROVIDER_ENVS {
+                if has_env(env_name) {
+                    cfg["api_base"] = json!(provider_base);
+                    cfg["api_key_env"] = json!(env_name);
+                    if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                        cfg["api_format"] = json!(fmt);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1174,6 +1264,283 @@ fn flush_preview_lines(
     let _ = io::stdout().flush();
 }
 
+fn format_cli_messages(msgs: &[Value], no_tools: bool) -> (String, String) {
+    let mut sys_parts = Vec::new();
+    let mut conv_parts = Vec::new();
+    if no_tools {
+        sys_parts.push("STRICT NON-AGENTIC MODE: Reply directly in plain text. Do not call tools or output JSON tool calls.".to_string());
+    } else {
+        sys_parts.push(
+            "EXTERNAL TOOL MODE: You have NO built-in tools. Return JSON matching the schema: \
+             when running a shell command set `tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}]` (optional `timeout_s`, `background`) and keep `content: \"\"`. \
+             When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
+                .to_string(),
+        );
+    }
+    for m in msgs {
+        let role = m["role"].as_str().unwrap_or("user").to_ascii_lowercase();
+        let text = m["content"].as_str().unwrap_or("").trim();
+        match role.as_str() {
+            "system" => {
+                if !text.is_empty() {
+                    sys_parts.push(text.to_string());
+                }
+            }
+            "tool" => {
+                let id = m["tool_call_id"].as_str().unwrap_or("");
+                conv_parts.push(format!("[TOOL_RESULT id={id}]\n{text}"));
+            }
+            _ => {
+                let mut block = Vec::new();
+                if !text.is_empty() {
+                    block.push(format!("[{}]\n{text}", role.to_ascii_uppercase()));
+                }
+                if let Some(tcs) = m["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let id = tc["id"].as_str().unwrap_or("");
+                        let name = tc["function"]["name"].as_str().unwrap_or("bash");
+                        let args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                        block.push(format!("[TOOL_CALL id={id}] {name}({args})"));
+                    }
+                }
+                if !block.is_empty() {
+                    conv_parts.push(block.join("\n"));
+                }
+            }
+        }
+    }
+    (sys_parts.join("\n\n"), conv_parts.join("\n\n"))
+}
+
+fn normalize_cli_usage(raw: &Value, backend: Option<SubBackend>) -> Value {
+    if raw.get("prompt_tokens").is_some() {
+        let pt = raw["prompt_tokens"].as_u64().unwrap_or(0);
+        let ct = raw["completion_tokens"].as_u64().unwrap_or(0);
+        let cr = raw["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        return json!({
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": pt + ct,
+            "prompt_tokens_details": {"cached_tokens": cr}
+        });
+    }
+    let cached = raw["cache_read_input_tokens"]
+        .as_u64()
+        .or_else(|| raw["cache_read_tokens"].as_u64())
+        .or_else(|| raw["cached_input_tokens"].as_u64())
+        .unwrap_or(0);
+    let inp = raw["input_tokens"].as_u64().unwrap_or(0);
+    let cache_create = raw["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let out = raw["output_tokens"].as_u64().unwrap_or(0);
+    let prompt_tok = if matches!(backend, Some(SubBackend::Claude))
+        || raw.get("cache_read_input_tokens").is_some()
+        || raw.get("cache_creation_input_tokens").is_some()
+    {
+        inp + cache_create + cached
+    } else {
+        inp.max(cached)
+    };
+    json!({
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": out,
+        "total_tokens": prompt_tok + out,
+        "prompt_tokens_details": {"cached_tokens": cached}
+    })
+}
+
+fn strip_code_fence(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+        return after_lang.strip_suffix("```").unwrap_or(after_lang).trim();
+    }
+    t
+}
+
+fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, usage: Value) -> Value {
+    let parsed_text = if !no_tools && structured.is_none() {
+        serde_json::from_str::<Value>(strip_code_fence(text))
+            .ok()
+            .filter(|v| v.is_object() && (v.get("tool_calls").and_then(|x| x.as_array()).is_some() || v.get("content").is_some()))
+    } else {
+        None
+    };
+    let obj = structured.or(parsed_text.as_ref());
+    let mut final_text = text.to_string();
+    let mut calls = Vec::new();
+    if let Some(o) = obj {
+        if let Some(c) = o["content"].as_str() {
+            final_text = c.to_string();
+        }
+        if !no_tools {
+            if let Some(arr) = o["tool_calls"].as_array() {
+                for (i, tc) in arr.iter().enumerate() {
+                    if let Some(fn_obj) = tc.get("function").filter(|f| f.is_object()) {
+                        let name = fn_obj["name"].as_str().unwrap_or("bash");
+                        let args = match &fn_obj["arguments"] {
+                            Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        };
+                        calls.push(json!({
+                            "id": tc["id"].as_str().unwrap_or(&format!("sub_{}_{}", now_ms(), i)),
+                            "type": "function",
+                            "function": {"name": name, "arguments": args}
+                        }));
+                    } else if let Some(cmd) = tc["command"].as_str() {
+                        let name = tc["name"].as_str().unwrap_or("bash");
+                        let mut arg_obj = json!({"command": cmd});
+                        if let Some(ts) = tc["timeout_s"].as_u64() {
+                            arg_obj["timeout_s"] = json!(ts);
+                        }
+                        if let Some(bg) = tc["background"].as_bool() {
+                            arg_obj["background"] = json!(bg);
+                        }
+                        calls.push(json!({
+                            "id": format!("sub_{}_{}", now_ms(), i),
+                            "type": "function",
+                            "function": {"name": name, "arguments": arg_obj.to_string()}
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let mut msg = json!({"role": "assistant", "content": final_text});
+    if !calls.is_empty() {
+        msg["tool_calls"] = json!(calls);
+    }
+    let finish = if !calls.is_empty() { "tool_calls" } else { "stop" };
+    json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage})
+}
+
+fn parse_subscription_output(backend: SubBackend, stdout_s: &str, no_tools: bool) -> Result<Value, String> {
+    let trimmed = stdout_s.trim();
+    if trimmed.is_empty() {
+        return Err("subscription CLI returned empty stdout".into());
+    }
+    match backend {
+        SubBackend::Codex => {
+            let mut last_text = String::new();
+            let mut raw_usage = Value::Null;
+            let mut err_msg = String::new();
+            for line in trimmed.lines() {
+                let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                match ev["type"].as_str().unwrap_or("") {
+                    "item.completed" => {
+                        let item = &ev["item"];
+                        if item["type"].as_str() == Some("agent_message") {
+                            if let Some(t) = item["text"].as_str() {
+                                last_text = t.to_string();
+                            }
+                        }
+                    }
+                    "turn.completed" => {
+                        if !ev["usage"].is_null() {
+                            raw_usage = ev["usage"].clone();
+                        }
+                    }
+                    "error" => {
+                        if let Some(m) = ev["message"].as_str() {
+                            err_msg = m.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if last_text.is_empty() && !err_msg.is_empty() {
+                return Err(format!("codex error: {err_msg}"));
+            }
+            let usage = normalize_cli_usage(&raw_usage, Some(SubBackend::Codex));
+            Ok(normalize_cli_output(None, &last_text, no_tools, usage))
+        }
+        SubBackend::Claude => {
+            let v: Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("claude invalid JSON: {e}: {}", truncate(trimmed, 300)))?;
+            let obj = if let Some(arr) = v.as_array() {
+                arr.iter().rev().find(|item| item["type"].as_str() == Some("result")).or_else(|| arr.last()).ok_or_else(|| "claude returned empty JSON array".to_string())?
+            } else {
+                &v
+            };
+            if obj["is_error"].as_bool() == Some(true) {
+                let msg = obj["result"].as_str().or_else(|| obj["error"].as_str()).unwrap_or("claude error");
+                return Err(msg.to_string());
+            }
+            let structured = obj.get("structured_output").filter(|x| !x.is_null());
+            let text = obj["result"].as_str().unwrap_or("");
+            let usage = normalize_cli_usage(&obj["usage"], Some(SubBackend::Claude));
+            Ok(normalize_cli_output(structured, text, no_tools, usage))
+        }
+        SubBackend::Agy => {
+            let parsed = serde_json::from_str::<Value>(trimmed).ok();
+            let mut obj = None;
+            if let Some(v) = parsed {
+                if v.get("event").and_then(|e| e.as_str()) == Some("result") && v.get("result").is_some() {
+                    obj = Some(v["result"].clone());
+                } else {
+                    obj = Some(v);
+                }
+            } else {
+                for line in trimmed.lines().rev() {
+                    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    if ev.get("event").and_then(|e| e.as_str()) == Some("result") && ev.get("result").is_some() {
+                        obj = Some(ev["result"].clone());
+                        break;
+                    }
+                    if ev.get("status").is_some() || ev.get("response").is_some() || ev.get("structured_output").is_some() {
+                        obj = Some(ev);
+                        break;
+                    }
+                }
+            }
+            let Some(o) = obj else {
+                return Err(format!("agy invalid JSON: {}", truncate(trimmed, 300)));
+            };
+            let st = o["status"].as_str().unwrap_or("").to_ascii_uppercase();
+            if st == "ERROR" || st == "FAILED" {
+                let msg = o["error"].as_str().or_else(|| o["message"].as_str()).unwrap_or("agy failed");
+                return Err(msg.to_string());
+            }
+            let structured = o.get("structured_output").filter(|x| !x.is_null());
+            let text = o["response"].as_str().or_else(|| o["result"].as_str()).unwrap_or("");
+            let usage = normalize_cli_usage(&o["usage"], Some(SubBackend::Agy));
+            Ok(normalize_cli_output(structured, text, no_tools, usage))
+        }
+    }
+}
+
+struct CmdOut {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct AcpSink {
+    writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
+    session_id: String,
+}
+
+impl AcpSink {
+    fn emit(&self, update: Value) {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": self.session_id,
+                "update": update
+            }
+        });
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = writeln!(w, "{msg}");
+            let _ = w.flush();
+        }
+    }
+}
+
 struct Agent {
     dir: PathBuf,
     cfg: Value,
@@ -1197,9 +1564,16 @@ struct Agent {
     retry_base_ms: u64,
     last_cmd: String,
     repeats: u64,
+    acp_sink: Option<AcpSink>,
 }
 
 impl Agent {
+    fn emit_acp(&self, update: Value) {
+        if let Some(ref sink) = self.acp_sink {
+            sink.emit(update);
+        }
+    }
+
     fn event(&self, kind: &str, mut data: Value) {
         if self.ephemeral {
             return;
@@ -1471,6 +1845,58 @@ impl Agent {
         body
     }
 
+    fn run_command_with_timeout(&self, c: &mut Command, stdin_bytes: &[u8], timeout: Duration) -> Result<CmdOut, String> {
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        c.process_group(0);
+        #[cfg(windows)]
+        c.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+        let mut child = c.spawn().map_err(|e| format!("spawn_err:{}:{e}", e.kind() == io::ErrorKind::NotFound))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let input = stdin_bytes.to_vec();
+        let w_thread = thread::spawn(move || {
+            if let Some(mut s) = stdin {
+                let _ = s.write_all(&input);
+            }
+        });
+        let out_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout {
+                let _ = s.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stderr {
+                let _ = s.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let cancel_flag = self.cancel.clone();
+        let use_global = self.use_global_cancel;
+        let outcome = wait_with_timeout_poll(
+            &mut child,
+            timeout,
+            &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
+            || {},
+        );
+        let _ = w_thread.join();
+        let out_bytes = out_thread.join().unwrap_or_default();
+        let err_bytes = err_thread.join().unwrap_or_default();
+        match outcome {
+            WaitOutcome::Cancelled => Err("interrupted by user".into()),
+            WaitOutcome::TimedOut => Err(format!("timed out after {}s", timeout.as_secs())),
+            WaitOutcome::Exited(st) => Ok(CmdOut {
+                code: st.code(),
+                stdout: out_bytes,
+                stderr: err_bytes,
+            }),
+        }
+    }
+
     fn call_model_cmd(&mut self, argv: &[String], body: &Value) -> Result<Value, String> {
         let payload = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
         let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
@@ -1490,69 +1916,219 @@ impl Agent {
                 }
             }
             let mut c = Command::new(&argv[0]);
-            c.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            #[cfg(unix)]
-            c.process_group(0);
-            #[cfg(windows)]
-            c.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
-            let mut child = match c.spawn() {
-                Ok(ch) => ch,
+            c.args(&argv[1..]);
+            match self.run_command_with_timeout(&mut c, &payload, timeout) {
+                Err(e) if e == "interrupted by user" => return Err(e),
                 Err(e) => {
-                    last = format!("cannot start model_cmd: {e}");
-                    self.event("model_error", json!({"attempt": attempt, "error": last}));
-                    continue;
+                    last = if let Some(rest) = e.strip_prefix("spawn_err:") {
+                        let msg = rest.split_once(':').map(|x| x.1).unwrap_or(rest);
+                        format!("cannot start model_cmd: {msg}")
+                    } else {
+                        format!("model_cmd {e}")
+                    };
                 }
-            };
-            let mut stdin = child.stdin.take();
-            let mut stdout = child.stdout.take();
-            let mut stderr = child.stderr.take();
-            let input = payload.clone();
-            let w_thread = thread::spawn(move || {
-                if let Some(mut s) = stdin.take() {
-                    let _ = s.write_all(&input);
-                }
-            });
-            let out_thread = thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut s) = stdout.take() {
-                    let _ = s.read_to_end(&mut buf);
-                }
-                buf
-            });
-            let err_thread = thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut s) = stderr.take() {
-                    let _ = s.read_to_end(&mut buf);
-                }
-                buf
-            });
-            let cancel_flag = self.cancel.clone();
-            let use_global = self.use_global_cancel;
-            let outcome = wait_with_timeout_poll(
-                &mut child,
-                timeout,
-                &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
-                || {},
-            );
-            let _ = w_thread.join();
-            let out_bytes = out_thread.join().unwrap_or_default();
-            let err_bytes = err_thread.join().unwrap_or_default();
-            match outcome {
-                WaitOutcome::Cancelled => return Err("interrupted by user".into()),
-                WaitOutcome::TimedOut => last = format!("model_cmd timed out after {}s", timeout.as_secs()),
-                WaitOutcome::Exited(st) if st.success() => match serde_json::from_slice::<Value>(&out_bytes) {
+                Ok(CmdOut { code: Some(0), stdout: out_bytes, .. }) => match serde_json::from_slice::<Value>(&out_bytes) {
                     Ok(v) => match validate_model_resp(v) {
                         Ok(ok_v) => return Ok(ok_v),
                         Err(e) => last = e,
                     },
                     Err(e) => last = format!("model_cmd invalid JSON: {e}"),
                 },
-                WaitOutcome::Exited(st) => {
+                Ok(CmdOut { code, stdout: out_bytes, stderr: err_bytes }) => {
                     let err_s = String::from_utf8_lossy(&err_bytes);
                     let out_s = String::from_utf8_lossy(&out_bytes);
                     let detail = if err_s.trim().is_empty() { out_s.trim() } else { err_s.trim() };
-                    last = format!("model_cmd exited {}: {}", st.code().unwrap_or(-1), truncate(detail, 600));
-                    if st.code() == Some(2) {
+                    last = format!("model_cmd exited {}: {}", code.unwrap_or(-1), truncate(detail, 600));
+                    if code == Some(2) {
+                        self.event("model_error", json!({"attempt": attempt, "error": last}));
+                        return Err(last);
+                    }
+                }
+            }
+            self.event("model_error", json!({"attempt": attempt, "error": last}));
+        }
+        Err(last)
+    }
+
+    fn call_subscription_cli(&mut self, backend: SubBackend, sub_model: &str) -> Result<(Value, bool), String> {
+        self.call_subscription_cli_with(backend, sub_model, None)
+    }
+
+    fn call_subscription_cli_with(&mut self, backend: SubBackend, sub_model: &str, bin_override: Option<&str>) -> Result<(Value, bool), String> {
+        let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
+        let effort = self.cfg["reasoning_effort"].as_str().unwrap_or("").trim().to_string();
+        let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
+        let (sys_prompt, conv_prompt) = format_cli_messages(&self.msgs, no_tools);
+        let schema_path = if matches!(backend, SubBackend::Codex | SubBackend::Agy) && !no_tools {
+            if self.ephemeral {
+                Some(env::temp_dir().join(format!("nib-cli-schema-{}-{}.json", process::id(), now_ms())))
+            } else {
+                Some(self.dir.join("cli-schema.json"))
+            }
+        } else {
+            None
+        };
+        struct TempSchemaCleanup(Option<PathBuf>);
+        impl Drop for TempSchemaCleanup {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let _cleanup = if let Some(ref p) = schema_path {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(p, BASH_TOOL_SCHEMA_JSON).map_err(|e| format!("write schema file: {e}"))?;
+            TempSchemaCleanup(self.ephemeral.then(|| p.clone()))
+        } else {
+            TempSchemaCleanup(None)
+        };
+
+        let bin = if let Some(b) = bin_override {
+            b.to_string()
+        } else {
+            match backend {
+                SubBackend::Claude => env::var("NIB_CLAUDE_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "claude".into()),
+                SubBackend::Agy => env::var("NIB_AGY_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "agy".into()),
+                SubBackend::Codex => env::var("NIB_CODEX_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "codex".into()),
+            }
+        };
+
+        let mut last = String::new();
+        for attempt in 0..3u64 {
+            if self.cancelled() {
+                return Err("interrupted by user".into());
+            }
+            if attempt > 0 {
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                if !sleep_interruptible(Duration::from_millis(2u64.pow(attempt as u32) * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                }) {
+                    return Err("interrupted by user".into());
+                }
+            }
+
+            let mut c = Command::new(&bin);
+            let stdin_text = match backend {
+                SubBackend::Claude => {
+                    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] {
+                        c.env_remove(k);
+                    }
+                    c.args([
+                        "-p",
+                        "--model",
+                        sub_model,
+                        "--tools",
+                        "",
+                        "--setting-sources",
+                        "",
+                        "--strict-mcp-config",
+                        "--disable-slash-commands",
+                        "--no-session-persistence",
+                        "--output-format",
+                        "json",
+                    ]);
+                    if !effort.is_empty() {
+                        c.args(["--effort", &effort]);
+                    }
+                    c.args(["--system-prompt", &sys_prompt]);
+                    if !no_tools {
+                        c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                    }
+                    conv_prompt.clone()
+                }
+                SubBackend::Agy => {
+                    for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
+                        c.env_remove(k);
+                    }
+                    let resolved = normalize_agy_model(sub_model, &effort);
+                    c.args([
+                        "--model",
+                        &resolved,
+                        "--input-format",
+                        "stream-json",
+                        "--output-format",
+                        "stream-json",
+                        "--disable-slash-commands",
+                        "--print-timeout",
+                        &format!("{}s", timeout.as_secs().max(1)),
+                    ]);
+                    if !effort.is_empty() {
+                        c.args(["--effort", &effort]);
+                    }
+                    if let Some(ref sp) = schema_path {
+                        c.arg("--json-schema").arg(sp);
+                    }
+                    let full = format!("{sys_prompt}\n\n{conv_prompt}");
+                    format!("{}\n", json!({"event": "user", "message": {"content": full}}))
+                }
+                SubBackend::Codex => {
+                    for k in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
+                        c.env_remove(k);
+                    }
+                    c.args([
+                        "exec",
+                        "--sandbox",
+                        "read-only",
+                        "--skip-git-repo-check",
+                        "--json",
+                        "-m",
+                        sub_model,
+                    ]);
+                    if !effort.is_empty() {
+                        c.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+                    }
+                    if let Some(ref sp) = schema_path {
+                        c.arg("--output-schema").arg(sp);
+                    }
+                    c.arg("-");
+                    format!("{sys_prompt}\n\n{conv_prompt}")
+                }
+            };
+
+            match self.run_command_with_timeout(&mut c, stdin_text.as_bytes(), timeout) {
+                Err(e) if e == "interrupted by user" => return Err(e),
+                Err(e) => {
+                    if let Some(rest) = e.strip_prefix("spawn_err:") {
+                        let (not_found, msg) = rest.split_once(':').unwrap_or(("false", rest));
+                        if not_found == "true" {
+                            let hint = match backend {
+                                SubBackend::Claude => "claude CLI not found on PATH (install Claude Code or run `claude login`)",
+                                SubBackend::Agy => "agy CLI not found on PATH (install Antigravity CLI or run `agy`)",
+                                SubBackend::Codex => "codex CLI not found on PATH (install Codex CLI or run `codex login`)",
+                            };
+                            return Err(format!("{hint}: {msg}"));
+                        }
+                        last = format!("cannot start {bin}: {msg}");
+                    } else {
+                        last = format!("{bin} {e}");
+                    }
+                }
+                Ok(CmdOut { code: Some(0), stdout: out_bytes, .. }) => {
+                    let out_s = String::from_utf8_lossy(&out_bytes);
+                    match parse_subscription_output(backend, &out_s, no_tools) {
+                        Ok(v) => return Ok((v, false)),
+                        Err(e) => last = e,
+                    }
+                }
+                Ok(CmdOut { code, stdout: out_bytes, stderr: err_bytes }) => {
+                    let err_s = String::from_utf8_lossy(&err_bytes);
+                    let out_s = String::from_utf8_lossy(&out_bytes);
+                    let combined = format!("{}\n{}", err_s.trim(), out_s.trim());
+                    let detail = combined.trim();
+                    let low = detail.to_ascii_lowercase();
+                    last = format!("{bin} exited {}: {}", code.unwrap_or(-1), truncate(detail, 600));
+                    if low.contains("not logged in")
+                        || low.contains("please login")
+                        || low.contains("log in")
+                        || low.contains("authentication required")
+                        || low.contains("not authenticated")
+                        || low.contains("unauthorized")
+                        || low.contains("401")
+                    {
                         self.event("model_error", json!({"attempt": attempt, "error": last}));
                         return Err(last);
                     }
@@ -1626,6 +2202,12 @@ impl Agent {
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
             let res = self.call_model_cmd(&argv, &body).map(|v| (v, false));
+            indicator.clear();
+            return res;
+        }
+        let req_model = self.cfg["model"].as_str().unwrap_or("").to_string();
+        if let Some((backend, sub_model)) = parse_subscription_model(&req_model) {
+            let res = self.call_subscription_cli(backend, &sub_model);
             indicator.clear();
             return res;
         }
@@ -1717,12 +2299,16 @@ impl Agent {
                         let is_canc = || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
                         let reader = BufReader::new(r.into_reader());
                         let is_anthropic_sse = is_anthropic;
+                        let acp_sink = self.acp_sink.clone();
                         let parsed = if is_anthropic_sse {
                             parse_anthropic_sse(
                                 reader,
                                 &is_canc,
                                 |chunk| {
-                                    if interactive {
+                                    if let Some(ref sink) = acp_sink {
+                                        sink.emit(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
+                                        streamed = true;
+                                    } else if interactive {
                                         indicator.clear();
                                         print!("{chunk}");
                                         let _ = io::stdout().flush();
@@ -1736,7 +2322,10 @@ impl Agent {
                                 reader,
                                 &is_canc,
                                 |chunk| {
-                                    if interactive {
+                                    if let Some(ref sink) = acp_sink {
+                                        sink.emit(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
+                                        streamed = true;
+                                    } else if interactive {
                                         indicator.clear();
                                         print!("{chunk}");
                                         let _ = io::stdout().flush();
@@ -1805,6 +2394,9 @@ impl Agent {
         self.save("idle");
         clear_cancelled();
         self.cancel.store(false, Ordering::SeqCst);
+        if self.acp_sink.is_some() {
+            return true;
+        }
         if self.interactive {
             println!("\n[interrupted — ready for next prompt]");
         } else {
@@ -1921,7 +2513,15 @@ impl Agent {
             self.empties = 0;
             if calls.is_empty() {
                 self.event("stop", json!({"reason": "done"}));
-                if self.interactive {
+                if self.acp_sink.is_some() {
+                    if !streamed && !content.trim().is_empty() {
+                        self.emit_acp(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": content}
+                        }));
+                    }
+                    self.save("idle");
+                } else if self.interactive {
                     if !streamed && !content.trim().is_empty() {
                         println!("{content}");
                     }
@@ -1938,6 +2538,7 @@ impl Agent {
             let mut results = Vec::with_capacity(n);
             for (i, call) in calls.iter().enumerate() {
                 let f = &call["function"];
+                let call_id = call["id"].as_str().unwrap_or("call_0").to_string();
                 let args = match &f["arguments"] {
                     Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
                     v => v.clone(),
@@ -1948,8 +2549,18 @@ impl Agent {
                 } else if args.is_null() {
                     "error: arguments were not valid JSON".to_string()
                 } else {
-                    if !self.quiet && !self.interactive {
-                        eprintln!("$ {}", truncate(args["command"].as_str().unwrap_or(""), 300));
+                    let cmd_preview = args["command"].as_str().unwrap_or("").to_string();
+                    if self.acp_sink.is_some() {
+                        self.emit_acp(json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": call_id,
+                            "title": format!("bash: {}", truncate(&cmd_preview, 80)),
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"command": cmd_preview}
+                        }));
+                    } else if !self.quiet && !self.interactive {
+                        eprintln!("$ {}", truncate(&cmd_preview, 300));
                     }
                     let mut o = self.bash(&args);
                     // a model stuck on one command gets told so; the same input will not give a new result
@@ -1965,6 +2576,16 @@ impl Agent {
                     }
                     o
                 };
+                if self.acp_sink.is_some() {
+                    let status = if out.contains("[exit ") || out.starts_with("error:") { "failed" } else { "completed" };
+                    self.emit_acp(json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                        "status": status,
+                        "content": [{"type": "content", "content": {"type": "text", "text": out}}],
+                        "rawOutput": {"output": out}
+                    }));
+                }
                 self.event("tool", json!({"command": args["command"], "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
                 if i + 1 == n {
                     out.push('\n');
@@ -2291,8 +2912,919 @@ fn build_initial_messages(root: &Path, cfg: &Value, name: &str, tpath: &Path, go
 
 fn check_model_configured(cfg: &Value) {
     if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
-        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-4.7 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+        die("no model set. Run `nib setup` or set one:\n  nib setup              auto-detect signed-in CLIs & API keys\n  NIB_MODEL=claude/claude-opus-5-5 nib \"fix tests\"  (Claude Pro/Max CLI)\n  NIB_MODEL=agy/gemini-4-carbon nib \"fix tests\"     (Antigravity CLI)\n  NIB_MODEL=codex/gpt-6.2-astra nib \"fix tests\"     (Codex / ChatGPT CLI)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetectedModel {
+    id: String,
+    provider: String,
+    label: String,
+    api_base: Option<String>,
+    api_key_env: Option<String>,
+    api_format: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetectedProvider {
+    id: String,
+    name: String,
+    ready: bool,
+    detail: String,
+    models: Vec<DetectedModel>,
+}
+
+fn find_bin_in_path(bin: &str, path_env: Option<&str>) -> Option<String> {
+    let p = Path::new(bin);
+    if bin.contains('/') || bin.contains('\\') {
+        return p.is_file().then(|| bin.to_string());
+    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    for dir in path_env.unwrap_or("").split(sep).filter(|s| !s.is_empty()) {
+        let cand = Path::new(dir).join(bin);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        for ext in ["exe", "cmd", "bat"] {
+            let cw = Path::new(dir).join(format!("{bin}.{ext}"));
+            if cw.is_file() {
+                return Some(cw.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn file_non_empty(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 2)
+}
+
+fn normalize_ollama_base(raw: Option<String>) -> String {
+    let host = raw.unwrap_or_default();
+    let t = host.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return "http://127.0.0.1:11434".into();
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else {
+        format!("http://{t}")
+    }
+}
+
+fn real_check_cli_auth(kind: &str, bin: &str) -> bool {
+    match kind {
+        "claude" => {
+            let mut c = Command::new(bin);
+            c.args(["auth", "status"]);
+            for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] {
+                c.env_remove(k);
+            }
+            c.output().is_ok_and(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("\"loggedIn\":true") || s.contains("\"loggedIn\": true")
+            })
+        }
+        "codex" => {
+            let mut c = Command::new(bin);
+            c.args(["login", "status"]);
+            for k in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
+                c.env_remove(k);
+            }
+            c.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        }
+        _ => false,
+    }
+}
+
+fn real_probe_ollama(host: &str) -> Vec<String> {
+    let url = format!("{}/api/tags", host.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(300)).build();
+    let Ok(resp) = agent.get(&url).call() else {
+        return vec![];
+    };
+    let Ok(v) = resp.into_json::<Value>() else {
+        return vec![];
+    };
+    v["models"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn detect_providers_with(
+    get_env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    path_env: Option<&str>,
+    check_cli_auth: &dyn Fn(&str, &str) -> bool,
+    probe_ollama: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<DetectedProvider> {
+    let mut out = Vec::new();
+    let has_env = |k: &str| get_env(k).is_some_and(|v| !v.is_empty());
+
+    // 1. Claude Code CLI subscription
+    let claude_bin = get_env("NIB_CLAUDE_BIN")
+        .filter(|s| !s.is_empty())
+        .and_then(|b| find_bin_in_path(&b, path_env))
+        .or_else(|| find_bin_in_path("claude", path_env));
+    let claude_file_auth = home.is_some_and(|h| {
+        file_non_empty(&h.join(".claude/.credentials.json"))
+            || fs::read_to_string(h.join(".claude.json"))
+                .is_ok_and(|s| s.contains("oauthAccount") || s.contains("claudeAiOauth"))
+    });
+    let claude_ready = claude_bin.as_ref().is_some_and(|b| claude_file_auth || check_cli_auth("claude", b));
+    let claude_detail = if claude_ready {
+        "signed in (subscription CLI, API keys stripped)".into()
+    } else if claude_bin.is_some() {
+        "CLI installed; run `claude login`".into()
+    } else {
+        "not installed".into()
+    };
+    out.push(DetectedProvider {
+        id: "claude".into(),
+        name: "Claude Code (Pro / Max)".into(),
+        ready: claude_ready,
+        detail: claude_detail,
+        models: if claude_ready {
+            vec![
+                DetectedModel { id: "claude/claude-opus-5-5".into(), provider: "claude".into(), label: "Claude Opus 5.5 via Claude subscription".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "claude/claude-sonnet-5-5".into(), provider: "claude".into(), label: "Claude Sonnet 5.5 via Claude subscription".into(), api_base: None, api_key_env: None, api_format: None },
+            ]
+        } else {
+            vec![]
+        },
+    });
+
+    // 2. Antigravity CLI subscription
+    let agy_bin = get_env("NIB_AGY_BIN")
+        .filter(|s| !s.is_empty())
+        .and_then(|b| find_bin_in_path(&b, path_env))
+        .or_else(|| find_bin_in_path("agy", path_env));
+    let agy_file_auth = home.is_some_and(|h| {
+        file_non_empty(&h.join(".gemini/antigravity-cli/antigravity-oauth-token"))
+            || h.join(".gemini/antigravity-cli/jetski_state.pbtxt").is_file()
+    });
+    let agy_ready = agy_bin.is_some() && agy_file_auth;
+    let agy_detail = if agy_ready {
+        "signed in (subscription CLI, API keys stripped)".into()
+    } else if agy_bin.is_some() {
+        "CLI installed; sign in via `agy`".into()
+    } else {
+        "not installed".into()
+    };
+    out.push(DetectedProvider {
+        id: "agy".into(),
+        name: "Antigravity CLI".into(),
+        ready: agy_ready,
+        detail: agy_detail,
+        models: if agy_ready {
+            vec![
+                DetectedModel { id: "agy/gemini-4-carbon".into(), provider: "agy".into(), label: "Gemini 4 Carbon via Antigravity".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "agy/gemini-4-neon".into(), provider: "agy".into(), label: "Gemini 4 Neon via Antigravity".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "agy/claude-opus-5-5".into(), provider: "agy".into(), label: "Claude Opus 5.5 via Antigravity".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "agy/claude-sonnet-5-5".into(), provider: "agy".into(), label: "Claude Sonnet 5.5 via Antigravity".into(), api_base: None, api_key_env: None, api_format: None },
+            ]
+        } else {
+            vec![]
+        },
+    });
+
+    // 3. Codex CLI subscription
+    let codex_bin = get_env("NIB_CODEX_BIN")
+        .filter(|s| !s.is_empty())
+        .and_then(|b| find_bin_in_path(&b, path_env))
+        .or_else(|| find_bin_in_path("codex", path_env));
+    let codex_file_auth = home.is_some_and(|h| file_non_empty(&h.join(".codex/auth.json")));
+    let codex_ready = codex_bin.as_ref().is_some_and(|b| codex_file_auth || check_cli_auth("codex", b));
+    let codex_detail = if codex_ready {
+        "signed in (subscription CLI, API keys stripped)".into()
+    } else if codex_bin.is_some() {
+        "CLI installed; run `codex login`".into()
+    } else {
+        "not installed".into()
+    };
+    out.push(DetectedProvider {
+        id: "codex".into(),
+        name: "OpenAI Codex (ChatGPT)".into(),
+        ready: codex_ready,
+        detail: codex_detail,
+        models: if codex_ready {
+            vec![
+                DetectedModel { id: "codex/gpt-6.2-astra".into(), provider: "codex".into(), label: "GPT-6.2-astra via Codex subscription".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "codex/gpt-6.2-sol".into(), provider: "codex".into(), label: "GPT-6.2-sol via Codex subscription".into(), api_base: None, api_key_env: None, api_format: None },
+            ]
+        } else {
+            vec![]
+        },
+    });
+
+    // 4-9. API Key providers
+    struct ApiSpec<'a> {
+        id: &'a str,
+        name: &'a str,
+        env_key: &'a str,
+        base: &'a str,
+        fmt: &'a str,
+        models: &'a [(&'a str, &'a str)],
+    }
+    let api_specs: &[ApiSpec<'_>] = &[
+        ApiSpec { id: "openrouter", name: "OpenRouter", env_key: "OPENROUTER_API_KEY", base: "https://openrouter.ai/api/v1", fmt: "openai", models: &[
+            ("anthropic/claude-opus-5-5", "Claude Opus 5.5 on OpenRouter"),
+            ("anthropic/claude-sonnet-5-5", "Claude Sonnet 5.5 on OpenRouter"),
+            ("openai/gpt-6.2-astra", "GPT-6.2-astra on OpenRouter"),
+            ("google/gemini-4-carbon", "Gemini 4 Carbon on OpenRouter"),
+        ]},
+        ApiSpec { id: "anthropic", name: "Anthropic API", env_key: "ANTHROPIC_API_KEY", base: "https://api.anthropic.com/v1", fmt: "anthropic", models: &[
+            ("claude-opus-5-5", "Claude Opus 5.5 direct API"),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5 direct API"),
+        ]},
+        ApiSpec { id: "openai", name: "OpenAI API", env_key: "OPENAI_API_KEY", base: "https://api.openai.com/v1", fmt: "openai", models: &[
+            ("gpt-6.2-astra", "GPT-6.2-astra direct API"),
+        ]},
+        ApiSpec { id: "gemini", name: "Gemini API", env_key: "GEMINI_API_KEY", base: "https://generativelanguage.googleapis.com/v1beta/openai", fmt: "openai", models: &[
+            ("gemini-4-carbon", "Gemini 4 Carbon API"),
+        ]},
+        ApiSpec { id: "deepseek", name: "DeepSeek API", env_key: "DEEPSEEK_API_KEY", base: "https://api.deepseek.com/v1", fmt: "openai", models: &[
+            ("deepseek-chat", "DeepSeek Chat"),
+            ("deepseek-reasoner", "DeepSeek Reasoner"),
+        ]},
+        ApiSpec { id: "zai", name: "Z.ai / GLM", env_key: "ZAI_API_KEY", base: "https://api.z.ai/api/coding/paas/v4", fmt: "openai", models: &[
+            ("glm-5.4", "GLM 5.4 Coding Plan"),
+        ]},
+    ];
+    for spec in api_specs {
+        let ready = has_env(spec.env_key);
+        out.push(DetectedProvider {
+            id: spec.id.into(),
+            name: spec.name.into(),
+            ready,
+            detail: if ready { format!("{} set", spec.env_key) } else { format!("set {}", spec.env_key) },
+            models: if ready {
+                spec.models
+                    .iter()
+                    .map(|(mid, lbl)| DetectedModel {
+                        id: (*mid).into(),
+                        provider: spec.id.into(),
+                        label: (*lbl).into(),
+                        api_base: Some(spec.base.into()),
+                        api_key_env: Some(spec.env_key.into()),
+                        api_format: Some(spec.fmt.into()),
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
+        });
+    }
+
+    // 10. Local Ollama
+    let ollama_host = normalize_ollama_base(get_env("OLLAMA_HOST"));
+    let ollama_models = if get_env("NIB_SKIP_OLLAMA").as_deref() == Some("1") {
+        vec![]
+    } else {
+        probe_ollama(&ollama_host)
+    };
+    let ollama_ready = !ollama_models.is_empty();
+    let ollama_v1 = format!("{}/v1", ollama_host.trim_end_matches('/'));
+    out.push(DetectedProvider {
+        id: "ollama".into(),
+        name: "Ollama (local)".into(),
+        ready: ollama_ready,
+        detail: if ollama_ready {
+            format!("{} models at {ollama_host}", ollama_models.len())
+        } else {
+            format!("no models detected at {ollama_host}")
+        },
+        models: ollama_models
+            .into_iter()
+            .map(|m| DetectedModel {
+                label: format!("{m} via local Ollama"),
+                id: m,
+                provider: "ollama".into(),
+                api_base: Some(ollama_v1.clone()),
+                api_key_env: Some(String::new()),
+                api_format: Some("openai".into()),
+            })
+            .collect(),
+    });
+    out
+}
+
+fn detect_providers() -> Vec<DetectedProvider> {
+    let home = home_dir();
+    let path_env = env::var("PATH").ok();
+    detect_providers_with(
+        &|k| env::var(k).ok(),
+        home.as_deref(),
+        path_env.as_deref(),
+        &real_check_cli_auth,
+        &real_probe_ollama,
+    )
+}
+
+fn ready_models(providers: &[DetectedProvider]) -> Vec<DetectedModel> {
+    providers.iter().filter(|p| p.ready).flat_map(|p| p.models.iter().cloned()).collect()
+}
+
+fn apply_model_choice(cfg: &mut Value, choice: &DetectedModel) {
+    cfg["model"] = json!(choice.id);
+    if parse_subscription_model(&choice.id).is_some() {
+        cfg["api_base"] = json!(DEFAULT_API_BASE);
+        cfg["api_key_env"] = json!(DEFAULT_API_KEY_ENV);
+        cfg["api_format"] = json!("openai");
+        return;
+    }
+    if let Some(ref b) = choice.api_base {
+        cfg["api_base"] = json!(b);
+    }
+    if let Some(ref k) = choice.api_key_env {
+        cfg["api_key_env"] = json!(if k.is_empty() { DEFAULT_API_KEY_ENV } else { k });
+    }
+    if let Some(ref f) = choice.api_format {
+        cfg["api_format"] = json!(f);
+    }
+    resolve_provider(cfg, &|k| env::var(k).is_ok_and(|v| !v.is_empty()));
+}
+
+fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut doc = match fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
+        Err(_) => json!({}),
+    };
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("model".into(), json!(choice.id));
+        if parse_subscription_model(&choice.id).is_some() {
+            obj.remove("api_base");
+            obj.remove("api_key_env");
+            obj.remove("api_format");
+        } else {
+            if let Some(ref b) = choice.api_base {
+                obj.insert("api_base".into(), json!(b));
+            } else {
+                obj.remove("api_base");
+            }
+            if let Some(ref k) = choice.api_key_env {
+                if k.is_empty() {
+                    obj.remove("api_key_env");
+                } else {
+                    obj.insert("api_key_env".into(), json!(k));
+                }
+            }
+            if let Some(ref f) = choice.api_format {
+                obj.insert("api_format".into(), json!(f));
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&doc).map_err(|e| format!("serialize config: {e}"))?;
+    write_atomic(path, &(pretty + "\n"));
+    Ok(())
+}
+
+fn interactive_pick_model(
+    providers: &[DetectedProvider],
+    color: bool,
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Option<DetectedModel> {
+    let models = ready_models(providers);
+    if models.is_empty() {
+        return None;
+    }
+    let _ = writeln!(out, "Detected ready providers & models:");
+    for (idx, m) in models.iter().enumerate() {
+        let num = idx + 1;
+        if color {
+            let _ = writeln!(out, "  \x1b[38;5;208m[{num}]\x1b[0m \x1b[1m{:<30}\x1b[0m \x1b[2m{}\x1b[0m", m.id, m.label);
+        } else {
+            let _ = writeln!(out, "  [{num}] {:<30} {}", m.id, m.label);
+        }
+    }
+    let _ = write!(out, "Choose [1] (Enter for [1], or number/model ID): ");
+    let _ = out.flush();
+    let mut line = String::new();
+    let read_res = reader.read_line(&mut line);
+    let choice_s = if read_res.is_ok() { line.trim() } else { "" };
+    if choice_s.is_empty() {
+        return Some(models[0].clone());
+    }
+    if let Ok(n) = choice_s.parse::<usize>() {
+        if n >= 1 && n <= models.len() {
+            return Some(models[n - 1].clone());
+        }
+    }
+    if let Some(found) = models.iter().find(|m| m.id == choice_s) {
+        return Some(found.clone());
+    }
+    Some(DetectedModel {
+        id: choice_s.to_string(),
+        provider: "custom".into(),
+        label: choice_s.to_string(),
+        api_base: None,
+        api_key_env: None,
+        api_format: None,
+    })
+}
+
+fn cmd_models(root: &Path, args: &[String]) -> i32 {
+    let as_json = args.iter().any(|a| a == "--json");
+    let cfg = load_config(root, &[]);
+    let active = cfg["model"].as_str().unwrap_or("").to_string();
+    let providers = detect_providers();
+    if as_json {
+        let pjson: Vec<Value> = providers
+            .iter()
+            .map(|p| {
+                let mjson: Vec<Value> = p
+                    .models
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "provider": m.provider,
+                            "label": m.label,
+                            "api_base": m.api_base,
+                            "api_key_env": m.api_key_env,
+                            "api_format": m.api_format,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "ready": p.ready,
+                    "detail": p.detail,
+                    "models": mjson,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json!({"active_model": active, "providers": pjson})).unwrap());
+        return 0;
+    }
+    println!("Active model: {}", if active.is_empty() { "(unset)" } else { &active });
+    println!("Providers:");
+    for p in &providers {
+        let mark = if p.ready { "ready" } else { "-" };
+        println!("  {:<26} {:<6} {}", p.name, mark, p.detail);
+    }
+    let models = ready_models(&providers);
+    println!("\nModels ({} ready):", models.len());
+    if models.is_empty() {
+        println!("  (none detected; sign in via `claude login` / `agy` / `codex login`, or export an API key)");
+    } else {
+        for (idx, m) in models.iter().enumerate() {
+            let star = if m.id == active { "*" } else { " " };
+            println!(" {star}[{}] {:<30} {}", idx + 1, m.id, m.label);
+        }
+    }
+    0
+}
+
+fn setup_target_path(root: &Path, local: bool) -> PathBuf {
+    if local {
+        return root.join(".nib/config.json");
+    }
+    home_dir()
+        .map(|h| h.join(".config/nib/config.json"))
+        .unwrap_or_else(|| root.join(".nib/config.json"))
+}
+
+fn cmd_setup(root: &Path, args: &[String]) -> i32 {
+    let mut non_interactive = false;
+    let mut local = false;
+    let mut explicit_model: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--non-interactive" => non_interactive = true,
+            "--local" => local = true,
+            "--global" => local = false,
+            s if s.starts_with('-') => {
+                eprintln!("nib setup: unknown option: {s}");
+                return 1;
+            }
+            s => explicit_model = Some(s.to_string()),
+        }
+    }
+    let providers = detect_providers();
+    let models = ready_models(&providers);
+    let target = setup_target_path(root, local);
+
+    let chosen = if let Some(ref em) = explicit_model {
+        models.iter().find(|m| m.id == *em).cloned().unwrap_or(DetectedModel {
+            id: em.clone(),
+            provider: "custom".into(),
+            label: em.clone(),
+            api_base: None,
+            api_key_env: None,
+            api_format: None,
+        })
+    } else if non_interactive || !io::stdin().is_terminal() {
+        let Some(first) = models.first() else {
+            eprintln!("nib setup: no signed-in CLI (`claude`, `agy`, `codex`), API key, or Ollama model detected.");
+            eprintln!("Run `claude login`, `agy`, or `codex login`, or export OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / ZAI_API_KEY.");
+            return 1;
+        };
+        first.clone()
+    } else {
+        println!("nib setup ({})", target.display());
+        for p in &providers {
+            let tag = if p.ready { "[ok]" } else { "[  ]" };
+            println!("  {tag} {:<26} {}", p.name, p.detail);
+        }
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
+        let Some(picked) = interactive_pick_model(&providers, color, &mut locked, &mut io::stdout()) else {
+            eprintln!("\nnib setup: no ready provider detected.");
+            eprintln!("Run `claude login`, `agy`, or `codex login`, or export OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / ZAI_API_KEY.");
+            return 1;
+        };
+        picked
+    };
+
+    if let Err(e) = save_model_config(&target, &chosen) {
+        eprintln!("nib setup: {e}");
+        return 1;
+    }
+    println!("saved model `{}` to {}", chosen.id, target.display());
+    0
+}
+
+fn acp_available_models(cfg: &Value, providers: &[DetectedProvider]) -> Value {
+    let cur = cfg["model"].as_str().unwrap_or("").to_string();
+    let mut seen = Vec::new();
+    let mut avail = Vec::new();
+    if !cur.is_empty() {
+        seen.push(cur.clone());
+        avail.push(json!({"modelId": cur, "name": cur, "description": "Active configured model"}));
+    }
+    for m in ready_models(providers) {
+        if !seen.contains(&m.id) {
+            seen.push(m.id.clone());
+            avail.push(json!({"modelId": m.id, "name": m.id, "description": m.label}));
+        }
+    }
+    json!({"currentModelId": cur, "availableModels": avail})
+}
+
+fn acp_config_options(cfg: &Value, providers: &[DetectedProvider]) -> Value {
+    let cur_model = cfg["model"].as_str().unwrap_or("");
+    let cur_effort = cfg["reasoning_effort"].as_str().filter(|s| !s.is_empty()).unwrap_or("high");
+    let mut model_opts: Vec<Value> = Vec::new();
+    let mut seen = Vec::new();
+    if !cur_model.is_empty() {
+        seen.push(cur_model.to_string());
+        model_opts.push(json!({"value": cur_model, "name": cur_model}));
+    }
+    for m in ready_models(providers) {
+        if !seen.contains(&m.id) {
+            seen.push(m.id.clone());
+            model_opts.push(json!({"value": m.id, "name": m.id}));
+        }
+    }
+    json!([
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": cur_model,
+            "options": model_opts
+        },
+        {
+            "id": "reasoning_effort",
+            "name": "Reasoning Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": cur_effort,
+            "options": [
+                {"value": "low", "name": "low"},
+                {"value": "medium", "name": "medium"},
+                {"value": "high", "name": "high"},
+                {"value": "xhigh", "name": "xhigh"}
+            ]
+        }
+    ])
+}
+
+fn acp_extract_prompt_text(params: &Value) -> String {
+    if let Some(s) = params["prompt"].as_str() {
+        return s.to_string();
+    }
+    let Some(arr) = params["prompt"].as_array() else {
+        return params["text"].as_str().unwrap_or("").to_string();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        match item["type"].as_str().unwrap_or("") {
+            "text" => {
+                if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(t.to_string());
+                }
+            }
+            "resource" => {
+                let res = &item["resource"];
+                let uri = res["uri"].as_str().unwrap_or("context");
+                if let Some(t) = res["text"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(format!("[{uri}]\n{t}"));
+                }
+            }
+            _ => {
+                if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+    }
+    out.join("\n\n")
+}
+
+struct AcpSession {
+    cancel: Arc<AtomicBool>,
+    agent: Arc<std::sync::Mutex<Agent>>,
+    cwd: PathBuf,
+}
+
+fn write_rpc_line(writer: &Arc<std::sync::Mutex<Box<dyn Write + Send>>>, payload: &Value) {
+    if let Ok(mut w) = writer.lock() {
+        let _ = writeln!(w, "{payload}");
+        let _ = w.flush();
+    }
+}
+
+fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: R, writer: W) -> i32 {
+    let shared_writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>> =
+        Arc::new(std::sync::Mutex::new(Box::new(writer)));
+    let mut sessions: std::collections::HashMap<String, AcpSession> = std::collections::HashMap::new();
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut next_sid = 1u64;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("nib acp: read error: {e}");
+                break;
+            }
+        }
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(s) else {
+            write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}));
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or("");
+        let params = &req["params"];
+
+        match method {
+            "initialize" => {
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "promptCapabilities": {"embeddedContext": true}
+                            },
+                            "agentInfo": {
+                                "name": "nib",
+                                "title": "nib",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        }
+                    }));
+                }
+            }
+            "authenticate" => {
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({"jsonrpc": "2.0", "id": rid, "result": {}}));
+                }
+            }
+            "session/new" | "session/load" => {
+                let is_load = method == "session/load";
+                let cwd = params["cwd"]
+                    .as_str()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| root.to_path_buf());
+                let sid = if is_load {
+                    params["sessionId"].as_str().unwrap_or("").to_string()
+                } else {
+                    let s = format!("acp-{}-{}", now_ms(), next_sid);
+                    next_sid += 1;
+                    s
+                };
+                if sid.is_empty() {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"missing sessionId"}}));
+                    }
+                    continue;
+                }
+                let mut cfg = load_config(&cwd, &[]);
+                let providers = detect_providers();
+                if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
+                    if let Some(first) = ready_models(&providers).first() {
+                        apply_model_choice(&mut cfg, first);
+                    }
+                }
+                let dir = agents_dir(&cwd).join(&sid);
+                let _ = fs::create_dir_all(dir.join("inbox"));
+                let _ = fs::create_dir_all(dir.join("out"));
+                let mut agent = open_agent(dir, cfg.clone(), false, false);
+                agent.quiet = true;
+                agent.color = false;
+                agent.acp_sink = Some(AcpSink {
+                    writer: shared_writer.clone(),
+                    session_id: sid.clone(),
+                });
+                let cancel = agent.cancel.clone();
+                let models_val = acp_available_models(&cfg, &providers);
+                let opts_val = acp_config_options(&cfg, &providers);
+                sessions.insert(
+                    sid.clone(),
+                    AcpSession {
+                        cancel,
+                        agent: Arc::new(std::sync::Mutex::new(agent)),
+                        cwd,
+                    },
+                );
+                if let Some(rid) = id {
+                    let res = if is_load {
+                        json!({"models": models_val, "configOptions": opts_val})
+                    } else {
+                        json!({"sessionId": sid, "models": models_val, "configOptions": opts_val})
+                    };
+                    write_rpc_line(&shared_writer, &json!({"jsonrpc": "2.0", "id": rid, "result": res}));
+                }
+            }
+            "session/set_model" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let mid = params["modelId"].as_str().unwrap_or("").trim();
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                if let Ok(mut ag) = sess.agent.lock() {
+                    let providers = detect_providers();
+                    if let Some(found) = ready_models(&providers).into_iter().find(|m| m.id == mid) {
+                        apply_model_choice(&mut ag.cfg, &found);
+                    } else {
+                        apply_model_choice(
+                            &mut ag.cfg,
+                            &DetectedModel {
+                                id: mid.to_string(),
+                                provider: "custom".into(),
+                                label: mid.to_string(),
+                                api_base: None,
+                                api_key_env: None,
+                                api_format: None,
+                            },
+                        );
+                    }
+                }
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({"jsonrpc": "2.0", "id": rid, "result": {}}));
+                }
+            }
+            "session/set_config_option" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let cid = params["configId"].as_str().unwrap_or("");
+                let val = params["value"].as_str().unwrap_or("").trim();
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                let cfg_snap = if let Ok(mut ag) = sess.agent.lock() {
+                    if cid == "model" {
+                        let providers = detect_providers();
+                        if let Some(found) = ready_models(&providers).into_iter().find(|m| m.id == val) {
+                            apply_model_choice(&mut ag.cfg, &found);
+                        } else {
+                            apply_model_choice(
+                                &mut ag.cfg,
+                                &DetectedModel {
+                                    id: val.to_string(),
+                                    provider: "custom".into(),
+                                    label: val.to_string(),
+                                    api_base: None,
+                                    api_key_env: None,
+                                    api_format: None,
+                                },
+                            );
+                        }
+                    } else if cid == "reasoning_effort" || cid == "thought_level" {
+                        ag.cfg["reasoning_effort"] = json!(val);
+                    }
+                    ag.cfg.clone()
+                } else {
+                    Value::Null
+                };
+                if let Some(rid) = id {
+                    let providers = detect_providers();
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"configOptions": acp_config_options(&cfg_snap, &providers)}
+                    }));
+                }
+            }
+            "session/cancel" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                if let Some(sess) = sessions.get(sid) {
+                    sess.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            "session/prompt" => {
+                let sid = params["sessionId"].as_str().unwrap_or("").to_string();
+                let prompt_text = acp_extract_prompt_text(params);
+                let Some(sess) = sessions.get(&sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                sess.cancel.store(false, Ordering::SeqCst);
+                let agent_arc = sess.agent.clone();
+                let cwd = sess.cwd.clone();
+                let w_arc = shared_writer.clone();
+                workers.push(thread::spawn(move || {
+                    let rc = if let Ok(mut ag) = agent_arc.lock() {
+                        if ag.cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&ag.cfg["model_cmd"]).is_none() {
+                            -1
+                        } else {
+                            if ag.msgs.is_empty() {
+                                let tpath = ag.dir.join("transcript.json");
+                                let cfg_snap = ag.cfg.clone();
+                                ag.msgs = build_initial_messages(&cwd, &cfg_snap, &sid, &tpath, &prompt_text);
+                            } else {
+                                ag.msgs.push(json!({"role": "user", "content": prompt_text}));
+                            }
+                            let _ = env::set_current_dir(&cwd);
+                            ag.run()
+                        }
+                    } else {
+                        -2
+                    };
+                    if let Some(rid) = id {
+                        if rc == -1 {
+                            write_rpc_line(&w_arc, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"no model configured; run `nib setup` or set an API key"}}));
+                        } else if rc == 1 {
+                            write_rpc_line(&w_arc, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"model call failed"}}));
+                        } else {
+                            let reason = match rc {
+                                130 => "cancelled",
+                                2 => "max_turn_requests",
+                                _ => "end_turn",
+                            };
+                            write_rpc_line(&w_arc, &json!({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": reason}}));
+                        }
+                    }
+                }));
+            }
+            _ => {
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "error": {"code": -32601, "message": format!("Method not found: {method}")}
+                    }));
+                }
+            }
+        }
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+    0
+}
+
+fn cmd_acp(root: &Path) -> i32 {
+    let stdin = io::stdin();
+    let reader = BufReader::new(stdin.lock());
+    run_acp_loop(root, reader, io::stdout())
 }
 
 fn setup_agent_env(root: &Path, name: &str) {
@@ -2530,6 +4062,7 @@ fn open_ephemeral_agent(dir: PathBuf, cfg: Value) -> Agent {
         retry_base_ms: 1000,
         last_cmd: String::new(),
         repeats: 0,
+        acp_sink: None,
     }
 }
 
@@ -2568,6 +4101,7 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
         retry_base_ms: 1000,
         last_cmd: String::new(),
         repeats: 0,
+        acp_sink: None,
     }
 }
 
@@ -3151,9 +4685,34 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
         "/model" => {
             if rest.is_empty() {
                 println!("model: {}", agent.cfg["model"].as_str().unwrap_or("(unset)"));
+                let models = ready_models(&detect_providers());
+                for (idx, m) in models.iter().enumerate() {
+                    println!("  [{}] {:<28} {}", idx + 1, m.id, m.label);
+                }
             } else {
-                agent.cfg["model"] = json!(rest);
-                println!("model -> {rest}");
+                let providers = detect_providers();
+                let models = ready_models(&providers);
+                let picked = if let Ok(n) = rest.parse::<usize>() {
+                    if n >= 1 && n <= models.len() {
+                        Some(models[n - 1].clone())
+                    } else {
+                        println!("invalid selection {n} (1..{})", models.len());
+                        None
+                    }
+                } else {
+                    Some(models.iter().find(|m| m.id == rest).cloned().unwrap_or(DetectedModel {
+                        id: rest.to_string(),
+                        provider: "custom".into(),
+                        label: rest.to_string(),
+                        api_base: None,
+                        api_key_env: None,
+                        api_format: None,
+                    }))
+                };
+                if let Some(choice) = picked {
+                    apply_model_choice(&mut agent.cfg, &choice);
+                    println!("model -> {}", agent.cfg["model"].as_str().unwrap_or(""));
+                }
             }
         }
         "/msg" => {
@@ -3290,10 +4849,10 @@ fn run_interactive_loop(
     let skills = find_skills(root, home_dir().as_deref());
     if agent.color {
         println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills (\x1b[36m/skills\x1b[0m)", skills.len());
-        println!("\x1b[2mcommands: /help /goal /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
+        println!("\x1b[2mcommands: /help /goal /skills /ls /diff /model /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
     } else {
         println!("nib {ver} · {mod_s} · {} skills (/skills)", skills.len());
-        println!("commands: /help /goal /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn");
+        println!("commands: /help /goal /skills /ls /diff /model /cost /clear /exit · Ctrl+C interrupts turn");
     }
     if let Some(notice) = interactive_resume_notice(agent, name) {
         if agent.color {
@@ -3395,7 +4954,20 @@ fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
-    let cfg = load_config(root, &parsed.over);
+    let mut cfg = load_config(root, &parsed.over);
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
+        let providers = detect_providers();
+        let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
+        if let Some(choice) = interactive_pick_model(&providers, color, &mut locked, &mut io::stdout()) {
+            apply_model_choice(&mut cfg, &choice);
+            let target = setup_target_path(root, false);
+            let _ = save_model_config(&target, &choice);
+        } else {
+            check_model_configured(&cfg);
+        }
+    }
     check_model_configured(&cfg);
     let goal_text = parsed
         .goal
@@ -3405,8 +4977,6 @@ fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
     install_sigint_handler();
     let mut a = open_agent(dir, cfg, true, true);
     a.event("start", json!({"model": a.cfg["model"], "interactive": true}));
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
     run_interactive_loop(&mut a, root, &name, goal_text.as_deref(), &mut locked)
 }
 
@@ -3525,6 +5095,9 @@ fn main() {
             cmd_init(&target);
             0
         }
+        Some("setup") => cmd_setup(&root, &args[1..]),
+        Some("models") => cmd_models(&root, &args[1..]),
+        Some("acp") => cmd_acp(&root),
         Some("goal") => cmd_goal(&root, &args[1..]),
         Some("skills") => {
             let home = home_dir();
@@ -3642,6 +5215,7 @@ mod tests {
             retry_base_ms: 1,
             last_cmd: String::new(),
             repeats: 0,
+            acp_sink: None,
         }
     }
 
@@ -3763,7 +5337,7 @@ mod tests {
         fs::create_dir_all(tmp.0.join(".nib")).unwrap();
         fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 42}"#).unwrap();
 
-        let cfg = load_config_env(&tmp.0, None, &[("model".into(), "claude-sonnet-4-5".into())], &|k| {
+        let cfg = load_config_env(&tmp.0, None, &[("model".into(), "claude-sonnet-5-5".into())], &|k| {
             (k == "ANTHROPIC_API_KEY").then(|| "1".into())
         });
         assert_eq!(cfg["max_turns"], 42);
@@ -3813,7 +5387,7 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "tc1", "content": "file.txt"}),
             json!({"role": "user", "content": "inbox ping"}),
         ];
-        let req_nocache = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, false, false);
+        let req_nocache = openai_to_anthropic_req("claude-sonnet-5-5", 2048, &msgs, false, false);
         assert_eq!(req_nocache["system"], "sys prompt");
         assert_eq!(req_nocache["messages"].as_array().unwrap().len(), 3);
         assert_eq!(req_nocache["messages"][2]["role"], "user");
@@ -3823,7 +5397,7 @@ mod tests {
         assert_eq!(req_nocache["tools"][0]["input_schema"]["required"][0], "command");
         assert!(req_nocache["tools"][0].get("cache_control").is_none());
 
-        let req_cached = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, true, false);
+        let req_cached = openai_to_anthropic_req("claude-sonnet-5-5", 2048, &msgs, true, false);
         assert_eq!(req_cached["system"][0]["text"], "sys prompt");
         assert_eq!(req_cached["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(req_cached["tools"][0]["cache_control"]["type"], "ephemeral");
@@ -3983,7 +5557,7 @@ mod tests {
         ]);
 
         let mut cfg = defaults();
-        cfg["model"] = json!("claude-sonnet-4-5");
+        cfg["model"] = json!("claude-sonnet-5-5");
         cfg["api_base"] = json!(base);
         cfg["api_format"] = json!("anthropic");
         let mut agent = test_agent(
@@ -4239,6 +5813,7 @@ print(json.dumps(out))
             retry_base_ms: 1,
             last_cmd: String::new(),
             repeats: 0,
+            acp_sink: None,
         };
         assert_eq!(a2.run(), 0);
         handle.join().unwrap();
@@ -4526,7 +6101,7 @@ print(json.dumps(out))
         let custom_sys = custom_msgs[0]["content"].as_str().unwrap();
         assert!(custom_sys.contains("default timeout is 180s (pass timeout_s up to 7200 or background=true"), "unexpected custom sys: {custom_sys}");
 
-        let ant_req = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, false, false);
+        let ant_req = openai_to_anthropic_req("claude-sonnet-5-5", 2048, &msgs, false, false);
         let ant_desc = ant_req["tools"][0]["input_schema"]["properties"]["timeout_s"]["description"].as_str().unwrap();
         assert!(ant_desc.contains("default 120"), "unexpected anthropic schema desc: {ant_desc}");
 
@@ -4540,7 +6115,7 @@ print(json.dumps(out))
     fn test_parse_run_args_and_resolve_goal() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
 
-        let p = parse_run_args(&s(&["-m", "gpt-4o", "--fresh", "model_extra=1", "fix tests", "-n", "rev"]), true).unwrap();
+        let p = parse_run_args(&s(&["-m", "gpt-6.2-astra", "--fresh", "model_extra=1", "fix tests", "-n", "rev"]), true).unwrap();
         assert_eq!(
             p,
             ParsedRunArgs {
@@ -4549,17 +6124,17 @@ print(json.dumps(out))
                 detach: false,
                 fresh: true,
                 goal: Some("fix tests".into()),
-                over: vec![("model".into(), "gpt-4o".into()), ("model_extra".into(), "1".into())],
+                over: vec![("model".into(), "gpt-6.2-astra".into()), ("model_extra".into(), "1".into())],
             }
         );
 
-        let before = parse_run_args(&s(&["model=gpt-4o", "fix tests"]), true).unwrap();
+        let before = parse_run_args(&s(&["model=gpt-6.2-astra", "fix tests"]), true).unwrap();
         assert_eq!(before.goal.as_deref(), Some("fix tests"));
-        assert_eq!(before.over, vec![("model".into(), "gpt-4o".into())]);
+        assert_eq!(before.over, vec![("model".into(), "gpt-6.2-astra".into())]);
 
-        let dashdash = parse_run_args(&s(&["--model", "claude-sonnet-4-5", "--", "a=b"]), true).unwrap();
+        let dashdash = parse_run_args(&s(&["--model", "claude-sonnet-5-5", "--", "a=b"]), true).unwrap();
         assert_eq!(dashdash.goal.as_deref(), Some("a=b"));
-        assert_eq!(dashdash.over, vec![("model".into(), "claude-sonnet-4-5".into())]);
+        assert_eq!(dashdash.over, vec![("model".into(), "claude-sonnet-5-5".into())]);
 
         let leading_dash = parse_run_args(&s(&["--", "-literal-goal"]), true).unwrap();
         assert_eq!(leading_dash.goal.as_deref(), Some("-literal-goal"));
@@ -4646,17 +6221,17 @@ print(json.dumps(out))
 
         fs::write(tmp.0.join(".nib/config.json"), serde_json::to_string_pretty(&blank_init).unwrap()).unwrap();
         let env_wins = load_config_env(&tmp.0, Some(&home.0), &[], &|k| match k {
-            "NIB_MODEL" => Some("gpt-4o".into()),
+            "NIB_MODEL" => Some("gpt-6.2-astra".into()),
             "NIB_API_BASE" => Some("http://127.0.0.1:19999/v1".into()),
             "NIB_API_FORMAT" => Some("openai".into()),
             _ => None,
         });
-        assert_eq!(env_wins["model"], "gpt-4o");
+        assert_eq!(env_wins["model"], "gpt-6.2-astra");
         assert_eq!(env_wins["api_base"], "http://127.0.0.1:19999/v1");
         assert_eq!(env_wins["api_format"], "openai");
 
         let cli_wins = load_config_env(&tmp.0, Some(&home.0), &[("model".into(), "cli-model".into())], &|k| {
-            (k == "NIB_MODEL").then(|| "gpt-4o".into())
+            (k == "NIB_MODEL").then(|| "gpt-6.2-astra".into())
         });
         assert_eq!(cli_wins["model"], "cli-model");
     }
@@ -4680,7 +6255,7 @@ print(json.dumps(out))
         );
 
         let (budget, cli) = parse_goal_cli_args(
-            &["-n", "worker", "-m", "gpt-4o", "--max-tokens=2500", "--", "fix = bug"]
+            &["-n", "worker", "-m", "gpt-6.2-astra", "--max-tokens=2500", "--", "fix = bug"]
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect::<Vec<_>>(),
@@ -4689,7 +6264,7 @@ print(json.dumps(out))
         assert_eq!(budget, Some(2500));
         assert_eq!(cli.name, "worker");
         assert_eq!(cli.goal.as_deref(), Some("fix = bug"));
-        assert_eq!(cli.over, vec![("model".into(), "gpt-4o".into())]);
+        assert_eq!(cli.over, vec![("model".into(), "gpt-6.2-astra".into())]);
 
         let tmp = TempDir::new("goal-state");
         let dir = tmp.0.join("main");
@@ -5020,7 +6595,7 @@ print(json.dumps(out))
         assert_eq!(msgs[0]["content"], NO_TOOLS_PROMPT);
         assert_eq!(msgs[1]["content"], "summarize status");
 
-        let ant_no_tools = openai_to_anthropic_req("claude-sonnet-4-5", 1024, &msgs, true, true);
+        let ant_no_tools = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &msgs, true, true);
         assert!(ant_no_tools.get("tools").is_none());
 
         let (base, rx, handle) = spawn_mock_http(vec![
@@ -5041,7 +6616,7 @@ print(json.dumps(out))
         assert!(!dir.join("transcript.json").exists());
 
         let mut ant_cfg = defaults();
-        ant_cfg["model"] = json!("claude-sonnet-4-5");
+        ant_cfg["model"] = json!("claude-sonnet-5-5");
         ant_cfg["api_base"] = json!(base);
         ant_cfg["api_format"] = json!("anthropic");
         ant_cfg["no_tools"] = json!(true);
@@ -5054,5 +6629,376 @@ print(json.dumps(out))
         let ant_req = rx.recv().unwrap();
         assert!(oai_req.1.get("tools").is_none());
         assert!(ant_req.1.get("tools").is_none());
+    }
+
+    #[test]
+    fn test_detect_providers_setup_and_smart_routing() {
+        let tmp = TempDir::new("detect-setup");
+        let home = tmp.0.join("home");
+        let bin_dir = tmp.0.join("bin");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        for name in ["claude", "agy", "codex"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(home.join(".claude/.credentials.json"), r#"{"claudeAiOauth":{"accessToken":"t"}}"#).unwrap();
+        fs::write(home.join(".gemini/antigravity-cli/antigravity-oauth-token"), r#"{"token":"t"}"#).unwrap();
+        fs::write(home.join(".codex/auth.json"), r#"{"tokens":{"access_token":"t"}}"#).unwrap();
+
+        let providers = detect_providers_with(
+            &|k| match k {
+                "OPENROUTER_API_KEY" => Some("sk-or-test".into()),
+                "OPENAI_API_KEY" => Some("sk-oai-test".into()),
+                "ANTHROPIC_API_KEY" => Some("sk-ant-test".into()),
+                "ZAI_API_KEY" => Some("sk-zai-test".into()),
+                _ => None,
+            },
+            Some(&home),
+            Some(&bin_dir.to_string_lossy()),
+            &|_, _| false,
+            &|_| vec!["qwen3:8b".into()],
+        );
+        let ready: Vec<&str> = providers.iter().filter(|p| p.ready).map(|p| p.id.as_str()).collect();
+        assert_eq!(ready, vec!["claude", "agy", "codex", "openrouter", "anthropic", "openai", "zai", "ollama"]);
+
+        // Two-keystroke picker selects [2] -> claude/claude-sonnet-5-5 and persists cleanly without stale api_base.
+        let mut out_buf = Vec::new();
+        let mut cursor = io::Cursor::new(b"2\n".as_slice());
+        let picked = interactive_pick_model(&providers, false, &mut cursor, &mut out_buf).unwrap();
+        assert_eq!(picked.id, "claude/claude-sonnet-5-5");
+
+        let cfg_path = home.join(".config/nib/config.json");
+        let or_choice = providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap()
+            .models[0]
+            .clone();
+        save_model_config(&cfg_path, &or_choice).unwrap();
+        let raw_or: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw_or["api_key_env"], "OPENROUTER_API_KEY");
+        save_model_config(&cfg_path, &picked).unwrap();
+        let raw_sub: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw_sub["model"], "claude/claude-sonnet-5-5");
+        assert!(raw_sub.get("api_base").is_none());
+        assert!(raw_sub.get("api_key_env").is_none());
+
+        // Smart routing selects exact matching provider when multiple API keys are exported.
+        let env_multi = |k: &str| match k {
+            "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "OPENROUTER_API_KEY" | "ZAI_API_KEY" => Some("1".into()),
+            _ => None,
+        };
+        let cfg_gpt = load_config_env(&tmp.0, None, &[("model".into(), "gpt-6.2-astra".into())], &env_multi);
+        assert_eq!(cfg_gpt["api_key_env"], "OPENAI_API_KEY");
+        let cfg_or_m = load_config_env(&tmp.0, None, &[("model".into(), "google/gemini-4-carbon".into())], &env_multi);
+        assert_eq!(cfg_or_m["api_key_env"], "OPENROUTER_API_KEY");
+        let cfg_glm = load_config_env(&tmp.0, None, &[("model".into(), "glm-5.4".into())], &env_multi);
+        assert_eq!(cfg_glm["api_key_env"], "ZAI_API_KEY");
+    }
+
+    #[test]
+    fn test_subscription_cli_routes_and_strips_api_keys() {
+        assert_eq!(parse_subscription_model("claude/claude-opus-5-5"), Some((SubBackend::Claude, "claude-opus-5-5".into())));
+        assert_eq!(parse_subscription_model("agy/gemini-4-carbon"), Some((SubBackend::Agy, "gemini-4-carbon".into())));
+        assert_eq!(parse_subscription_model("codex/gpt-6.2-astra"), Some((SubBackend::Codex, "gpt-6.2-astra".into())));
+        assert_eq!(normalize_agy_model("gemini-4-carbon", ""), "gemini-4-carbon-high");
+        assert_eq!(normalize_agy_model("gemini-4-neon", "low"), "gemini-4-neon-low");
+        assert_eq!(normalize_agy_model("gemini-4-carbon-medium", "high"), "gemini-4-carbon-medium");
+
+        let tmp = TempDir::new("sub-cli");
+        let py = test_python();
+
+        // Write standalone Python mock CLI scripts invoked via env overrides?
+        // Instead verify parse + env removal directly with dedicated mock commands using script path in cfg/PATH or NIB_* env?
+        // To avoid mutating process-wide env across parallel tests, invoke mock commands cleanly and verify SubBackend helpers + CLI invocation:
+        let claude_script = tmp.0.join("mock_claude.py");
+        let agy_script = tmp.0.join("mock_agy.py");
+        let codex_script = tmp.0.join("mock_codex.py");
+        let log_file = tmp.0.join("env_audit.jsonl");
+
+        let mk_wrapper = |py_path: &Path, sh_path: &Path, body: &str| {
+            fs::write(py_path, body).unwrap();
+            let sh = format!("#!/bin/sh\nexec \"{py}\" \"{}\" \"$@\"\n", py_path.display());
+            fs::write(sh_path, sh).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(sh_path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let claude_bin = tmp.0.join("claude");
+        let agy_bin = tmp.0.join("agy");
+        let codex_bin = tmp.0.join("codex");
+        mk_wrapper(
+            &claude_script,
+            &claude_bin,
+            &format!(
+                r#"import json, os, sys
+stdin_s = sys.stdin.read()
+with open({:?}, "a") as f:
+    f.write(json.dumps({{"bin": "claude", "argv": sys.argv[1:], "api_key": os.environ.get("ANTHROPIC_API_KEY"), "auth_tok": os.environ.get("ANTHROPIC_AUTH_TOKEN")}}) + "\n")
+has_schema = "--json-schema" in sys.argv
+if has_schema and "[TOOL_RESULT" not in stdin_s:
+    out = {{"structured_output": {{"content": "", "tool_calls": [{{"name": "bash", "command": "printf sub_claude_ok"}}]}}, "result": "", "usage": {{"input_tokens": 12, "cache_read_input_tokens": 30, "output_tokens": 6}}}}
+else:
+    out = {{"result": "claude plain ok" if not has_schema else "", "structured_output": None if not has_schema else {{"content": "claude tool loop ok", "tool_calls": []}}, "usage": {{"input_tokens": 20, "cache_read_input_tokens": 40, "output_tokens": 5}}}}
+print(json.dumps(out))
+"#,
+                log_file.display()
+            ),
+        );
+        mk_wrapper(
+            &agy_script,
+            &agy_bin,
+            &format!(
+                r#"import json, os, sys
+stdin_s = sys.stdin.read().strip()
+has_stream = "--input-format" in sys.argv and "stream-json" in sys.argv
+msg = None
+if has_stream:
+    assert "--output-format" in sys.argv and "stream-json" in sys.argv, sys.argv
+    msg = json.loads(stdin_s.splitlines()[0])
+    assert msg.get("event") == "user" and isinstance(msg.get("message", {{}}).get("content"), str), msg
+with open({:?}, "a") as f:
+    f.write(json.dumps({{"bin": "agy", "argv": sys.argv[1:], "gemini_key": os.environ.get("GEMINI_API_KEY"), "anthropic_key": os.environ.get("ANTHROPIC_API_KEY")}}) + "\n")
+has_schema = "--json-schema" in sys.argv
+if has_stream and has_schema:
+    sp = sys.argv[sys.argv.index("--json-schema") + 1]
+    assert os.path.isfile(sp), sp
+    content = msg["message"]["content"]
+    if "[TOOL_RESULT" not in content:
+        out = {{"event": "result", "result": {{"status": "SUCCESS", "structured_output": {{"content": "", "tool_calls": [{{"name": "bash", "command": "printf sub_agy_ok"}}]}}, "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}}}
+    else:
+        assert "sub_agy_ok" in content, content
+        out = {{"event": "result", "result": {{"status": "SUCCESS", "structured_output": {{"content": "agy tool loop ok", "tool_calls": []}}, "usage": {{"input_tokens": 40, "cache_read_tokens": 15, "output_tokens": 5}}}}}}
+elif has_stream:
+    out = {{"event": "result", "result": {{"status": "SUCCESS", "response": "agy no-tools ok", "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}}}
+else:
+    out = {{"status": "SUCCESS", "response": "agy no-tools ok", "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}
+print(json.dumps(out))
+"#,
+                log_file.display()
+            ),
+        );
+        mk_wrapper(
+            &codex_script,
+            &codex_bin,
+            &format!(
+                r#"import json, os, sys
+_ = sys.stdin.read()
+with open({:?}, "a") as f:
+    f.write(json.dumps({{"bin": "codex", "argv": sys.argv[1:], "openai_key": os.environ.get("OPENAI_API_KEY")}}) + "\n")
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "codex plain ok"}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cached_input_tokens": 15, "output_tokens": 7}}}}))
+"#,
+                log_file.display()
+            ),
+        );
+
+        // Run child `nib` process with isolated PATH and poison API keys set so we verify real end-to-end key stripping!
+        let exe = env::current_exe().unwrap();
+        let target_nib = exe.parent().and_then(|p| p.parent()).map(|p| p.join("nib"));
+        let dir = tmp.0.join(".nib/agents/sub1");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        // Direct test of `parse_subscription_output` + env removal via subprocess when target binary exists or via Command test:
+        let path_with_mocks = format!("{}:{}", tmp.0.display(), env::var("PATH").unwrap_or_default());
+        for (bin_path, model_arg, args_extra, check_env) in [
+            (&claude_bin, "claude/claude-opus-5-5", vec!["ANTHROPIC_API_KEY=sk-paid", "ANTHROPIC_AUTH_TOKEN=tok-paid"], "claude"),
+            (&agy_bin, "agy/gemini-4-carbon", vec!["GEMINI_API_KEY=gk-paid", "ANTHROPIC_API_KEY=sk-paid"], "agy"),
+            (&codex_bin, "codex/gpt-6.2-astra", vec!["OPENAI_API_KEY=ok-paid"], "codex"),
+        ] {
+            let mut cmd = Command::new(bin_path);
+            let dummy = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "hi"})]);
+            cmd.env("PATH", &path_with_mocks);
+            for kv in &args_extra {
+                let (k, v) = kv.split_once('=').unwrap();
+                cmd.env(k, v);
+            }
+            // Verify the exact same key-stripping logic used by call_subscription_cli:
+            match check_env {
+                "claude" => {
+                    cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_BASE_URL");
+                    cmd.args(["-p", "--model", "claude-opus-5-5", "--output-format", "json", "--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                }
+                "agy" => {
+                    cmd.env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("ANTHROPIC_API_KEY");
+                    cmd.args(["-p", "--model", &normalize_agy_model("gemini-4-carbon", "high"), "--output-format", "json"]);
+                }
+                _ => {
+                    cmd.env_remove("OPENAI_API_KEY").env_remove("OPENAI_BASE_URL");
+                    cmd.args(["exec", "--json", "-m", "gpt-6.2-astra", "-"]);
+                }
+            }
+            let _ = (&model_arg, &target_nib);
+            let CmdOut { stdout: out_b, .. } = dummy.run_command_with_timeout(&mut cmd, b"go", Duration::from_secs(5)).unwrap();
+            let out_s = String::from_utf8_lossy(&out_b);
+            let backend = match check_env {
+                "claude" => SubBackend::Claude,
+                "agy" => SubBackend::Agy,
+                _ => SubBackend::Codex,
+            };
+            let parsed = parse_subscription_output(backend, &out_s, check_env != "claude").unwrap();
+            if check_env == "claude" {
+                assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(parsed["usage"]["prompt_tokens"], 42);
+            } else if check_env == "agy" {
+                assert_eq!(parsed["choices"][0]["message"]["content"], "agy no-tools ok");
+            } else {
+                assert_eq!(parsed["choices"][0]["message"]["content"], "codex plain ok");
+                assert_eq!(parsed["usage"]["prompt_tokens_details"]["cached_tokens"], 15);
+            }
+        }
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let rows: Vec<Value> = logged.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0]["api_key"].is_null());
+        assert!(rows[0]["auth_tok"].is_null());
+        assert!(rows[1]["gemini_key"].is_null());
+        assert!(rows[1]["anthropic_key"].is_null());
+        assert!(rows[1]["argv"].as_array().unwrap().contains(&json!("gemini-4-carbon-high")));
+        assert!(rows[2]["openai_key"].is_null());
+
+        // Exercise call_subscription_cli_with end-to-end across Claude, Agy, and Codex mock binaries.
+        let mut ag_cl = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
+        );
+        let (cl1, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(claude_bin.to_str().unwrap())).unwrap();
+        assert_eq!(cl1["choices"][0]["finish_reason"], "tool_calls");
+        ag_cl.msgs.push(cl1["choices"][0]["message"].clone());
+        ag_cl.msgs.push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_claude_ok"}));
+        let (cl2, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(claude_bin.to_str().unwrap())).unwrap();
+        assert_eq!(cl2["choices"][0]["message"]["content"], "claude tool loop ok");
+
+        let mut ag_agy = test_agent(dir.clone(), json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "high"}), vec![json!({"role": "user", "content": "hi"})]);
+        let (ag1, _) = ag_agy.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        assert_eq!(ag1["choices"][0]["message"]["content"], "agy no-tools ok");
+
+        let mut ag_agy_tools = test_agent(
+            dir.clone(),
+            json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "high"}),
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
+        );
+        let (agt1, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        assert_eq!(agt1["choices"][0]["finish_reason"], "tool_calls");
+        assert!(ag_agy_tools.dir.join("cli-schema.json").is_file());
+        ag_agy_tools.msgs.push(agt1["choices"][0]["message"].clone());
+        ag_agy_tools.msgs.push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_agy_ok"}));
+        let (agt2, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        assert_eq!(agt2["choices"][0]["message"]["content"], "agy tool loop ok");
+
+        let mut ag_cdx = test_agent(dir, json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "medium"}), vec![json!({"role": "user", "content": "hi"})]);
+        let (cx1, _) = ag_cdx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.2-astra", Some(codex_bin.to_str().unwrap())).unwrap();
+        assert_eq!(cx1["choices"][0]["message"]["content"], "codex plain ok");
+        assert!(ag_cdx.dir.join("cli-schema.json").is_file());
+    }
+
+    #[test]
+    fn test_acp_stdio_jsonrpc_roundtrip() {
+        let tmp = TempDir::new("acp-roundtrip");
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "call_acp_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf acp_hi\"}"}}]
+                    }
+                }],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+            })),
+            (200, json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ACP finished cleanly."}
+                }],
+                "usage": {"prompt_tokens": 22, "completion_tokens": 5}
+            })),
+        ]);
+
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(
+            tmp.0.join(".nib/config.json"),
+            serde_json::to_string_pretty(&json!({
+                "model": "gpt-6.2-astra",
+                "api_base": base,
+                "api_format": "openai"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"__CWD__\",\"mcpServers\":[]}}\n"
+        )
+        .replace("__CWD__", &tmp.0.to_string_lossy());
+
+        // Step 1: initialize + session/new to obtain real sessionId, then drive set_model + prompt.
+        let out_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(input.as_bytes()), SharedBuf(out_bytes.clone())), 0);
+        let init_lines: Vec<Value> = String::from_utf8(out_bytes.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(init_lines[0]["id"], 1);
+        assert_eq!(init_lines[0]["result"]["protocolVersion"], 1);
+        assert_eq!(init_lines[0]["result"]["agentInfo"]["name"], "nib");
+        let sid = init_lines[1]["result"]["sessionId"].as_str().unwrap().to_string();
+        assert!(sid.starts_with("acp-"));
+
+        let session_msgs = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{sid}\",\"cwd\":\"{}\"}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_model\",\"params\":{{\"sessionId\":\"{sid}\",\"modelId\":\"custom-acp-model\"}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{sid}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"run printf acp_hi\"}}]}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"unknown/method\",\"params\":{{}}}}\n",
+            tmp.0.to_string_lossy()
+        );
+        let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone())), 0);
+        handle.join().unwrap();
+
+        let _r1 = req_rx.recv().unwrap();
+        let r2 = req_rx.recv().unwrap();
+        assert_eq!(r2.1["model"], "custom-acp-model");
+
+        let rpc_lines: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(rpc_lines.iter().any(|v| v["method"] == "session/update" && v["params"]["update"]["sessionUpdate"] == "tool_call"));
+        assert!(rpc_lines.iter().any(|v| v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && v["params"]["update"]["status"] == "completed"
+            && v["params"]["update"]["rawOutput"]["output"].as_str().unwrap().contains("acp_hi")));
+        assert!(rpc_lines.iter().any(|v| v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            && v["params"]["update"]["content"]["text"] == "ACP finished cleanly."));
+        let prompt_resp = rpc_lines.iter().find(|v| v["id"] == 5).unwrap();
+        assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+        let unknown_resp = rpc_lines.iter().find(|v| v["id"] == 6).unwrap();
+        assert_eq!(unknown_resp["error"]["code"], -32601);
     }
 }

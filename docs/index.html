@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>nib — The Bitter Lesson, actually minimal.</title>
-  <meta name="description" content="A minimal Rust AI agent harness for Linux, macOS, and Windows: 1 file (3,121 core LOC), 3 crates, 2.43 MB binary, 2.08 ms startup, 1 bash tool, editable transcript.json, and self-modifying swarms.">
-  <meta property="og:title" content="nib — The Bitter Lesson, actually minimal.">
-  <meta property="og:description" content="1 Rust file · 3 crates · 2.43 MB binary · 2.08 ms startup · Linux/macOS/Windows · 1 bash tool · editable transcript · self-modifying multi-agent swarms.">
+  <title>nib: The Bitter Lesson, actually minimal.</title>
+  <meta name="description" content="1 Rust file (5,174 core LOC), 3 crates, 2.63 MB binary, 2.05 ms startup, 1 bash tool, built-in Claude/Antigravity/Codex subscription routing, nib acp for bb/Conductor/Zed, editable transcript.json, and self-modifying swarms.">
+  <meta property="og:title" content="nib: The Bitter Lesson, actually minimal.">
+  <meta property="og:description" content="1 Rust file · 3 crates · 2.63 MB binary · 2.05 ms startup · Built-in subscription detection · Agent Client Protocol (nib acp) · Linux/macOS/Windows.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://getnib.github.io/nib/">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -14,164 +14,481 @@
   <meta name="twitter:creator" content="@0xcindersec">
   <style>
     :root {
-      --bg: #0b0e14;
-      --card: #121824;
-      --border: #232e42;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #ff9f43;
-      --blue: #38bdf8;
-      --green: #4ade80;
+      --nib-bg-start: #05070B;
+      --nib-bg-end: #0A0E16;
+      --nib-glass-1: rgba(255, 255, 255, 0.038);
+      --nib-glass-2: rgba(255, 255, 255, 0.068);
+      --nib-well: rgba(4, 6, 10, 0.74);
+      --nib-border: rgba(255, 255, 255, 0.14);
+      --nib-border-specular: rgba(255, 255, 255, 0.26);
+      --nib-text-pri: #F4F6FA;
+      --nib-text-sec: #A4AEBE;
+      --nib-text-mut: #636E80;
+      --nib-amber: #E69F5C;
+      --nib-pass: #52D1A0;
+      --nib-fail: #EE787B;
+      --nib-info: #93B8E8;
+      --nib-blur: blur(20px) saturate(135%);
     }
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { max-width: 100%; overflow-x: clip; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
-      background: radial-gradient(circle at 20% 0%, #151e30 0%, var(--bg) 55%);
-      color: var(--text);
+      background:
+        radial-gradient(ellipse 80% 45% at 15% 0%, rgba(147, 184, 232, 0.11), transparent 60%),
+        radial-gradient(ellipse 65% 40% at 85% 4%, rgba(230, 159, 92, 0.09), transparent 55%),
+        linear-gradient(180deg, var(--nib-bg-start) 0%, var(--nib-bg-end) 100%);
+      color: var(--nib-text-pri);
       line-height: 1.6;
+      min-height: 100vh;
     }
     code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 36px 20px 80px; }
-    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 48px; }
-    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 22px; text-decoration: none; color: var(--text); }
-    .nav { display: flex; gap: 18px; align-items: center; font-size: 14px; }
-    .nav a { color: var(--muted); text-decoration: none; }
-    .nav a:hover { color: var(--text); }
-    .btn {
-      display: inline-flex; align-items: center; gap: 8px;
-      background: var(--accent); color: #0b0e14; font-weight: 700;
-      padding: 9px 16px; border-radius: 10px; text-decoration: none; font-size: 14px;
+    img { max-width: 100%; height: auto; display: block; }
+    .wrap { max-width: 1020px; margin: 0 auto; padding: 28px 18px 80px; }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 40px;
+      padding: 12px 16px;
+      background: var(--nib-glass-1);
+      backdrop-filter: var(--nib-blur);
+      -webkit-backdrop-filter: var(--nib-blur);
+      border: 1px solid var(--nib-border);
+      border-top-color: var(--nib-border-specular);
+      border-radius: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 20px;
+      text-decoration: none;
+      color: var(--nib-text-pri);
+    }
+    .nav {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      font-size: 13.5px;
+      flex-wrap: wrap;
+    }
+    .nav a { color: var(--nib-text-sec); text-decoration: none; white-space: nowrap; }
+    .nav a:hover { color: var(--nib-text-pri); }
+
+    .btn,
+    .nav a.btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--nib-amber);
+      color: #05070B;
+      font-weight: 700;
+      padding: 8px 15px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-size: 13.5px;
+      white-space: nowrap;
     }
     .btn-ghost {
-      display: inline-flex; align-items: center; gap: 8px;
-      border: 1px solid var(--border); color: var(--text); font-weight: 600;
-      padding: 9px 16px; border-radius: 10px; text-decoration: none; font-size: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--nib-glass-1);
+      border: 1px solid var(--nib-border);
+      color: var(--nib-text-pri);
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-size: 13.5px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    h1 { font-size: clamp(34px, 5vw, 54px); line-height: 1.1; letter-spacing: -0.03em; margin: 0 0 16px; }
-    .accent { color: var(--accent); }
-    .lead { font-size: 19px; color: var(--muted); max-width: 720px; margin: 0 0 28px; }
+    .btn-ghost:hover { border-color: var(--nib-border-specular); }
+
+    .nib-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      background: rgba(230, 159, 92, 0.12);
+      border: 1px solid rgba(230, 159, 92, 0.42);
+      color: var(--nib-amber);
+      font-weight: 700;
+      font-size: 12.5px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      font-size: clamp(32px, 5vw, 52px);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      margin: 0 0 14px;
+    }
+    h2 {
+      font-size: clamp(22px, 3vw, 28px);
+      letter-spacing: -0.02em;
+      margin: 46px 0 12px;
+    }
+    .accent { color: var(--nib-amber); }
+    .lead { font-size: 18px; color: var(--nib-text-sec); max-width: 780px; margin: 0 0 24px; }
+    .sublead { font-size: 15px; color: var(--nib-text-sec); margin: 0 0 18px; }
+
+    .glass-card {
+      background: var(--nib-glass-1);
+      backdrop-filter: var(--nib-blur);
+      -webkit-backdrop-filter: var(--nib-blur);
+      border: 1px solid var(--nib-border);
+      border-top-color: var(--nib-border-specular);
+      border-radius: 16px;
+      box-shadow: 0 20px 54px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+    .glass-card-elevated {
+      background: var(--nib-glass-2);
+      backdrop-filter: var(--nib-blur);
+      -webkit-backdrop-filter: var(--nib-blur);
+      border: 1px solid var(--nib-border-specular);
+      border-radius: 18px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+    .glass-well {
+      background: var(--nib-well);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px;
+    }
+
     .install-box {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      background: #0f1420; border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px 18px; margin-bottom: 14px; overflow-x: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      margin-bottom: 12px;
+      max-width: 100%;
     }
-    .install-cmd { color: var(--text); font-size: 14px; white-space: nowrap; }
+    .install-cmd {
+      color: var(--nib-text-pri);
+      font-size: 13.5px;
+      overflow-x: auto;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
     .copy-btn {
-      background: #1d2638; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12px; font-weight: 600;
+      background: var(--nib-glass-2);
+      color: var(--nib-text-pri);
+      border: 1px solid var(--nib-border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
     }
-    .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .copy-btn:hover { border-color: var(--nib-amber); color: var(--nib-amber); }
+
     .stats {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 14px; margin: 36px 0;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 14px;
+      margin: 28px 0;
     }
-    .stat {
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    .stat { padding: 18px; }
+    .stat-num { font-size: 27px; font-weight: 800; color: var(--nib-amber); line-height: 1.15; }
+    .stat-lbl { font-size: 13px; color: var(--nib-text-sec); margin-top: 6px; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin: 22px 0;
     }
-    .stat-num { font-size: 28px; font-weight: 800; color: var(--accent); line-height: 1.1; }
-    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 6px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin: 32px 0; }
-    .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+    .card { padding: 20px; min-width: 0; }
+    .card h3 { margin: 0 0 8px; font-size: 16.5px; color: var(--nib-text-pri); }
+    .card p { margin: 0; font-size: 14px; color: var(--nib-text-sec); }
+
+    .media-frame {
+      padding: 10px;
+      margin: 22px 0 30px;
     }
-    .card h3 { margin: 0 0 8px; font-size: 17px; color: var(--text); }
-    .card p { margin: 0; font-size: 14.5px; color: var(--muted); }
-    .inspector {
-      display: grid; grid-template-columns: 240px 1fr; gap: 16px;
-      background: #0f1420; border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin: 32px 0;
+    .media-frame img {
+      width: 100%;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
     }
-    @media (max-width: 720px) { .inspector { grid-template-columns: 1fr; } }
-    .tree-btn {
-      display: block; width: 100%; text-align: left; background: transparent; border: 0;
-      color: var(--muted); padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px;
+
+    .table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+      border-radius: 14px;
+      margin: 16px 0 26px;
     }
-    .tree-btn.active, .tree-btn:hover { background: #1a2334; color: var(--accent); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 620px;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      vertical-align: top;
+    }
+    th {
+      color: var(--nib-info);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      background: rgba(255, 255, 255, 0.03);
+    }
+    td { color: var(--nib-text-sec); }
+    td strong { color: var(--nib-text-pri); }
+    code {
+      color: #E8EEF8;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 0.9em;
+    }
     pre.code {
-      margin: 0; padding: 16px; border-radius: 10px; background: #090c11;
-      border: 1px solid #1d2638; color: #cbd5e1; font-size: 13px; overflow-x: auto;
+      margin: 10px 0 0;
+      padding: 14px;
+      border-radius: 10px;
+      background: var(--nib-well);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #D7E0EE;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-x: auto;
+      max-width: 100%;
     }
-    footer { margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-    footer a { color: var(--muted); }
+
+    .inspector {
+      display: grid;
+      grid-template-columns: 240px minmax(0, 1fr);
+      gap: 16px;
+      padding: 16px;
+      margin: 20px 0 36px;
+    }
+    @media (max-width: 760px) {
+      .inspector { grid-template-columns: minmax(0, 1fr); }
+    }
+    .tree-btn {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      color: var(--nib-text-sec);
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .tree-btn.active, .tree-btn:hover {
+      background: rgba(230, 159, 92, 0.14);
+      color: var(--nib-amber);
+    }
+
+    footer {
+      margin-top: 56px;
+      padding-top: 22px;
+      border-top: 1px solid var(--nib-border);
+      color: var(--nib-text-mut);
+      font-size: 13.5px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer a { color: var(--nib-text-sec); text-decoration: none; }
+    footer a:hover { color: var(--nib-text-pri); }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <a class="brand mono" href="https://github.com/getnib/nib">
-        <svg width="28" height="28" viewBox="0 0 112 112" aria-hidden="true">
-          <rect width="112" height="112" rx="24" fill="#151C28" stroke="#283448" stroke-width="3"/>
-          <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="#FF9F43"/>
-          <line x1="56" y1="18" x2="56" y2="56" stroke="#0B0E14" stroke-width="4" stroke-linecap="round"/>
-          <circle cx="56" cy="60" r="6" fill="#0B0E14"/>
-        </svg>
+        <img src="./nib-mark.svg" alt="nib mark" width="30" height="30" style="border-radius:7px;">
         nib
       </a>
       <nav class="nav">
+        <a href="#subscriptions">Subscriptions</a>
+        <a href="#frameworks">IDE &amp; ACP</a>
+        <a href="#benchmarks">Benchmarks</a>
         <a href="./trace.html">Trace Viewer</a>
         <a href="./walkthrough.html">Walkthrough</a>
         <a href="https://github.com/getnib/nib/tree/main/recipes">Recipes</a>
-        <a href="https://github.com/getnib/nib/tree/main/examples/swarm-demo">Swarm Demo</a>
-        <a href="https://github.com/getnib/nib#quickstart">Docs</a>
-        <a href="https://github.com/getnib/nib/releases">Releases</a>
-        <a class="btn" href="https://github.com/getnib/nib">★ Star on GitHub</a>
+        <a class="btn" href="https://github.com/getnib/nib">GitHub</a>
       </nav>
     </header>
 
+    <div class="nib-pill mono">1 Rust file · 5,174 core LOC · 3 crates · 2.63 MB · 2.05 ms boot</div>
     <h1>The Bitter Lesson,<br><span class="accent">actually minimal.</span></h1>
     <p class="lead">
-      One Rust file. One <code>bash</code> tool. A transcript the model edits itself. A cost meter.
-      Plus native multi-agent swarms whose coordination scripts live on disk so agents can rewrite them.
+      One Rust file. One <code>bash</code> tool. An editable <code>transcript.json</code> on disk.
+      Now with zero-friction <code>nib setup</code> subscription auto-detection (<code>claude/*</code>, <code>agy/*</code>, <code>codex/*</code>),
+      <code>nib acp</code> stdio support for <strong>bb</strong>, <strong>Conductor</strong>, and <strong>Zed</strong>, plus self-editable <code>.nib/bin/</code> swarms.
     </p>
 
-    <div class="install-box">
+    <div class="install-box glass-well">
       <code class="install-cmd" id="installCmd">curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh</code>
       <button class="copy-btn" onclick="copyInstall(this, 'installCmd')">Copy</button>
     </div>
-    <div class="install-box">
+    <div class="install-box glass-well">
       <code class="install-cmd" id="installPs">irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex</code>
       <button class="copy-btn" onclick="copyInstall(this, 'installPs')">Copy Win</button>
     </div>
-    <div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px;">
-      <a class="btn" href="https://github.com/getnib/nib">View on GitHub →</a>
-      <a class="btn-ghost" href="./trace.html">Interactive Trace (-91% context)</a>
+    <div style="display:flex; gap:10px; flex-wrap:wrap; margin:16px 0 8px;">
+      <a class="btn" href="https://github.com/getnib/nib">View on GitHub</a>
+      <a class="btn-ghost" href="./trace.html">Interactive Trace (-91% bytes)</a>
       <a class="btn-ghost" href="./walkthrough.html">Rust Walkthrough (1 file)</a>
       <a class="btn-ghost mono" href="https://github.com/getnib/homebrew-tap">brew install getnib/tap/nib</a>
     </div>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">3,121</div><div class="stat-lbl">lines of core Rust (1 file)</div></div>
-      <div class="stat"><div class="stat-num mono">2.43 MB</div><div class="stat-lbl">stripped release binary</div></div>
-      <div class="stat"><div class="stat-num mono">2.08 ms</div><div class="stat-lbl">median cold start (20 runs)</div></div>
-      <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">5,174</div><div class="stat-lbl">core Rust LOC (7,004 w/ tests)</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO stripped binary</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">2.05 ms</div><div class="stat-lbl">median cold start (2.64 MB RSS)</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
     </div>
 
-    <div style="margin:28px 0 34px; text-align:center;">
-      <img src="./anim_live_cli.gif" alt="nib v0.2.6 interactive CLI: 2.02 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms" style="width:100%;max-width:880px;border-radius:14px;border:1px solid var(--border);display:inline-block;">
+    <div class="media-frame glass-card-elevated">
+      <img src="./anim_live_cli.gif" alt="nib interactive CLI: 2.02 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms">
     </div>
 
+    <h2 id="subscriptions">Get Started: Subscriptions &amp; Providers</h2>
+    <p class="sublead">
+      Run <code>nib setup</code> (or start <code>nib</code> on an unconfigured box) to detect logged-in CLIs and API keys in two keystrokes. Subscription routes automatically strip paid API keys so you never hit surprise API charges.
+    </p>
+
+    <div class="media-frame glass-card">
+      <img src="./anim_setup.gif" alt="nib setup: auto-detect signed-in Claude Code, Antigravity, OpenAI Codex subscriptions, API keys, and local Ollama in two keystrokes">
+    </div>
+
+    <div class="table-wrap glass-card">
+      <table>
+        <thead>
+          <tr>
+            <th>Backend</th>
+            <th>Model Syntax / Env</th>
+            <th>Frontier Dec 2026 Models &amp; Behavior</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Claude Code</strong></td>
+            <td class="mono">claude/*</td>
+            <td>Uses signed-in <code>claude</code> CLI, strips <code>ANTHROPIC_API_KEY</code>/<code>ANTHROPIC_AUTH_TOKEN</code>. Ex: <code>claude/claude-opus-5-5</code>, <code>claude/claude-sonnet-5-5</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Antigravity</strong></td>
+            <td class="mono">agy/*</td>
+            <td>Uses signed-in <code>agy</code> CLI via stream-json, strips paid keys. Ex: <code>agy/gemini-4-carbon</code>, <code>agy/gemini-4-neon</code>, <code>agy/claude-opus-5-5</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>OpenAI Codex</strong></td>
+            <td class="mono">codex/*</td>
+            <td>Uses signed-in <code>codex</code> CLI, strips <code>OPENAI_API_KEY</code>. Ex: <code>codex/gpt-6.2-astra</code>, <code>codex/gpt-6.2-sol</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Direct API Keys</strong></td>
+            <td class="mono">OPENROUTER / ANTHROPIC / OPENAI / GEMINI / DEEPSEEK / ZAI</td>
+            <td>Model-aware smart routing across native Anthropic <code>/v1/messages</code> and OpenAI endpoints (<code>claude-opus-5-5</code>, <code>gpt-6.2-astra</code>, <code>gemini-4-carbon</code>, <code>glm-5.4</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Local Models</strong></td>
+            <td class="mono">NIB_API_BASE=http://localhost:11434/v1</td>
+            <td>Auto-probes local Ollama, llama.cpp, or vLLM with zero API key.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="frameworks">Works in bb, Conductor, Zed &amp; Agent Frameworks</h2>
+    <p class="sublead">
+      <code>nib acp</code> runs an Agent Client Protocol JSON-RPC stdio server with live <code>tool_call</code> and <code>agent_message_chunk</code> streaming.
+    </p>
     <div class="grid">
-      <div class="card">
-        <h3>Zero Harness Cage</h3>
-        <p>No 20k-token prompt, no 25 redundant tools, no forced summarization. Just <code>bash(command, timeout_s?, background?)</code> and the live meter.</p>
+      <div class="card glass-card">
+        <h3>bb (getbb.app)</h3>
+        <p>Register <code>nib acp</code> in <code>provider-acp</code> and reuse user + project <code>SKILL.md</code> directories:</p>
+        <pre class="code mono">bb plugin config provider-acp set customAgents '[{"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}]'</pre>
       </div>
-      <div class="card">
-        <h3>Editable <code>.nib/bin/</code> Scaffold</h3>
-        <p><code>run</code>, <code>msg</code>, <code>ls</code>, <code>tail</code>, and <code>stop</code> are plain shell scripts calling <code>$NIB_BIN _run</code>. Agents customize their own swarm mechanics live.</p>
+      <div class="card glass-card">
+        <h3>Zed &amp; JetBrains (ACP)</h3>
+        <p>Point <code>agent_servers</code> at <code>nib acp</code> for native IDE thread control:</p>
+        <pre class="code mono">{
+  "agent_servers": {
+    "nib": { "command": "nib", "args": ["acp"] }
+  }
+}</pre>
       </div>
-      <div class="card">
-        <h3>Zero-SDK Providers</h3>
-        <p>Export <code>NIB_MODEL</code> with <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>, <code>GEMINI_API_KEY</code>, or Ollama.</p>
+      <div class="card glass-card">
+        <h3>Conductor &amp; CLI Worktrees</h3>
+        <p>Run <code>nib acp</code> or <code>nib -p</code> per branch workspace, or isolate swarms directly with <code>recipes/git-worktree/</code>:</p>
+        <pre class="code mono">nib run -d -n worker -m codex/gpt-6.2-sol "run cargo test"</pre>
       </div>
     </div>
 
-    <h2 style="margin-top:44px;">Terminal-Bench 2 &amp; Minimal Kernel Comparison</h2>
-    <div style="margin:18px 0 34px; text-align:center;">
-      <img src="./anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired provisional dev pilot (20/20): nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10) plus cold-start comparison vs microsoft/FreeHand" style="width:100%;max-width:880px;border-radius:14px;border:1px solid var(--border);display:inline-block;">
+    <h2 id="benchmarks">Terminal-Bench 2 &amp; Verified Runtime Suite</h2>
+    <div class="media-frame glass-card">
+      <img src="./anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired dev pilot: nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10)">
     </div>
 
-    <h2 style="margin-top:44px;">Inspect <code>.nib/</code> State on Disk</h2>
-    <div class="inspector">
+    <div class="table-wrap glass-card">
+      <table>
+        <thead>
+          <tr>
+            <th>Check ($0 Local Verification)</th>
+            <th>Command</th>
+            <th>Measured Result (<code>main</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Footprint &amp; cold start</strong></td>
+            <td class="mono">./bench/footprint.sh</td>
+            <td><code>5,174</code> core LOC · <code>2.63 MB</code> binary · <code>2.05 ms</code> cold start · <code>2.64 MB</code> RSS</td>
+          </tr>
+          <tr>
+            <td><strong>Runtime comparison</strong></td>
+            <td class="mono">./bench/compare.sh python3 node</td>
+            <td><code>nib 1.93 ms</code> vs <code>python3 33.05 ms</code> vs <code>node 57.12 ms</code></td>
+          </tr>
+          <tr>
+            <td><strong>Self-compacting trace</strong></td>
+            <td class="mono">python3 examples/recorded-trace/reproduce.py</td>
+            <td>Turn 4 payload cut <code>-90.0%</code> (<code>25,509 -&gt; 2,556 B</code>); <code>5/5</code> unit tests pass</td>
+          </tr>
+          <tr>
+            <td><strong>Detached swarm hook</strong></td>
+            <td class="mono">python3 examples/swarm-demo/reproduce.py</td>
+            <td>Live <code>.nib/bin/run</code> rewrite + <code>alpha</code>/<code>beta</code> detached spawn &amp; atomic inbox</td>
+          </tr>
+          <tr>
+            <td><strong>Rust tests &amp; Clippy</strong></td>
+            <td class="mono">cargo clippy &amp;&amp; cargo test --locked</td>
+            <td><code>0</code> warnings · <code>35/35</code> tests pass (incl. subscription CLI + ACP round-trip)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Architecture &amp; Editable <code>.nib/</code> State</h2>
+    <div class="media-frame glass-card">
+      <img src="./architecture.png" alt="nib architecture: compiled Rust kernel and self-editable .nib/bin shell scaffold">
+    </div>
+
+    <div class="inspector glass-card">
       <div>
         <button class="tree-btn mono active" onclick="showFile('transcript', this)">.nib/agents/main/transcript.json</button>
         <button class="tree-btn mono" onclick="showFile('run', this)">.nib/bin/run</button>
@@ -193,7 +510,7 @@
   {"role": "system", "content": "You are an agent running in nib..."},
   {"role": "user", "content": "Goal: fix failing tests and prune noisy logs"},
   {"role": "assistant", "content": "Trimmed 4 stale cargo outputs; running cargo test now."},
-  {"role": "tool", "tool_call_id": "call_7", "content": "test result: ok. 29 passed; 0 failed\\n[turn 4 | ctx 9.4k/128.0k | $0.0442 | 19s]"}
+  {"role": "tool", "tool_call_id": "call_7", "content": "test result: ok. 35 passed; 0 failed\\n[turn 4 | ctx 9.4k/200.0k | $0.0442 | 19s]"}
 ]`,
       run: `#!/bin/sh
 # nib scaffold: start an agent; -d detaches, -n NAME names it.
@@ -208,10 +525,7 @@ d="$NIB_ROOT/.nib/agents/$to/inbox"
 stem="$(date +%s%N)-$$"
 printf '%s' "[message from $from] $*" > "$d/$stem.tmp" && mv "$d/$stem.tmp" "$d/$stem.msg"`,
       config: `{
-  "model": "claude-sonnet-4-5",
-  "api_base": "https://api.anthropic.com/v1",
-  "api_key_env": "ANTHROPIC_API_KEY",
-  "api_format": "anthropic",
+  "model": "claude/claude-sonnet-5-5",
   "max_turns": 200,
   "max_cost_usd": 5.0
 }`
