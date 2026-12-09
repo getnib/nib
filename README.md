@@ -53,6 +53,21 @@
 
 <sub>`nib` metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
 
+## Skills
+
+A skill is a folder with a `SKILL.md`: tested instructions for one kind of work. nib looks in `.nib/skills/NAME/` and then `~/.config/nib/skills/NAME/`. At the start of a run only each skill's name and one-line description go into the first message; the agent reads the file with its shell when the work matches, so unused skills cost one line each.
+
+```
+.nib/skills/prove-before-claim/SKILL.md
+---
+name: prove-before-claim
+description: Before reporting any bug, write a test that fails because of it.
+---
+...
+```
+
+`nib skills` lists what the agent will be told. `skills=off` turns it off. Starter skills are in [`skills/`](skills/): copy the ones you want into `.nib/skills/`.
+
 ## Reproducible Benchmarks (`v0.2.3`)
 
 Every claim in this repo can be verified locally in seconds with **zero API key** (`$0`):

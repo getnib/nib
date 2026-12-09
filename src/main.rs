@@ -138,11 +138,15 @@ const HELP: &str = "nib - a minimal agent loop
   nib tail <NAME> [N]              last N events of an agent (default 10)
   nib stop <NAME>                  stop an agent
   nib init                         create .nib/ with default settings
+  nib skills                       list skills the agent is told about
 
 Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
 OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, or NIB_API_BASE / NIB_API_KEY.
 Settings: .nib/config.json (then ~/.config/nib/config.json). AGENTS.md next to
 .nib/ is prepended to the goal.
+Skills: .nib/skills/NAME/SKILL.md (then ~/.config/nib/skills/). Only each
+skill's name and description line go into the first message; the agent reads
+the file with its shell when the work matches. skills=off disables this.
 State: .nib/agents/NAME/{transcript.json,events.jsonl,meta.json,inbox/,out/}
 Scaffold: run/msg/ls/tail/stop are editable scripts in .nib/bin/ (nib init
 writes them); edit them to change how agents start, message and stop. The
@@ -980,6 +984,57 @@ const SCAFFOLD: &[(&str, &str)] = &[
     ),
 ];
 
+/// Skills are plain folders: DIR/NAME/SKILL.md with optional `name:` and
+/// `description:` frontmatter lines. Only one line per skill reaches the
+/// model; it reads the file itself when the work matches. Project skills
+/// shadow home skills of the same name.
+fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+    let mut out: Vec<(String, String, PathBuf)> = vec![];
+    let mut dirs = vec![root.join(".nib/skills")];
+    if let Some(h) = home {
+        dirs.push(h.join(".config/nib/skills"));
+    }
+    for d in dirs {
+        let mut found = vec![];
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path().join("SKILL.md");
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            let mut name = e.file_name().to_string_lossy().to_string();
+            let mut desc = String::new();
+            if let Some(fm) = text.strip_prefix("---").and_then(|t| t.split("\n---").next()) {
+                for l in fm.lines() {
+                    if let Some(v) = l.strip_prefix("name:") {
+                        name = v.trim().trim_matches('"').to_string();
+                    } else if let Some(v) = l.strip_prefix("description:") {
+                        desc = v.trim().trim_matches('"').to_string();
+                    }
+                }
+            }
+            if desc.is_empty() {
+                desc = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("---") && !l.starts_with('#')).unwrap_or("").trim().to_string();
+            }
+            if !out.iter().any(|s| s.0 == name) {
+                found.push((name, truncate(&desc, 300), p));
+            }
+        }
+        found.sort();
+        out.extend(found);
+    }
+    out
+}
+
+fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("Skills are available. Each is a file of tested instructions; read it with your shell before doing work it covers.\n");
+    for (n, d, p) in skills {
+        s.push_str(&format!("- {n}: {d} ({})\n", p.display()));
+    }
+    s.push('\n');
+    s
+}
+
 fn write_scaffold(root: &Path) {
     let bin = root.join(".nib/bin");
     if fs::create_dir_all(&bin).is_err() {
@@ -1107,6 +1162,10 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         if let Ok(a) = fs::read_to_string(root.join("AGENTS.md")) {
             first.push_str(a.trim());
             first.push_str("\n\n");
+        }
+        if cfg["skills"].as_str() != Some("off") {
+            let home = env::var("HOME").ok().map(PathBuf::from);
+            first.push_str(&skills_block(&find_skills(root, home.as_deref())));
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
         if cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
@@ -1239,6 +1298,13 @@ fn main() {
         }
         Some("init") => {
             cmd_init(&root);
+            0
+        }
+        Some("skills") => {
+            let home = env::var("HOME").ok().map(PathBuf::from);
+            for (n, d, p) in find_skills(&root, home.as_deref()) {
+                println!("{n}\t{d}\t{}", p.display());
+            }
             0
         }
         // Reserved kernel commands: always built-in, never dispatched to
@@ -1478,6 +1544,31 @@ mod tests {
 
         let max_tok_resp = json!({"stop_reason": "max_tokens", "content": [], "usage": {"input_tokens": 10, "output_tokens": 4096}});
         assert_eq!(anthropic_to_openai_resp(&max_tok_resp)["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn test_find_skills_lists_and_shadows() {
+        let tmp = TempDir::new("skills");
+        let home = TempDir::new("skills-home");
+        let mk = |base: &Path, dir: &str, body: &str| {
+            let d = base.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("SKILL.md"), body).unwrap();
+        };
+        mk(&tmp.0, ".nib/skills/prove", "---\nname: prove\ndescription: Run the test before claiming.\n---\nbody\n");
+        mk(&tmp.0, ".nib/skills/plain", "# Title\n\nFirst line is the description.\n");
+        mk(&home.0, ".config/nib/skills/prove", "---\ndescription: home copy\n---\n");
+        mk(&home.0, ".config/nib/skills/extra", "---\ndescription: from home\n---\n");
+        fs::create_dir_all(tmp.0.join(".nib/skills/empty")).unwrap();
+        let sk = find_skills(&tmp.0, Some(&home.0));
+        let names: Vec<&str> = sk.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["plain", "prove", "extra"]);
+        assert_eq!(sk[0].1, "First line is the description.");
+        assert_eq!(sk[1].1, "Run the test before claiming.");
+        let block = skills_block(&sk);
+        assert!(block.contains("- prove: Run the test before claiming. ("));
+        assert!(block.contains(".nib/skills/prove/SKILL.md"));
+        assert_eq!(skills_block(&[]), "");
     }
 
     #[test]

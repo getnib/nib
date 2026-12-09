@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Skills:** `.nib/skills/NAME/SKILL.md` (then `~/.config/nib/skills/`). One line per skill in the first message; the agent reads the file itself. `nib skills` lists them, `skills=off` disables. Starter skills in `skills/`.
+
 ## v0.2.2
 
 - **Interrupted tool-call recovery (`repair_pairs`):** closes dangling `tool_calls` IDs and drops orphaned `tool` results before every model request so resumed runs do not fail with provider HTTP 400 errors.
