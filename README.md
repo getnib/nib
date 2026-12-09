@@ -61,6 +61,7 @@ Every claim in this repo can be verified locally in seconds with **zero API key*
 | **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.94 ms` (`2.33 MB` RSS) vs `/bin/sh` `1.93 ms` (`1.70 MB`), `python3` `33.39 ms` (`9.99 MB`), `node` `50.69 ms` (`42.62 MB`) |
 | **Self-compacting `transcript.json`** | `NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
+| **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.4%` (`155,776 -> 125,506`), `model-edited` cuts `-72.6%` (`42,646`) |
 
 ---
 
