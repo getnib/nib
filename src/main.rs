@@ -177,7 +177,7 @@ fn default_shell() -> Vec<String> {
 
 const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
-Tool: bash(command, timeout_s?, background?). Each bash call starts a fresh shell in the working directory. background=true returns at once with a pid and a log file.
+Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
 Your context is the file {transcript}. nib rewrites it after every turn. You may edit it to drop or shorten anything; if it changed, your version is what gets sent next.
 
@@ -560,7 +560,7 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
                 "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
             },
             "required": ["command"]
@@ -1275,7 +1275,7 @@ impl Agent {
                 "description": "Run a bash command. Returns stdout and stderr.",
                 "parameters": {"type": "object", "properties": {
                     "command": {"type": "string"},
-                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
                     "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
                 }, "required": ["command"]}
             }}]
@@ -1940,11 +1940,15 @@ fn cmd_init(root: &Path) {
 
 fn build_initial_messages(root: &Path, cfg: &Value, name: &str, tpath: &Path, goal_text: &str) -> Vec<Value> {
     let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
+    let default_t = cfg["timeout_s"].as_u64().unwrap_or(120);
+    let max_t = cfg["max_timeout_s"].as_u64().unwrap_or(3600);
     let sys = custom
         .as_deref()
         .unwrap_or(PROMPT)
         .replace("{transcript}", &tpath.to_string_lossy())
-        .replace("{nibdir}", &root.join(".nib").to_string_lossy());
+        .replace("{nibdir}", &root.join(".nib").to_string_lossy())
+        .replace("{timeout_s}", &default_t.to_string())
+        .replace("{max_timeout_s}", &max_t.to_string());
     let mut first = String::new();
     if let Ok(a) = fs::read_to_string(root.join("AGENTS.md")) {
         first.push_str(a.trim());
@@ -3423,5 +3427,32 @@ print(json.dumps(out))
         let req_json: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         let user_msg = req_json["messages"][1]["content"].as_str().unwrap();
         assert!(user_msg.contains("first line\nsecond line"), "missing multiline prompt: {user_msg}");
+    }
+
+    #[test]
+    fn test_prompt_and_schema_timeout_defaults() {
+        let tmp = TempDir::new("timeout-prompt");
+        let tpath = tmp.0.join("transcript.json");
+
+        let cfg = defaults();
+        let msgs = build_initial_messages(&tmp.0, &cfg, "main", &tpath, "check");
+        let sys = msgs[0]["content"].as_str().unwrap();
+        assert!(sys.contains("default timeout is 120s (pass timeout_s up to 3600 or background=true"), "unexpected sys: {sys}");
+
+        let mut custom_cfg = defaults();
+        custom_cfg["timeout_s"] = json!(180);
+        custom_cfg["max_timeout_s"] = json!(7200);
+        let custom_msgs = build_initial_messages(&tmp.0, &custom_cfg, "main", &tpath, "check");
+        let custom_sys = custom_msgs[0]["content"].as_str().unwrap();
+        assert!(custom_sys.contains("default timeout is 180s (pass timeout_s up to 7200 or background=true"), "unexpected custom sys: {custom_sys}");
+
+        let ant_req = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, false);
+        let ant_desc = ant_req["tools"][0]["input_schema"]["properties"]["timeout_s"]["description"].as_str().unwrap();
+        assert!(ant_desc.contains("default 120"), "unexpected anthropic schema desc: {ant_desc}");
+
+        let agent = test_agent(tmp.0.clone(), cfg, msgs);
+        let oai_req = agent.openai_req_body();
+        let oai_desc = oai_req["tools"][0]["function"]["parameters"]["properties"]["timeout_s"]["description"].as_str().unwrap();
+        assert!(oai_desc.contains("default 120"), "unexpected openai schema desc: {oai_desc}");
     }
 }
