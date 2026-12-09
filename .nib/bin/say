@@ -1,0 +1,74 @@
+#!/bin/sh
+# nib scaffold: single-reply non-agentic plain-text writer (no bash tool exposed).
+# Usage: nib say [-m MODEL] [-f CTX_FILE ...] [-o OUT_FILE] [--append|--no-append] [-q] <prompt|->
+set -eu
+model=""
+out=""
+append=1
+quiet=0
+ctx_files=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -m|--model)
+      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
+      model="$2"; shift 2 ;;
+    -f|--file)
+      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
+      ctx_files="${ctx_files}${ctx_files:+
+}$2"; shift 2 ;;
+    -o|--out)
+      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
+      out="$2"; shift 2 ;;
+    --append) append=1; shift ;;
+    --no-append) append=0; shift ;;
+    -q|--quiet) quiet=1; shift ;;
+    --) shift; break ;;
+    -h|--help)
+      echo "usage: nib say [-m MODEL] [-f FILE ...] [-o OUT_FILE] [--append|--no-append] [-q] <prompt|->"
+      exit 0 ;;
+    *) break ;;
+  esac
+done
+
+prompt="$*"
+if [ "$prompt" = "-" ] || { [ -z "$prompt" ] && [ ! -t 0 ]; }; then
+  prompt="$(cat)"
+fi
+if [ -z "$prompt" ]; then
+  echo "usage: nib say [-m MODEL] [-f FILE ...] [-o OUT_FILE] <prompt|->" >&2
+  exit 2
+fi
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' "$prompt" > "$tmp"
+if [ -n "$ctx_files" ]; then
+  printf '%s\n' "$ctx_files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    printf '\n<context file="%s">\n' "$f" >> "$tmp"
+    cat "$f" >> "$tmp"
+    printf '\n</context>\n' >> "$tmp"
+  done
+fi
+
+set -- _run --no-tools
+if [ -n "$model" ]; then
+  set -- "$@" -m "$model"
+fi
+set -- "$@" -
+
+if [ "$quiet" -eq 1 ]; then
+  reply="$(NIB_QUIET=1 "$NIB_BIN" "$@" < "$tmp")"
+else
+  reply="$("$NIB_BIN" "$@" < "$tmp")"
+fi
+
+if [ -n "$out" ]; then
+  mkdir -p "$(dirname "$out")"
+  if [ "$append" -eq 1 ]; then
+    printf '%s\n' "$reply" >> "$out"
+  else
+    printf '%s\n' "$reply" > "$out"
+  fi
+fi
+printf '%s\n' "$reply"
