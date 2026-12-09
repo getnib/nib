@@ -197,6 +197,7 @@ nib ls                           list agents: status, turn, cost, minutes
 nib msg <NAME|all> <text>        deliver a message to an agent's inbox
 nib tail <NAME> [N]              print last N events of an agent (default 10)
 nib stop <NAME>                  stop a running agent
+nib skills                       list discovered SKILL.md files
 nib init                         create .nib/ with default config & editable scaffold
 ```
 
@@ -220,6 +221,7 @@ Precedence: CLI `key=value` > `.nib/config.json` > `~/.config/nib/config.json` >
 | `shell` | `["bash", "-c"]` | Argv prefix wrapping every `bash` command (e.g. `docker exec`) |
 | `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
 | `request_timeout_s` | `600` | HTTP request timeout in seconds |
+| `skills` | `""` (`"off"` disables) | Auto-list `.nib/skills/*/SKILL.md` & `~/.config/nib/skills/*/SKILL.md` |
 
 ## Drop-In `.nib/bin/` Recipes
 

@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-- **Skills:** `.nib/skills/NAME/SKILL.md` (then `~/.config/nib/skills/`). One line per skill in the first message; the agent reads the file itself. `nib skills` lists them, `skills=off` disables. Starter skills in `skills/`.
+- **Skills:** `.nib/skills/NAME/SKILL.md` (then `~/.config/nib/skills/`). One line per skill in the first message; the agent reads the file itself. `nib skills` lists them, `skills=off` disables. Starter skills in `skills/`. Cross-platform `USERPROFILE` home lookup and slash-normalized skill tests verified on Linux, macOS, and Windows.
+
+## v0.2.3
+
+- **Native Windows support (`#2`, `#5`):** zero extra crates via raw `kernel32` Job Objects (`AssignProcessToJobObject`, `TerminateJobObject`), `OpenProcess`/`GetExitCodeProcess`/`TerminateProcess`, `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, `bash -c` -> `cmd /D /S /C` + `.raw_arg` quoting fallback, `.exe`/`.cmd`/`.bat` `.nib/bin/` dispatch, `USERPROFILE` config fallback, and 3-OS CI matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+- **Windows distribution:** added `x86_64-pc-windows-msvc.zip` + checksum to `.github/workflows/release.yml`, SHA256-verified `install.ps1` PowerShell installer, `getnib/scoop-bucket`, and refreshed `README.md` + `docs/index.html`.
+- **Context auto-elision & compaction benchmark (`#4`):** built-in 75%-window stale tool output elision (`elide_old`) plus reproducible `bench/compaction.py` (`baseline` vs `auto-elide-75pct` `-19.4%` vs `model-edited` `-72.6%` tokens across 3 tasks in `$0` `--mode mock` + `--mode live`).
+- **Live swarm monitor (`#3`):** added zero-dependency `recipes/watch/` Python 3 live terminal monitor (`watch.py`).
 
 ## v0.2.2
 
