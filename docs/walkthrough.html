@@ -6,7 +6,7 @@
   <title>Inside nib: 1 Rust file, 3 crates | Architecture Walkthrough</title>
   <meta name="description" content="Notes on nib: dual OpenAI/Anthropic wire + SSE streaming in ureq, subscription CLI routing (claude/agy/codex), Agent Client Protocol (nib acp), Unix process-group &amp; Windows Job Object timeouts, lock-safe transcript.json reloading, .nib/bin/ hooks, and standalone /goal.">
   <meta property="og:title" content="Inside nib: 1 Rust file, 3 crates">
-  <meta property="og:description" content="1 Rust file (5,174 core LOC, 7,004 total), 3 direct crates (serde_json, ureq, libc), 2.63 MB stripped binary, 2.05 ms cold start, cross-platform Linux/macOS/Windows.">
+  <meta property="og:description" content="1 Rust file (5,201 core LOC, 7,017 total), 3 direct crates (serde_json, ureq, libc), 2.63 MB stripped binary, 2.24 ms cold start, cross-platform Linux/macOS/Windows.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://getnib.github.io/nib/walkthrough.html">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -107,7 +107,7 @@
     <h1>Inside <span class="accent">nib</span>: 1 Rust file, 3 crates</h1>
     <p class="lead">
       <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in one
-      Rust source file (<code>src/main.rs</code>, <code>5,174</code> core LOC / <code>7,004</code> total LOC) and three
+      Rust source file (<code>src/main.rs</code>, <code>5,201</code> core LOC / <code>7,017</code> total LOC) and three
       direct crates (<code>serde_json</code>, <code>ureq</code>, plus <code>libc</code> on Unix). The binary gives the
       model one <code>bash</code> tool, keeps the live conversation in <code>transcript.json</code> on disk, delegates
       multi-agent commands to editable scripts in <code>.nib/bin/</code>, and runs natively across Linux, macOS, and
@@ -115,10 +115,10 @@
     </p>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">5,174 LOC</div><div class="stat-lbl">core Rust on main (7,004 w/ tests)</div></div>
+      <div class="stat"><div class="stat-num mono">5,201 LOC</div><div class="stat-lbl">core Rust on main (7,017 w/ tests)</div></div>
       <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc (Unix)</div></div>
       <div class="stat"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO + strip release binary (main)</div></div>
-      <div class="stat"><div class="stat-num mono">2.05 ms</div><div class="stat-lbl">median cold start (2.64 MB RSS)</div></div>
+      <div class="stat"><div class="stat-num mono">2.24 ms</div><div class="stat-lbl">median cold start (2.80 MB RSS)</div></div>
       <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on main (-91.0% in v0.2.1 trace)</div></div>
     </div>
 
@@ -300,8 +300,8 @@ python3 bench/compaction.py</pre>
         <p>
           Release builds enable LTO, single codegen unit, symbol stripping, and <code>panic = "abort"</code> in
           <code>Cargo.toml</code>, yielding a <code>2.63 MB</code> Linux <code>x86_64</code> binary on <code>main</code>
-          with a median cold start of <code>2.05 ms</code> via <code>./bench/footprint.sh</code> (and <code>1.93 ms</code> vs
-          <code>33.05 ms</code> for <code>python3 -c ''</code> and <code>57.12 ms</code> for <code>node -e ''</code> via
+          with a median cold start of <code>2.24 ms</code> via <code>./bench/footprint.sh</code> (and <code>4.18 ms</code> vs
+          <code>46.49 ms</code> for <code>python3 -c ''</code> and <code>65.85 ms</code> for <code>node -e ''</code> via
           <code>./bench/compare.sh</code>).
         </p>
       </section>
