@@ -1,32 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="nib — The Bitter Lesson, actually minimal">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 240" width="1080" height="240" role="img" aria-label="nib: Minimal coding and security agent harness">
   <defs>
-    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#F8FAFC"/>
-      <stop offset="100%" stop-color="#EEF2F6"/>
+    <linearGradient id="h-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F6F8FB"/>
+      <stop offset="100%" stop-color="#E8EEF6"/>
     </linearGradient>
-    <linearGradient id="nib-accent-l" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#EA580C"/>
-      <stop offset="100%" stop-color="#DC2626"/>
+    <linearGradient id="plat-l" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D8E0EC"/>
     </linearGradient>
-    <pattern id="grid-light" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#E2E8F0" stroke-width="1"/>
-    </pattern>
+    <linearGradient id="plat-r" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#BCC7D8"/>
+      <stop offset="100%" stop-color="#7E8A9E"/>
+    </linearGradient>
   </defs>
-  <rect width="960" height="220" rx="16" fill="url(#bg-light)" stroke="#CBD5E1" stroke-width="1.5"/>
-  <rect width="960" height="220" rx="16" fill="url(#grid-light)" opacity="0.7"/>
+  <rect width="1080" height="240" rx="20" fill="url(#h-bg)"/>
+  <rect x="20" y="20" width="1040" height="200" rx="18" fill="rgba(255,255,255,0.78)" stroke="rgba(15,23,42,0.14)" stroke-width="1.5"/>
+  <line x1="42" y1="21" x2="1038" y2="21" stroke="rgba(255,255,255,0.95)" stroke-width="1.5"/>
 
-  <g transform="translate(64, 52)">
-    <rect x="0" y="0" width="112" height="112" rx="24" fill="#0F172A"/>
-    <path d="M56 18 L86 64 L72 92 L40 92 L26 64 Z" fill="url(#nib-accent-l)"/>
-    <line x1="56" y1="18" x2="56" y2="56" stroke="#0F172A" stroke-width="3.5" stroke-linecap="round"/>
-    <circle cx="56" cy="60" r="6" fill="#0F172A"/>
-    <rect x="38" y="88" width="36" height="8" rx="3" fill="#F8FAFC"/>
+  <g transform="translate(52, 56)">
+    <rect width="128" height="128" rx="28" fill="#0B101B" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+    <path d="M64 18 C52.5 37.1 29.4 55.0 32.0 71.7 L42.2 99.8 L64 99.8 L64 67.8 Z" fill="url(#plat-l)"/>
+    <path d="M64 18 C75.5 37.1 98.6 55.0 96.0 71.7 L85.8 99.8 L64 99.8 L64 67.8 Z" fill="url(#plat-r)"/>
+    <path d="M64 18 C69.1 27.0 75.5 34.6 76.8 38.4 L64 42.2 L51.2 38.4 C52.5 34.6 58.9 27.0 64 18 Z" fill="#E69F5C"/>
+    <line x1="64" y1="20" x2="64" y2="67.8" stroke="#080B12" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="64" cy="67.8" r="5.5" fill="#080B12"/>
+    <rect x="40" y="103" width="48" height="9" rx="4.5" fill="#D8E0EC"/>
   </g>
 
-  <text x="206" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="64" font-weight="800" fill="#0F172A" letter-spacing="-2">nib</text>
-  <rect x="342" y="66" width="108" height="28" rx="14" fill="#FFF7ED" stroke="#EA580C" stroke-opacity="0.6"/>
-  <text x="396" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#C2410C">v0.2.1 · RUST</text>
+  <text x="214" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="68" font-weight="800" fill="#0B101B" letter-spacing="-2">nib</text>
+  <rect x="356" y="72" width="172" height="32" rx="16" fill="rgba(184,101,27,0.10)" stroke="rgba(184,101,27,0.45)" stroke-width="1.5"/>
+  <text x="442" y="93" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700" fill="#B8651B">v0.2.6 · RUST · MIT</text>
 
-  <text x="208" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#334155">The Bitter Lesson, actually minimal.</text>
-  <text x="208" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#475569">1 Rust file · 1 bash tool · editable transcript · self-modifying multi-agent scaffold</text>
+  <text x="216" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="24" font-weight="600" fill="#334155">Minimal coding and security agent harness.</text>
+  <text x="216" y="186" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" fill="#64748B">1 Rust file (3,121 LOC) · 3 crates · 2.43 MB · 2.02 ms boot · 1 bash tool · ACP &amp; CLI</text>
 </svg>

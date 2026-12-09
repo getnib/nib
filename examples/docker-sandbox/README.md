@@ -11,7 +11,7 @@ docker run -d --name nib-sandbox \
   ubuntu:24.04 sleep infinity
 ```
 
-2. Copy `examples/docker-sandbox/config.json` to `.nib/config.json` (make sure `.nib/config.json` is ignored by git — `.nib/.gitignore` already ignores it):
+2. Copy `examples/docker-sandbox/config.json` to `.nib/config.json` (`.nib/.gitignore` already ignores it):
 
 ```sh
 nib init

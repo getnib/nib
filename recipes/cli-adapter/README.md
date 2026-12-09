@@ -21,7 +21,7 @@ Or wrap a local `claude` CLI installation:
 
 ```sh
 export NIB_ADAPTER_MODE=claude-cli
-nib run "fix failing unit tests" model=claude-sonnet-4-5 reasoning_effort=medium \
+nib run "fix failing unit tests" model=claude-sonnet-5-5 reasoning_effort=medium \
   'model_cmd=["python3","recipes/cli-adapter/adapter.py"]'
 ```
 
@@ -29,7 +29,7 @@ Or configure it persistently in `.nib/config.json`:
 
 ```json
 {
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-5-5",
   "reasoning_effort": "medium",
   "model_cmd": ["python3", "recipes/cli-adapter/adapter.py"]
 }

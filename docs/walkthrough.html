@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Inside nib: 1 Rust file, 3 crates — Architecture Walkthrough</title>
-  <meta name="description" content="Notes on nib v0.2.6: dual OpenAI/Anthropic wire + SSE streaming in ureq, Unix process-group &amp; Windows Job Object timeouts, atomic transcript.json reloading, .nib/bin/ hooks, and standalone /goal.">
+  <title>Inside nib: 1 Rust file, 3 crates | Architecture Walkthrough</title>
+  <meta name="description" content="Notes on nib: dual OpenAI/Anthropic wire + SSE streaming in ureq, subscription CLI routing (claude/agy/codex), Agent Client Protocol (nib acp), Unix process-group &amp; Windows Job Object timeouts, lock-safe transcript.json reloading, .nib/bin/ hooks, and standalone /goal.">
   <meta property="og:title" content="Inside nib: 1 Rust file, 3 crates">
-  <meta property="og:description" content="1 Rust file (3,121 core LOC in v0.2.6), 3 direct crates (serde_json, ureq, libc), 2.43 MB stripped binary, 2.08 ms cold start, cross-platform Linux/macOS/Windows.">
+  <meta property="og:description" content="1 Rust file (5,174 core LOC, 7,004 total), 3 direct crates (serde_json, ureq, libc), 2.63 MB stripped binary, 2.05 ms cold start, cross-platform Linux/macOS/Windows.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://getnib.github.io/nib/walkthrough.html">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -38,7 +38,7 @@
     .nav { display: flex; gap: 18px; align-items: center; font-size: 14px; flex-wrap: wrap; }
     .nav a { color: var(--muted); text-decoration: none; }
     .nav a:hover { color: var(--text); }
-    .btn {
+    .btn, .nav a.btn {
       display: inline-flex; align-items: center; gap: 8px;
       background: var(--accent); color: #0b0e14; font-weight: 700;
       padding: 8px 15px; border-radius: 10px; text-decoration: none; font-size: 14px;
@@ -103,11 +103,11 @@
       </nav>
     </header>
 
-    <div class="badge mono">Architecture Notes · v0.2.6 (main)</div>
+    <div class="badge mono">Architecture Notes · main (v0.2.6+)</div>
     <h1>Inside <span class="accent">nib</span>: 1 Rust file, 3 crates</h1>
     <p class="lead">
       <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in one
-      Rust source file (<code>src/main.rs</code>, <code>3,121</code> core LOC in <code>v0.2.6</code>) and three
+      Rust source file (<code>src/main.rs</code>, <code>5,174</code> core LOC / <code>7,004</code> total LOC) and three
       direct crates (<code>serde_json</code>, <code>ureq</code>, plus <code>libc</code> on Unix). The binary gives the
       model one <code>bash</code> tool, keeps the live conversation in <code>transcript.json</code> on disk, delegates
       multi-agent commands to editable scripts in <code>.nib/bin/</code>, and runs natively across Linux, macOS, and
@@ -115,11 +115,11 @@
     </p>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">3,121 LOC</div><div class="stat-lbl">core Rust in v0.2.6 (1 file)</div></div>
+      <div class="stat"><div class="stat-num mono">5,174 LOC</div><div class="stat-lbl">core Rust on main (7,004 w/ tests)</div></div>
       <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc (Unix)</div></div>
-      <div class="stat"><div class="stat-num mono">2.43 MB</div><div class="stat-lbl">LTO + strip release binary (v0.2.6)</div></div>
-      <div class="stat"><div class="stat-num mono">2.08 ms</div><div class="stat-lbl">median cold start (2.62 MB RSS)</div></div>
-      <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on v0.2.6 (-91.0% in v0.2.1 trace)</div></div>
+      <div class="stat"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO + strip release binary (main)</div></div>
+      <div class="stat"><div class="stat-num mono">2.05 ms</div><div class="stat-lbl">median cold start (2.64 MB RSS)</div></div>
+      <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on main (-91.0% in v0.2.1 trace)</div></div>
     </div>
 
     <article>
@@ -219,7 +219,7 @@
           <strong>Local verification ($0 mock server, not a live LLM run):</strong>
           <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> triggers
           <code>transcript_edited</code> (<code>7 -&gt; 3</code> messages) on Turn 3, cutting Turn 4 HTTP request bytes by
-          <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>v0.2.6</code>) before all 5 SemVer unit tests
+          <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>main</code>) before all 5 SemVer unit tests
           pass. Inspect the recorded <code>v0.2.1</code> capture (<code>-91.0%</code>, <code>25,230 -&gt; 2,277 B</code>)
           request-by-request in the <a class="ext" href="./trace.html">Trace Viewer</a>.
         </div>
@@ -299,9 +299,9 @@ NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py
 python3 bench/compaction.py</pre>
         <p>
           Release builds enable LTO, single codegen unit, symbol stripping, and <code>panic = "abort"</code> in
-          <code>Cargo.toml</code>, yielding a <code>2.43 MB</code> Linux <code>x86_64</code> binary in <code>v0.2.6</code>
-          with a median cold start of <code>2.08 ms</code> via <code>./bench/footprint.sh</code> (and <code>2.02 ms</code> vs
-          <code>36.54 ms</code> for <code>python3 -c ''</code> and <code>57.62 ms</code> for <code>node -e ''</code> via
+          <code>Cargo.toml</code>, yielding a <code>2.63 MB</code> Linux <code>x86_64</code> binary on <code>main</code>
+          with a median cold start of <code>2.05 ms</code> via <code>./bench/footprint.sh</code> (and <code>1.93 ms</code> vs
+          <code>33.05 ms</code> for <code>python3 -c ''</code> and <code>57.12 ms</code> for <code>node -e ''</code> via
           <code>./bench/compare.sh</code>).
         </p>
       </section>

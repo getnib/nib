@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="nib precision fountain-pen mark">
+  <defs>
+    <linearGradient id="glass-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#161D2B"/>
+      <stop offset="100%" stop-color="#090D15"/>
+    </linearGradient>
+    <linearGradient id="tile-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="plat-left" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D8E0EC"/>
+    </linearGradient>
+    <linearGradient id="plat-right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#BCC7D8"/>
+      <stop offset="100%" stop-color="#7E8A9E"/>
+    </linearGradient>
+    <linearGradient id="tip-amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6C188"/>
+      <stop offset="100%" stop-color="#E69F5C"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#glass-tile)" stroke="url(#tile-stroke)" stroke-width="1.5"/>
+  <path d="M34 7 L94 7" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M64 18 C52.5 37.1 29.4 55.0 32.0 71.7 L42.2 99.8 L64 99.8 L64 67.8 Z" fill="url(#plat-left)"/>
+  <path d="M64 18 C75.5 37.1 98.6 55.0 96.0 71.7 L85.8 99.8 L64 99.8 L64 67.8 Z" fill="url(#plat-right)"/>
+  <path d="M64 18 C69.1 27.0 75.5 34.6 76.8 38.4 L64 42.2 L51.2 38.4 C52.5 34.6 58.9 27.0 64 18 Z" fill="url(#tip-amber)"/>
+  <line x1="64" y1="20" x2="64" y2="67.8" stroke="#080B12" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="64" cy="67.8" r="5.6" fill="#080B12"/>
+  <rect x="39.7" y="103" width="48.6" height="9" rx="4.5" fill="#D8E0EC"/>
+</svg>

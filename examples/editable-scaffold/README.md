@@ -10,7 +10,7 @@ When you run `nib init` (or the first time you customize `.nib/bin/`), `nib` exp
 
 Whenever `.nib/bin/<cmd>` is executable, `nib <cmd> ...` executes that script with `$NIB_BIN` pointing to the compiled binary and `$NIB_ROOT` pointing to the workspace root. The compiled loop itself stays untouched under `nib _run`, `nib _msg`, `nib _ls`, `nib _tail`, and `nib _stop`.
 
-Because `.nib/bin/` sits inside the workspace, **an agent can read and rewrite its own orchestration layer** using `bash` — adding per-agent git worktrees, container wrappers, budget defaults, or spawn telemetry without recompiling Rust.
+Because `.nib/bin/` sits inside the workspace, **an agent can read and rewrite its own orchestration layer** using `bash`, adding per-agent git worktrees, container wrappers, budget defaults, or spawn telemetry without recompiling Rust.
 
 ## Example: per-agent logging + budget guard in `.nib/bin/run`
 
