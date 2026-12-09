@@ -185,6 +185,9 @@ After each turn nib appends one line: turn, context size, tokens, cost, elapsed 
 
 When the goal is reached, reply without calling a tool. That reply ends the run, so say what was produced and where.";
 
+const GOAL_COMPLETE_MARKER: &str = "<!-- GOAL_COMPLETE -->";
+const GOAL_CANCELLED_MARKER: &str = "<!-- GOAL_CANCELLED -->";
+
 const HELP: &str = "nib - a minimal agent loop
 
   nib [-m MODEL] [--fresh]                              start interactive CLI session (in a terminal)
@@ -193,6 +196,8 @@ const HELP: &str = "nib - a minimal agent loop
   nib [-m MODEL] [--fresh] <goal|@file|-> [k=v..]       run an agent named 'main' in the foreground
   nib run [-n NAME] [-d] [-m MODEL] [--fresh] <goal|@file> [key=value ...]
                                                         -d detaches; key=value overrides settings
+  nib goal [-n NAME] [-m MODEL] [--fresh] [--max-tokens N] <status|pause|resume|clear|objective|@file|->
+                                                        run or manage an autonomous multi-pass /goal loop
   nib ls                           agents: status, turn, cost, minutes
   nib msg <NAME|all> <text>        deliver a message to an agent's inbox
   nib tail <NAME> [N]              last N events of an agent (default 10)
@@ -200,7 +205,7 @@ const HELP: &str = "nib - a minimal agent loop
   nib init                         create .nib/ with default settings
   nib skills                       list skills the agent is told about
 
-Interactive commands: /help /skills /ls /diff /compact /cost /model /msg /clear /exit · !<sh> · \\ multiline
+Interactive commands: /help /goal /skills /ls /diff /compact /cost /model /msg /clear /exit · !<sh> · \\ multiline
 Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
 OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or
 NIB_API_BASE / NIB_API_KEY / model_cmd (stdio adapter).
@@ -304,6 +309,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "context_window": 200000,
         "max_output_tokens": 16384,
         "max_turns": 200,
+        "goal_max_passes": 20,
         "max_cost_usd": 0.0,
         "max_minutes": 0.0,
         "timeout_s": 120,
@@ -319,9 +325,18 @@ fn defaults() -> Value {
     defaults_with(&|k| env::var(k).ok())
 }
 
-fn merge(base: &mut Value, over: &Value) {
+fn merge_config(base: &mut Value, over: &Value) {
     if let (Some(b), Some(o)) = (base.as_object_mut(), over.as_object()) {
         for (k, v) in o {
+            if matches!(k.as_str(), "model" | "api_format" | "reasoning_effort")
+                && v.as_str() == Some("")
+                && b.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            if k == "model_cmd" && v.is_null() && b.get(k).is_some_and(|x| !x.is_null()) {
+                continue;
+            }
             b.insert(k.clone(), v.clone());
         }
     }
@@ -356,7 +371,7 @@ fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
 }
 
 fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, String)], get_env: &dyn Fn(&str) -> Option<String>) -> Value {
-    let mut c = defaults_with(get_env);
+    let mut c = defaults_with(&|_| None);
     let mut files = vec![];
     if let Some(h) = home {
         files.push(h.join(".config/nib/config.json"));
@@ -365,16 +380,24 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
             match serde_json::from_str::<Value>(&s) {
-                Ok(v) => merge(&mut c, &v),
+                Ok(v) => merge_config(&mut c, &v),
                 Err(e) => eprintln!("nib: ignoring {}: {e}", f.display()),
             }
         }
     }
-    if c["model_cmd"].is_null() {
-        let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
-        if !mc.is_null() {
-            c["model_cmd"] = mc;
+    for (env_k, cfg_k) in [
+        ("NIB_MODEL", "model"),
+        ("NIB_API_BASE", "api_base"),
+        ("NIB_API_FORMAT", "api_format"),
+        ("NIB_REASONING_EFFORT", "reasoning_effort"),
+    ] {
+        if let Some(val) = get_env(env_k).filter(|s| !s.is_empty()) {
+            c[cfg_k] = json!(val);
         }
+    }
+    let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
+    if !mc.is_null() {
+        c["model_cmd"] = mc;
     }
     for (k, v) in overrides {
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
@@ -1571,6 +1594,23 @@ impl Agent {
         Err(last)
     }
 
+    fn handle_interrupt(&mut self) -> bool {
+        if !(self.interactive || self.use_global_cancel) || !self.cancelled() {
+            return false;
+        }
+        repair_pairs(&mut self.msgs);
+        self.event("interrupted", json!({}));
+        self.save("idle");
+        clear_cancelled();
+        self.cancel.store(false, Ordering::SeqCst);
+        if self.interactive {
+            println!("\n[interrupted — ready for next prompt]");
+        } else {
+            println!("\n[interrupted]");
+        }
+        true
+    }
+
     fn run(&mut self) -> i32 {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
@@ -1579,13 +1619,7 @@ impl Agent {
         let pout = self.cfg["price_out_per_m"].as_f64().unwrap_or(0.0) / 1e6;
         self.save("running");
         loop {
-            if self.interactive && self.cancelled() {
-                repair_pairs(&mut self.msgs);
-                self.event("interrupted", json!({}));
-                self.save("idle");
-                clear_cancelled();
-                self.cancel.store(false, Ordering::SeqCst);
-                println!("\n[interrupted — ready for next prompt]");
+            if self.handle_interrupt() {
                 return 130;
             }
             if let Some(w) = self.reload_if_edited() {
@@ -1611,13 +1645,7 @@ impl Agent {
             let (resp, streamed) = match self.call_model() {
                 Ok(v) => v,
                 Err(e) => {
-                    if self.interactive && self.cancelled() {
-                        repair_pairs(&mut self.msgs);
-                        self.event("interrupted", json!({}));
-                        self.save("idle");
-                        clear_cancelled();
-                        self.cancel.store(false, Ordering::SeqCst);
-                        println!("\n[interrupted — ready for next prompt]");
+                    if self.handle_interrupt() {
                         return 130;
                     }
                     self.event("stop", json!({"reason": "model_error", "error": e}));
@@ -1736,7 +1764,7 @@ impl Agent {
                     out.push_str(&self.meter());
                 }
                 results.push((call["id"].clone(), out));
-                if self.interactive && self.cancelled() {
+                if (self.interactive || self.use_global_cancel) && self.cancelled() {
                     break;
                 }
             }
@@ -1753,13 +1781,7 @@ impl Agent {
             if let Some(w) = edit_warn {
                 self.msgs.push(w);
             }
-            if self.interactive && self.cancelled() {
-                repair_pairs(&mut self.msgs);
-                self.event("interrupted", json!({}));
-                self.save("idle");
-                clear_cancelled();
-                self.cancel.store(false, Ordering::SeqCst);
-                println!("\n[interrupted — ready for next prompt]");
+            if self.handle_interrupt() {
                 return 130;
             }
             if !self.quiet && !self.interactive {
@@ -2008,7 +2030,7 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    for fname in ["transcript.json", "meta.json"] {
+    for fname in ["transcript.json", "meta.json", "goal.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -2016,6 +2038,399 @@ fn clear_agent_state(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn read_goal(dir: &Path) -> Option<Value> {
+    let s = fs::read_to_string(dir.join("goal.json")).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    (v.is_object() && v["objective"].as_str().is_some_and(|o| !o.trim().is_empty())).then_some(v)
+}
+
+fn write_goal(dir: &Path, goal: &Value) {
+    if let Ok(s) = serde_json::to_string_pretty(goal) {
+        write_atomic(&dir.join("goal.json"), &s);
+    }
+}
+
+fn clear_goal(dir: &Path) -> bool {
+    fs::remove_file(dir.join("goal.json")).is_ok()
+}
+
+fn new_goal_record(objective: &str, token_budget: Option<u64>) -> Value {
+    let now = now_ms() as u64;
+    json!({
+        "objective": objective,
+        "status": "active",
+        "tokenBudget": token_budget,
+        "tokensUsed": 0u64,
+        "timeUsedSeconds": 0u64,
+        "continuations": 0u64,
+        "startedAtMs": now,
+        "updatedAtMs": now,
+    })
+}
+
+fn extract_token_budget(text: &str) -> (String, Option<u64>) {
+    let mut budget: Option<u64> = None;
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut kept = Vec::with_capacity(tokens.len());
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = tokens[i];
+            let low = t.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("--max-tokens=") {
+                if let Some(n) = rest.parse::<u64>().ok().filter(|&n| n > 0) {
+                    budget = Some(n);
+                    i += 1;
+                    continue;
+                }
+            } else if low == "--max-tokens" {
+                if let Some(n) = tokens.get(i + 1).and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
+                    budget = Some(n);
+                    i += 2;
+                    continue;
+                }
+            }
+            kept.push(t);
+            i += 1;
+        }
+        let joined = kept.join(" ");
+        if !joined.is_empty() || line.trim().is_empty() {
+            out_lines.push(joined);
+        }
+    }
+    (out_lines.join("\n").trim().to_string(), budget)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoalCmd {
+    Status,
+    Clear,
+    Pause,
+    Resume,
+    Set {
+        objective: String,
+        prompt: String,
+        token_budget: Option<u64>,
+    },
+}
+
+fn parse_goal_cmd(rest: &str) -> GoalCmd {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return GoalCmd::Status;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "status" => GoalCmd::Status,
+        "clear" => GoalCmd::Clear,
+        "pause" => GoalCmd::Pause,
+        "resume" => GoalCmd::Resume,
+        _ => {
+            let (clean, token_budget) = extract_token_budget(trimmed);
+            if clean.trim().is_empty() {
+                GoalCmd::Status
+            } else {
+                let objective = clean.split("\n\n").next().unwrap_or(&clean).trim().to_string();
+                GoalCmd::Set {
+                    objective,
+                    prompt: clean,
+                    token_budget,
+                }
+            }
+        }
+    }
+}
+
+fn format_goal_status(goal: Option<&Value>) -> String {
+    let Some(g) = goal else {
+        return "No active /goal on this agent.".to_string();
+    };
+    let status = g["status"].as_str().unwrap_or("unknown");
+    let obj = g["objective"].as_str().unwrap_or("");
+    let used = g["tokensUsed"].as_u64().unwrap_or(0);
+    let secs = g["timeUsedSeconds"].as_u64().unwrap_or(0);
+    let cont = g["continuations"].as_u64().unwrap_or(0);
+    let tok_str = match g["tokenBudget"].as_u64() {
+        Some(b) => format!("{used} / {b} tokens"),
+        None => format!("{used} tokens"),
+    };
+    format!("Goal status: {status}\nObjective: {obj}\nProgress: {tok_str} | {secs}s elapsed | {cont} continuations")
+}
+
+fn build_goal_prompt(goal: &Value, pass: u64, max_passes: u64, initial_prompt: Option<&str>) -> String {
+    let obj = goal["objective"].as_str().unwrap_or("");
+    let used = goal["tokensUsed"].as_u64().unwrap_or(0);
+    let budget_info = match goal["tokenBudget"].as_u64() {
+        Some(b) => format!(" ({used}/{b} tokens used)"),
+        None if used > 0 => format!(" ({used} tokens used)"),
+        None => String::new(),
+    };
+    let pass_label = if max_passes > 0 {
+        format!("[pass {pass}/{max_passes}{budget_info}]")
+    } else {
+        format!("[pass {pass}{budget_info}]")
+    };
+    match initial_prompt {
+        Some(p) => format!(
+            "{p}\n\n--- Active /goal {pass_label} ---\nObjective: {obj}\nKeep working until every requirement and verification check is genuinely complete.\nOnly include {GOAL_COMPLETE_MARKER} in your final plain-text reply once every deliverable is verified.\nIf explicitly instructed to stop or cancel, output {GOAL_CANCELLED_MARKER}."
+        ),
+        None => format!(
+            "Continue working toward your active /goal {pass_label}: {obj}\nVerify concrete outputs (files, tests, runtime state) before concluding. Include {GOAL_COMPLETE_MARKER} only when every requirement is complete, or {GOAL_CANCELLED_MARKER} if cancelled."
+        ),
+    }
+}
+
+fn last_assistant_text(msgs: &[Value]) -> String {
+    msgs.iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("assistant"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bool) -> Agent {
+    let tpath = dir.join("transcript.json");
+    let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    repair_pairs(&mut msgs);
+    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
+    let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
+    let quiet = !interactive && env::var("NIB_QUIET").is_ok();
+    Agent {
+        dir,
+        cfg,
+        msgs,
+        last_written: String::new(),
+        turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
+        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
+        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
+        empties: 0,
+        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
+        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
+        start: Instant::now(),
+        bg: 0,
+        quiet,
+        interactive,
+        color,
+        cancel: Arc::new(AtomicBool::new(false)),
+        use_global_cancel,
+        retry_base_ms: 1000,
+        last_cmd: String::new(),
+        repeats: 0,
+    }
+}
+
+fn run_goal_loop(agent: &mut Agent, root: &Path, name: &str, initial_prompt: Option<&str>) -> i32 {
+    let max_passes = agent.cfg["goal_max_passes"].as_u64().unwrap_or(20);
+    let mut pass = 1u64;
+    loop {
+        let Some(mut goal) = read_goal(&agent.dir) else {
+            return 0;
+        };
+        if goal["status"].as_str() == Some("paused") {
+            println!("{}", format_goal_status(Some(&goal)));
+            return 0;
+        }
+        if goal["tokenBudget"].as_u64().is_some_and(|b| goal["tokensUsed"].as_u64().unwrap_or(0) >= b) {
+            goal["status"] = json!("budgetLimited");
+            goal["updatedAtMs"] = json!(now_ms() as u64);
+            write_goal(&agent.dir, &goal);
+            agent.event("goal_budget_limited", json!({"tokensUsed": goal["tokensUsed"], "tokenBudget": goal["tokenBudget"]}));
+            println!("[goal token budget reached]");
+            return 0;
+        }
+        if max_passes > 0 && pass > max_passes {
+            goal["status"] = json!("paused");
+            goal["updatedAtMs"] = json!(now_ms() as u64);
+            write_goal(&agent.dir, &goal);
+            println!("[goal reached max passes ({max_passes}); run resume to continue]");
+            return 0;
+        }
+        let prompt_text = build_goal_prompt(&goal, pass, max_passes, if pass == 1 { initial_prompt } else { None });
+        if agent.msgs.is_empty() {
+            let tpath = agent.dir.join("transcript.json");
+            agent.msgs = build_initial_messages(root, &agent.cfg, name, &tpath, &prompt_text);
+        } else {
+            agent.msgs.push(json!({"role": "user", "content": prompt_text}));
+        }
+        let start_tok = agent.tok_in + agent.tok_out;
+        let t0 = Instant::now();
+        let rc = agent.run();
+        let delta_tok = (agent.tok_in + agent.tok_out).saturating_sub(start_tok);
+        let delta_s = t0.elapsed().as_secs();
+
+        let Some(mut cur) = read_goal(&agent.dir) else {
+            agent.event("goal_cleared", json!({}));
+            return rc;
+        };
+        cur["tokensUsed"] = json!(cur["tokensUsed"].as_u64().unwrap_or(0) + delta_tok);
+        cur["timeUsedSeconds"] = json!(cur["timeUsedSeconds"].as_u64().unwrap_or(0) + delta_s);
+        cur["updatedAtMs"] = json!(now_ms() as u64);
+
+        if cur["status"].as_str() == Some("paused") {
+            write_goal(&agent.dir, &cur);
+            println!("[goal paused externally]");
+            return rc;
+        }
+        if rc == 130 {
+            cur["status"] = json!("paused");
+            write_goal(&agent.dir, &cur);
+            return 130;
+        }
+        if rc != 0 {
+            cur["status"] = json!("blocked");
+            write_goal(&agent.dir, &cur);
+            return rc;
+        }
+
+        let reply = last_assistant_text(&agent.msgs);
+        if reply.contains(GOAL_CANCELLED_MARKER) {
+            clear_goal(&agent.dir);
+            agent.event("goal_cancelled", json!({}));
+            println!("[goal cancelled]");
+            return 0;
+        }
+        if reply.contains(GOAL_COMPLETE_MARKER) {
+            cur["status"] = json!("complete");
+            write_goal(&agent.dir, &cur);
+            agent.event("goal_complete", json!({"tokensUsed": cur["tokensUsed"], "continuations": cur["continuations"]}));
+            println!("[goal complete]");
+            return 0;
+        }
+        if cur["tokenBudget"].as_u64().is_some_and(|b| cur["tokensUsed"].as_u64().unwrap_or(0) >= b) {
+            cur["status"] = json!("budgetLimited");
+            write_goal(&agent.dir, &cur);
+            agent.event("goal_budget_limited", json!({"tokensUsed": cur["tokensUsed"], "tokenBudget": cur["tokenBudget"]}));
+            println!("[goal token budget reached]");
+            return 0;
+        }
+        cur["continuations"] = json!(cur["continuations"].as_u64().unwrap_or(0) + 1);
+        write_goal(&agent.dir, &cur);
+        pass += 1;
+    }
+}
+
+fn parse_goal_cli_args(args: &[String]) -> Result<(Option<u64>, ParsedRunArgs), String> {
+    let mut cli_budget: Option<u64> = None;
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut end_of_opts = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if !end_of_opts {
+            if a == "--" {
+                end_of_opts = true;
+                filtered.push(a.clone());
+                i += 1;
+                continue;
+            }
+            let low = a.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("--max-tokens=") {
+                let n = rest.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --max-tokens value: {a}"))?;
+                cli_budget = Some(n);
+                i += 1;
+                continue;
+            }
+            if low == "--max-tokens" {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("missing value for --max-tokens".into());
+                };
+                let n = next.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --max-tokens value: {next}"))?;
+                cli_budget = Some(n);
+                i += 2;
+                continue;
+            }
+        }
+        filtered.push(a.clone());
+        i += 1;
+    }
+    Ok((cli_budget, parse_run_args(&filtered, false)?))
+}
+
+fn cmd_goal(root: &Path, args: &[String]) -> i32 {
+    let (cli_budget, parsed) = parse_goal_cli_args(args).unwrap_or_else(|e| die(&e));
+    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
+    let name = parsed.name;
+    let dir = agents_dir(root).join(&name);
+
+    let sub = parsed.goal.as_deref().unwrap_or("status");
+    match sub.to_ascii_lowercase().as_str() {
+        "status" if parsed.goal.is_none() || parsed.goal.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("status")) => {
+            println!("{}", format_goal_status(read_goal(&dir).as_ref()));
+            0
+        }
+        "clear" => {
+            if clear_goal(&dir) {
+                println!("goal cleared");
+            } else {
+                println!("no active goal");
+            }
+            0
+        }
+        "pause" => {
+            if let Some(mut g) = read_goal(&dir) {
+                g["status"] = json!("paused");
+                g["updatedAtMs"] = json!(now_ms() as u64);
+                write_goal(&dir, &g);
+                println!("{}", format_goal_status(Some(&g)));
+            } else {
+                println!("no active goal");
+            }
+            0
+        }
+        "resume" => {
+            let mut g = read_goal(&dir).unwrap_or_else(|| die("no active goal to resume"));
+            if g["status"].as_str() == Some("complete") {
+                println!("goal is already complete; set a new goal or clear first");
+                return 0;
+            }
+            if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
+                die(&format!("agent {name} is already running; use nib msg {name} <text>"));
+            }
+            fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
+            if let Some(b) = cli_budget {
+                g["tokenBudget"] = json!(b);
+            }
+            g["status"] = json!("active");
+            g["updatedAtMs"] = json!(now_ms() as u64);
+            write_goal(&dir, &g);
+            let cfg = load_config(root, &parsed.over);
+            check_model_configured(&cfg);
+            setup_agent_env(root, &name);
+            install_sigint_handler();
+            let mut a = open_agent(dir, cfg, false, true);
+            a.event("goal_resume", json!({"objective": g["objective"]}));
+            run_goal_loop(&mut a, root, &name, None)
+        }
+        _ => {
+            if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
+                die(&format!("agent {name} is already running; use nib msg {name} <text>"));
+            }
+            fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
+            if parsed.fresh {
+                clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
+            }
+            let raw = resolve_goal_text(sub, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e));
+            let (clean, inline_budget) = extract_token_budget(&raw);
+            let objective = clean.split("\n\n").next().unwrap_or(&clean).trim().to_string();
+            if objective.is_empty() {
+                die("goal objective cannot be empty");
+            }
+            let budget = cli_budget.or(inline_budget);
+            let cfg = load_config(root, &parsed.over);
+            check_model_configured(&cfg);
+            let g = new_goal_record(&objective, budget);
+            write_goal(&dir, &g);
+            setup_agent_env(root, &name);
+            install_sigint_handler();
+            let mut a = open_agent(dir, cfg, false, true);
+            a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&objective, 2000)}));
+            run_goal_loop(&mut a, root, &name, Some(&clean))
+        }
+    }
 }
 
 /// Parse run / interactive CLI flags, key=value overrides, and optional positional goal in any order.
@@ -2149,38 +2564,13 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     check_model_configured(&cfg);
     let goal_text = resolve_goal_text(&goal, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e));
     let tpath = dir.join("transcript.json");
-    let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    repair_pairs(&mut msgs);
-    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
-    if msgs.is_empty() {
-        msgs = build_initial_messages(root, &cfg, &name, &tpath, &goal_text);
-    } else {
-        msgs.push(json!({"role": "user", "content": goal_text}));
-    }
     setup_agent_env(root, &name);
-    let mut a = Agent {
-        dir,
-        cfg,
-        msgs,
-        last_written: String::new(),
-        turn: prev_meta["turn"].as_u64().unwrap_or(0),
-        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
-        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
-        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
-        empties: 0,
-        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
-        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
-        start: Instant::now(),
-        bg: 0,
-        quiet: env::var("NIB_QUIET").is_ok(),
-        interactive: false,
-        color: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        use_global_cancel: false,
-        retry_base_ms: 1000,
-        last_cmd: String::new(),
-        repeats: 0,
-    };
+    let mut a = open_agent(dir, cfg, false, false);
+    if a.msgs.is_empty() {
+        a.msgs = build_initial_messages(root, &a.cfg, &name, &tpath, &goal_text);
+    } else {
+        a.msgs.push(json!({"role": "user", "content": goal_text}));
+    }
     a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&goal_text, 2000)}));
     a.run()
 }
@@ -2191,7 +2581,7 @@ enum SlashAction {
     Exit,
 }
 
-fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
+fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> SlashAction {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
@@ -2199,6 +2589,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
         "/help" | "/h" | "/?" => {
             println!("Interactive commands:");
             println!("  /help               show this help");
+            println!("  /goal [cmd|text]    autonomous loop (status|pause|resume|clear|[--max-tokens N] <goal>)");
             println!("  /skills             list discovered SKILL.md files");
             println!("  /ls                 list agents (status, turn, cost, min)");
             println!("  /diff               show git status and diff in workspace");
@@ -2305,9 +2696,51 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.msgs.clear();
             agent.ctx = 0;
             agent.last_written.clear();
+            let _ = clear_goal(&agent.dir);
             agent.save("idle");
             println!("conversation cleared");
         }
+        "/goal" => match parse_goal_cmd(rest) {
+            GoalCmd::Status => println!("{}", format_goal_status(read_goal(&agent.dir).as_ref())),
+            GoalCmd::Clear => {
+                if clear_goal(&agent.dir) {
+                    println!("goal cleared");
+                } else {
+                    println!("no active goal");
+                }
+            }
+            GoalCmd::Pause => {
+                if let Some(mut g) = read_goal(&agent.dir) {
+                    g["status"] = json!("paused");
+                    g["updatedAtMs"] = json!(now_ms() as u64);
+                    write_goal(&agent.dir, &g);
+                    println!("{}", format_goal_status(Some(&g)));
+                } else {
+                    println!("no active goal");
+                }
+            }
+            GoalCmd::Resume => {
+                let Some(mut g) = read_goal(&agent.dir) else {
+                    println!("no active goal to resume");
+                    return SlashAction::Continue;
+                };
+                if g["status"].as_str() == Some("complete") {
+                    println!("goal is already complete; set a new /goal or /goal clear first");
+                    return SlashAction::Continue;
+                }
+                g["status"] = json!("active");
+                g["updatedAtMs"] = json!(now_ms() as u64);
+                write_goal(&agent.dir, &g);
+                agent.event("goal_resume", json!({"objective": g["objective"]}));
+                let _ = run_goal_loop(agent, root, name, None);
+            }
+            GoalCmd::Set { objective, prompt, token_budget } => {
+                let g = new_goal_record(&objective, token_budget);
+                write_goal(&agent.dir, &g);
+                agent.event("goal_set", json!({"objective": objective, "tokenBudget": token_budget}));
+                let _ = run_goal_loop(agent, root, name, Some(&prompt));
+            }
+        },
         "/exit" | "/quit" => {
             agent.save("done");
             return SlashAction::Exit;
@@ -2442,7 +2875,7 @@ fn run_interactive_loop(
             continue;
         }
         if trimmed.starts_with('/') {
-            if handle_slash(agent, root, trimmed) == SlashAction::Exit {
+            if handle_slash(agent, root, name, trimmed) == SlashAction::Exit {
                 return 0;
             }
             continue;
@@ -2487,36 +2920,9 @@ fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
         .goal
         .as_deref()
         .map(|g| resolve_goal_text(g, &mut io::empty()).unwrap_or_else(|e| die(&e)));
-    let tpath = dir.join("transcript.json");
-    let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    repair_pairs(&mut msgs);
-    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
     setup_agent_env(root, &name);
     install_sigint_handler();
-    let color = (io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1");
-    let mut a = Agent {
-        dir,
-        cfg,
-        msgs,
-        last_written: String::new(),
-        turn: prev_meta["turn"].as_u64().unwrap_or(0),
-        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
-        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
-        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
-        empties: 0,
-        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
-        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
-        start: Instant::now(),
-        bg: 0,
-        quiet: false,
-        interactive: true,
-        color,
-        cancel: Arc::new(AtomicBool::new(false)),
-        use_global_cancel: true,
-        retry_base_ms: 1000,
-        last_cmd: String::new(),
-        repeats: 0,
-    };
+    let mut a = open_agent(dir, cfg, true, true);
     a.event("start", json!({"model": a.cfg["model"], "interactive": true}));
     let stdin = io::stdin();
     let mut locked = stdin.lock();
@@ -2635,6 +3041,7 @@ fn main() {
             cmd_init(&root);
             0
         }
+        Some("goal") => cmd_goal(&root, &args[1..]),
         Some("skills") => {
             let home = home_dir();
             for (n, d, p) in find_skills(&root, home.as_deref()) {
@@ -3654,5 +4061,160 @@ print(json.dumps(out))
         assert!(!dir.join("meta.json").exists());
         agent.msgs.clear();
         assert!(interactive_resume_notice(&agent, "main").is_none());
+    }
+
+    #[test]
+    fn test_load_config_env_precedence_over_init_blanks() {
+        let tmp = TempDir::new("cfg-precedence");
+        let home = TempDir::new("cfg-prec-home");
+        fs::create_dir_all(home.0.join(".config/nib")).unwrap();
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(home.0.join(".config/nib/config.json"), r#"{"model": "global-model", "max_turns": 15}"#).unwrap();
+        let blank_init = defaults_with(&|_| None);
+        fs::write(tmp.0.join(".nib/config.json"), serde_json::to_string_pretty(&blank_init).unwrap()).unwrap();
+
+        let kept_global = load_config_env(&tmp.0, Some(&home.0), &[], &|_| None);
+        assert_eq!(kept_global["model"], "global-model");
+
+        let env_wins = load_config_env(&tmp.0, Some(&home.0), &[], &|k| match k {
+            "NIB_MODEL" => Some("gpt-4o".into()),
+            "NIB_API_BASE" => Some("http://127.0.0.1:19999/v1".into()),
+            "NIB_API_FORMAT" => Some("openai".into()),
+            _ => None,
+        });
+        assert_eq!(env_wins["model"], "gpt-4o");
+        assert_eq!(env_wins["api_base"], "http://127.0.0.1:19999/v1");
+        assert_eq!(env_wins["api_format"], "openai");
+
+        let cli_wins = load_config_env(&tmp.0, Some(&home.0), &[("model".into(), "cli-model".into())], &|k| {
+            (k == "NIB_MODEL").then(|| "gpt-4o".into())
+        });
+        assert_eq!(cli_wins["model"], "cli-model");
+    }
+
+    #[test]
+    fn test_goal_parsing_and_state_lifecycle() {
+        assert_eq!(parse_goal_cmd(""), GoalCmd::Status);
+        assert_eq!(parse_goal_cmd("status"), GoalCmd::Status);
+        assert_eq!(parse_goal_cmd("PAUSE"), GoalCmd::Pause);
+        assert_eq!(parse_goal_cmd("resume"), GoalCmd::Resume);
+        assert_eq!(parse_goal_cmd("clear"), GoalCmd::Clear);
+
+        let set = parse_goal_cmd("ship release --max-tokens 50000\n\nExtra context here");
+        assert_eq!(
+            set,
+            GoalCmd::Set {
+                objective: "ship release".into(),
+                prompt: "ship release\n\nExtra context here".into(),
+                token_budget: Some(50000),
+            }
+        );
+
+        let (budget, cli) = parse_goal_cli_args(
+            &["-n", "worker", "-m", "gpt-4o", "--max-tokens=2500", "--", "fix = bug"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(budget, Some(2500));
+        assert_eq!(cli.name, "worker");
+        assert_eq!(cli.goal.as_deref(), Some("fix = bug"));
+        assert_eq!(cli.over, vec![("model".into(), "gpt-4o".into())]);
+
+        let tmp = TempDir::new("goal-state");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(format_goal_status(None), "No active /goal on this agent.");
+        let rec = new_goal_record("finish tests", Some(1000));
+        write_goal(&dir, &rec);
+        let loaded = read_goal(&dir).unwrap();
+        assert_eq!(loaded["objective"], "finish tests");
+        assert_eq!(loaded["status"], "active");
+        assert_eq!(loaded["tokenBudget"], 1000);
+        let status_txt = format_goal_status(Some(&loaded));
+        assert!(status_txt.contains("Goal status: active"));
+        assert!(status_txt.contains("0 / 1000 tokens"));
+        assert!(clear_goal(&dir));
+        assert!(read_goal(&dir).is_none());
+    }
+
+    #[test]
+    fn test_goal_multipass_loop_complete_and_budget_and_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let replies = [
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "pass 1 done"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": format!("all verified {GOAL_COMPLETE_MARKER}")}}], "usage": {"prompt_tokens": 30, "completion_tokens": 10}}),
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "working towards budget"}}], "usage": {"prompt_tokens": 80, "completion_tokens": 30}}),
+                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": format!("stopped {GOAL_CANCELLED_MARKER}")}}], "usage": {"prompt_tokens": 15, "completion_tokens": 5}}),
+            ];
+            for r in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let body = serde_json::to_string(&r).unwrap();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let tmp = TempDir::new("goal-loop");
+        let base_cfg = || {
+            let mut c = defaults();
+            c["model"] = json!("goal-test");
+            c["api_base"] = json!(format!("http://{addr}/v1"));
+            c["api_format"] = json!("openai");
+            c
+        };
+
+        // 1. Multi-pass continuation -> GOAL_COMPLETE
+        let d1 = tmp.0.join(".nib/agents/g1");
+        fs::create_dir_all(d1.join("inbox")).unwrap();
+        fs::create_dir_all(d1.join("out")).unwrap();
+        write_goal(&d1, &new_goal_record("finish 2 passes", None));
+        let mut a1 = test_agent(d1.clone(), base_cfg(), vec![]);
+        assert_eq!(run_goal_loop(&mut a1, &tmp.0, "g1", Some("do work")), 0);
+        let g1 = read_goal(&d1).unwrap();
+        assert_eq!(g1["status"], "complete");
+        assert_eq!(g1["continuations"], 1);
+        assert_eq!(g1["tokensUsed"], 65);
+
+        // 2. --max-tokens budget enforcement -> budgetLimited
+        let d2 = tmp.0.join(".nib/agents/g2");
+        fs::create_dir_all(d2.join("inbox")).unwrap();
+        fs::create_dir_all(d2.join("out")).unwrap();
+        write_goal(&d2, &new_goal_record("respect budget", Some(50)));
+        let mut a2 = test_agent(d2.clone(), base_cfg(), vec![]);
+        assert_eq!(run_goal_loop(&mut a2, &tmp.0, "g2", Some("keep going")), 0);
+        let g2 = read_goal(&d2).unwrap();
+        assert_eq!(g2["status"], "budgetLimited");
+        assert_eq!(g2["tokensUsed"], 110);
+
+        // 3. GOAL_CANCELLED -> clears goal.json
+        let d3 = tmp.0.join(".nib/agents/g3");
+        fs::create_dir_all(d3.join("inbox")).unwrap();
+        fs::create_dir_all(d3.join("out")).unwrap();
+        write_goal(&d3, &new_goal_record("cancel gracefully", None));
+        let mut a3 = test_agent(d3.clone(), base_cfg(), vec![]);
+        assert_eq!(run_goal_loop(&mut a3, &tmp.0, "g3", Some("cancel now")), 0);
+        assert!(read_goal(&d3).is_none());
+
+        handle.join().unwrap();
     }
 }
