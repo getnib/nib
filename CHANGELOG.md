@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
+## v0.2.7
+
+- **Built-in CLI subscriptions, `nib setup`, &amp; `nib models`:**
+  - Added signed-in CLI routing for `claude/*` (Claude Code), `agy/*` (Antigravity stream-json), and `codex/*` (OpenAI Codex) while stripping paid API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, etc.) so subscriptions never fall back to pay-per-token API charges.
+  - Added `nib setup [--non-interactive] [--local|--global] [MODEL]`, `nib models [--json]`, first-run auto-detection on unconfigured interactive terminals, two-keystroke `/model` quick-switching, model-aware multi-key provider routing, and Dec 2026 frontier model defaults (`claude-opus-5-5`, `claude-sonnet-5-5`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gemini-4-carbon`, `gemini-4-neon`, `glm-5.4`).
+- **Agent Client Protocol (`nib acp`):** implemented JSON-RPC 2.0 stdio server (`initialize`, `authenticate`, `session/new`, `session/load`, `session/set_model`, `session/set_config_option`, `session/prompt`, `session/cancel`) with per-session `Agent.work_dir` isolation for **bb**, **Conductor**, **Zed**, and **JetBrains**, keeping `bash` as the sole model tool.
 - **Per-agent model selection, locked concurrent `transcript.json` editing, and `--no-tools` / `nib say`:**
   - Verified detached `nib run -d -n NAME -m MODEL` overrides only the named worker's model without mutating `.nib/config.json` or the parent agent's model.
   - Added cross-platform advisory locking (`transcript.lock` via `flock` on Unix and `LockFileEx` on Windows), concurrent external-edit reconciliation inside `Agent::save()` so in-flight model turns never clobber concurrent peer edits, and atomic `nib edit <NAME> <show|@file|-|--cmd CMD|append ROLE TEXT|compact [KEEP]>` subcommands.
   - Added `--no-tools` / `no_tools=true` (omits `"tools"` on OpenAI and Anthropic wire requests, skips `bash`, defaults `max_turns=1`, runs ephemerally without touching `main/transcript.json` when `-n` is omitted) and shipped `.nib/bin/say` + `recipes/say/` for non-agentic plain-text updates.
-- **Global config preservation across `nib init` & REPL `/goal` hint:** customized keys in `~/.config/nib/config.json` (`api_base`, `api_key_env`, `max_turns`, `max_cost_usd`, etc.) are no longer overwritten by untouched `nib init` default-template keys in `.nib/config.json` (while explicit edits and sparse overrides in `.nib/config.json` still take precedence), and the interactive banner now surfaces `/goal`.
-- **Interactive SSE reasoning progress:** `ThinkingIndicator` now surfaces live elapsed time and character counts for `delta.reasoning_content` / `delta.reasoning` (OpenAI SSE) and `thinking` / `thinking_delta` (Anthropic SSE) without leaking reasoning traces into visible transcript content.
-- **Documentation refresh:** updated `docs/walkthrough.html` to `v0.2.6` metrics, Windows Job Object timeout coverage, interactive SSE streaming, and standalone `/goal` documentation.
+- **Global config preservation across `nib init`, SSE reasoning progress, &amp; Obsidian docs:** customized keys in `~/.config/nib/config.json` are no longer overwritten by untouched `nib init` blank keys; `ThinkingIndicator` surfaces live SSE reasoning progress; refreshed `README.md`, `docs/`, and brand assets (`5,201` core LOC / `7,017` total LOC, `2.63 MB`, `2.24 ms`).
 
 ## v0.2.6
 
