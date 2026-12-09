@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
   <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
-  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C294%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.27%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-2%2C463%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.38%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-94A3B8?style=for-the-badge&labelColor=0B0E14">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
@@ -21,6 +21,7 @@
   <a href="https://getnib.github.io/nib/walkthrough.html">Rust Walkthrough</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#interactive-cli">Interactive CLI</a> ·
   <a href="plugins/bug-bounty/README.md">Bug Bounty Plugin</a> ·
   <a href="#the-editable-scaffold">Editable Scaffold</a> ·
   <a href="#drop-in-nibbin-recipes">Recipes</a> ·
@@ -33,10 +34,10 @@
 
 [FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
 
-**`nib` delivers the core thesis in 1 Rust file (`1,294` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.27 MB` binary, `1.95 ms` cold start), and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
+**`nib` delivers the core thesis in 1 Rust file (`2,463` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.38 MB` binary, `1.76 ms` cold start), and adds interactive terminal streaming plus native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
-  <img src="assets/demo.gif" alt="nib rewriting .nib/bin/run, detaching peers, compacting transcript.json by 91%, and finishing with a live cost meter" width="880">
+  <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, running /compact, and updating a live status bar" width="880">
 </p>
 
 ## Benchmarks
@@ -57,7 +58,7 @@ Every harness, startup, compaction, swarm, and CI metric below is measured on `n
 
 | Check | Command | Verified Result (`nib 0.2.3`) |
 | --- | --- | --- |
-| **Footprint & cold start** | `./bench/footprint.sh` | `1,294` core LOC · `3` crates · `2.27 MB` binary · `1.95 ms` cold start · `2.65 MB` RSS |
+| **Footprint & cold start** | `./bench/footprint.sh` | `2,463` core LOC · `3` crates · `2.38 MB` binary · `1.76 ms` cold start · `2.48 MB` RSS |
 | **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.84 ms` (`2.77 MB` RSS) vs `/bin/sh` `1.41 ms` (`1.70 MB`), `node` `49.32 ms` (`42.27 MB`), `python3` `127.38 ms` (`21.03 MB`) |
 | **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
@@ -70,9 +71,9 @@ Every harness, startup, compaction, swarm, and CI metric below is measured on `n
 
 | | `nib` (`v0.2.3`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
 | --- | --- | --- | --- |
-| **Source footprint** | **1 Rust file** (`1,294` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
+| **Source footprint** | **1 Rust file** (`2,463` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
-| **Binary / Cold start** | **`2.27 MB` · `1.95 ms` · `2.65 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Binary / Cold start** | **`2.38 MB` · `1.76 ms` · `2.48 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
 | **Platforms** | **Linux, macOS, Windows** (native process trees) | Unix-first Python runtime | Node / Python runtime |
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10-30 rigid built-in tools |
 | **Context compaction** | **Model edits `transcript.json` + 75% auto-elide** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
@@ -174,6 +175,24 @@ See [examples/providers/](examples/providers/README.md) for OpenRouter, DeepSeek
 
 ---
 
+## Interactive CLI
+
+Launch `nib` in any interactive terminal (or `nib -i`) to enter a persistent multi-turn REPL while keeping `bash` as the model's sole tool:
+
+```sh
+nib                          # interactive session (when stdin/stdout are a TTY)
+nib -i                       # force interactive mode (works with piped input too)
+nib -i -n reviewer "audit auth.py" price_in_per_m=3.0 price_out_per_m=15.0
+```
+
+- **Live SSE streaming & tool preview:** streams assistant text deltas over both OpenAI Chat Completions and Anthropic Messages (`/v1/messages`), prints each `$ <command>` invocation, and previews up to 12 compact lines (`│ ...`) of `bash` output while saving the full output to `.nib/agents/<name>/out/`.
+- **Bottom status bar:** shows active model, turn count, context window usage (`ctx X/Y (%)`), input/cached/output tokens, and cumulative USD cost.
+- **Ctrl+C turn interrupt:** cancels the active HTTP stream or running `bash` process tree without exiting the REPL so you can inspect `/diff`, adjust the prompt, or keep working.
+- **Slash commands:** `/help`, `/skills`, `/ls`, `/diff`, `/compact [keep]`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`.
+- **Headless & swarms unchanged:** `nib "<goal>"`, `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
+
+---
+
 ## What It Gives the Model
 
 - **One tool (`bash`):** `bash(command, timeout_s?, background?)`. Every call has a timeout; `background=true` returns immediately with a PID and log file. Text-formatted tool calls emitted by small models are automatically recovered.
@@ -212,6 +231,8 @@ If an `AGENTS.md` file sits next to `.nib/`, `nib` prepends it to the goal. If `
 ## CLI Reference
 
 ```text
+nib                              enter interactive session (in a TTY)
+nib -i [-n NAME] [goal] [k=v]    interactive multi-turn REPL with slash commands
 nib <goal>                       run an agent named 'main' in the foreground
 nib run [-n NAME] [-d] <goal|@file> [key=value ...]
                                  -d detaches; key=value overrides settings

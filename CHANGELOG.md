@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Interactive CLI (`nib` / `nib -i`):** enters a persistent multi-turn REPL in a TTY (or with `-i` / `--interactive`), live-streams assistant text over OpenAI & Anthropic SSE, previews compact `bash` output (`│ ...`), renders a live status bar (`model · turn · ctx · tok · $cost`), handles `Ctrl+C` (`SIGINT` / Windows `SetConsoleCtrlHandler`) to abort the active turn without exiting the session, and supports `/help`, `/skills`, `/ls`, `/diff`, `/compact`, `/cost`, `/model`, `/msg`, `/clear`, and `/exit`. Replaced `assets/demo.gif` & `docs/demo.gif` with a real live interactive CLI capture.
+- **Provider & adapter ergonomics (`model_cmd`, caching, Z.AI):** added `model_cmd` / `$NIB_MODEL_CMD` stdio pipe adapters (`recipes/cli-adapter/`), Anthropic prompt-caching breakpoints (`prompt_cache=true`) + cached-token billing (`tok_cached`), `ZAI_API_KEY` + `NIB_API_FORMAT`, `reasoning_effort` forwarding, `200k` context / `16k` max output defaults, `max_turns=0` unlimited mode, `Retry-After` handling on 429s, empty-`tool_calls` cleanup in `repair_pairs`, `(ok, no output)` clarity on empty `bash` stdout/stderr, and counter restoration on session resume.
 - **Skills:** `.nib/skills/NAME/SKILL.md` (then `~/.config/nib/skills/`). One line per skill in the first message; the agent reads the file itself. `nib skills` lists them, `skills=off` disables. Starter skills in `skills/`. Cross-platform `USERPROFILE` home lookup and slash-normalized skill tests verified on Linux, macOS, and Windows.
 
 ## v0.2.3
