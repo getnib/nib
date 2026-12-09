@@ -195,6 +195,7 @@ Copy any recipe into `.nib/bin/` and make it executable — **zero Rust recompil
 - [`recipes/git-worktree/`](recipes/git-worktree/README.md) — automatically isolate each named worker into its own git worktree & branch on spawn
 - [`recipes/docker-per-agent/`](recipes/docker-per-agent/README.md) — wrap every spawned worker's `bash` tool inside a dedicated Docker container
 - [`recipes/swarm-board/`](recipes/swarm-board/README.md) — replace `nib ls` with a status board showing each worker's goal, turn, tokens, cost, and PID
+- [`recipes/watch/`](recipes/watch/README.md) - live terminal swarm monitor tracking PIDs, turns, context %, USD spend, and latest event
 - [`recipes/autoresearch-loop/`](recipes/autoresearch-loop/README.md) — keep/discard iterative research loop driven directly by `nib run`
 
 Browse all patterns in [`recipes/README.md`](recipes/README.md).
