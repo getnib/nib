@@ -1,12 +1,122 @@
 // nib: a minimal agent loop. One tool (bash), a transcript the model can edit,
 // a meter line after every turn. State lives in ./.nib/.
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io::Write, process, thread};
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    pub type Handle = *mut c_void;
+    pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    pub struct JobGuard(Handle);
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub fn assign_job(process_handle: Handle) -> Option<JobGuard> {
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        if unsafe { AssignProcessToJobObject(job, process_handle) } == 0 {
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        Some(JobGuard(job))
+    }
+
+    pub fn kill_job(job: &JobGuard) {
+        if !job.0.is_null() {
+            unsafe { TerminateJobObject(job.0, 1) };
+        }
+    }
+
+    pub fn is_alive(pid: u32) -> bool {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+        unsafe { CloseHandle(h) };
+        ok && code == STILL_ACTIVE
+    }
+
+    pub fn terminate(pid: u32) {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !h.is_null() {
+            unsafe { TerminateProcess(h, 1) };
+            unsafe { CloseHandle(h) };
+        }
+    }
+}
+
+fn prepend_path(bindir: &Path) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    match env::var("PATH") {
+        Ok(p) if !p.is_empty() => format!("{}{}{}", bindir.display(), sep, p),
+        _ => bindir.display().to_string(),
+    }
+}
+
+fn default_shell() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        vec!["bash".to_string(), "-c".to_string()]
+    }
+    #[cfg(windows)]
+    {
+        static HAS_BASH: OnceLock<bool> = OnceLock::new();
+        let has_bash = *HAS_BASH.get_or_init(|| {
+            Command::new("bash")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if has_bash {
+            vec!["bash".to_string(), "-c".to_string()]
+        } else {
+            vec!["cmd".to_string(), "/D".to_string(), "/S".to_string(), "/C".to_string()]
+        }
+    }
+}
 
 const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal as fast and as cheaply as you can.
 
@@ -169,7 +279,7 @@ fn load_config_with(root: &Path, home: Option<&Path>, overrides: &[(String, Stri
 }
 
 fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
-    let home = env::var("HOME").ok().map(PathBuf::from);
+    let home = env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok().map(PathBuf::from);
     load_config_with(root, home.as_deref(), overrides, &env_nonempty)
 }
 
@@ -502,9 +612,26 @@ impl Agent {
         };
         // "shell" setting: argv prefix that receives the command, e.g. a docker exec wrapper.
         let sh: Vec<String> = self.cfg["shell"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        let sh = if sh.is_empty() { vec!["bash".to_string(), "-c".to_string()] } else { sh };
+        let sh = if sh.is_empty() { default_shell() } else { sh };
         let mut c = Command::new(&sh[0]);
+        #[cfg(unix)]
         c.args(&sh[1..]).arg(cmd).stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
+        #[cfg(windows)]
+        {
+            let is_cmd = Path::new(&sh[0])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("cmd"));
+            if is_cmd {
+                if !sh[1..].iter().any(|a| a.eq_ignore_ascii_case("/s")) {
+                    c.arg("/S");
+                }
+                c.args(&sh[1..]).raw_arg(format!("\"{cmd}\""));
+            } else {
+                c.args(&sh[1..]).arg(cmd);
+            }
+            c.stdin(Stdio::null()).stdout(out).stderr(err).creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+        }
         let mut child = match c.spawn() {
             Ok(ch) => ch,
             Err(e) => return format!("error: cannot start bash: {e}"),
@@ -516,6 +643,8 @@ impl Agent {
             });
             return format!("started in background: pid {pid}, output in {}", out_path.display());
         }
+        #[cfg(windows)]
+        let job = win::assign_job(child.as_raw_handle());
         let deadline = Instant::now() + Duration::from_secs(t);
         let mut nap = 2u64;
         let status = loop {
@@ -525,7 +654,18 @@ impl Agent {
                 Err(_) => break None,
             }
             if Instant::now() >= deadline {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(ref j) = job {
+                        win::kill_job(j);
+                    } else {
+                        let _ = child.kill();
+                    }
+                }
                 let _ = child.wait();
                 break None;
             }
@@ -788,7 +928,17 @@ fn agents_dir(root: &Path) -> PathBuf {
 }
 
 fn alive(pid: i64) -> bool {
-    pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid).is_ok_and(win::is_alive)
+    }
 }
 
 fn read_meta(dir: &Path) -> Value {
@@ -841,25 +991,38 @@ fn write_scaffold(root: &Path) {
             continue; // never clobber an agent's edits
         }
         if fs::write(&p, body).is_ok() {
+            #[cfg(unix)]
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
         }
     }
+}
+
+#[cfg(unix)]
+fn find_bin_override(root: &Path, cmd: &str) -> Option<PathBuf> {
+    let script = root.join(".nib/bin").join(cmd);
+    let meta = fs::metadata(&script).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(script)
+}
+
+#[cfg(windows)]
+fn find_bin_override(root: &Path, cmd: &str) -> Option<PathBuf> {
+    let bin = root.join(".nib/bin");
+    ["exe", "cmd", "bat"]
+        .into_iter()
+        .map(|ext| bin.join(format!("{cmd}.{ext}")))
+        .find(|p| p.is_file())
 }
 
 /// If .nib/bin/<cmd> is an executable file, run it instead of the built-in and
 /// return its exit code. $NIB_BIN points at the real binary so the script can
 /// call the kernel (_run, _ls, ...). None means fall back to the built-in.
 fn bin_dispatch(root: &Path, cmd: &str, args: &[String]) -> Option<i32> {
-    let script = root.join(".nib/bin").join(cmd);
-    let meta = fs::metadata(&script).ok()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return None;
-    }
+    let script = find_bin_override(root, cmd)?;
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
     let mut c = Command::new(&script);
     c.args(args).env("NIB_BIN", &exe).env("NIB_ROOT", root);
     if let Some(bindir) = exe.parent() {
-        c.env("PATH", format!("{}:{}", bindir.display(), env::var("PATH").unwrap_or_default()));
+        c.env("PATH", prepend_path(bindir));
     }
     Some(c.status().ok()?.code().unwrap_or(1))
 }
@@ -895,7 +1058,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         i += 1;
     }
     let goal = goal.unwrap_or_else(|| die("run needs a goal"));
-    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
         die("bad agent name");
     }
     let dir = agents_dir(root).join(&name);
@@ -912,13 +1075,16 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
             c.arg(format!("{k}={v}"));
         }
         c.env("NIB_ROOT", root).env("NIB_QUIET", "1").stdin(Stdio::null()).stderr(log.try_clone().unwrap()).stdout(log);
+        #[cfg(unix)]
         unsafe {
             c.pre_exec(|| {
                 libc::setsid();
                 Ok(())
             });
         }
-        #[allow(clippy::zombie_processes)] // setsid() intentionally detaches; parent exits immediately.
+        #[cfg(windows)]
+        c.creation_flags(win::DETACHED_PROCESS | win::CREATE_NEW_PROCESS_GROUP);
+        #[allow(clippy::zombie_processes)] // setsid() / DETACHED_PROCESS intentionally detaches; parent exits immediately.
         let ch = c.spawn().unwrap_or_else(|e| die(&format!("cannot start: {e}")));
         println!("{name} started, pid {}, folder {}", ch.id(), dir.display());
         return 0;
@@ -955,7 +1121,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(bin) = exe.parent() {
-            env::set_var("PATH", format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default()));
+            env::set_var("PATH", prepend_path(bin));
         }
     }
     env::set_var("NIB_ROOT", root);
@@ -1043,7 +1209,14 @@ fn cmd_stop(root: &Path, args: &[String]) {
     let mut m = read_meta(&dir);
     let pid = m["pid"].as_i64().unwrap_or(0);
     if alive(pid) && m["status"] == "running" {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        if let Ok(p) = u32::try_from(pid) {
+            win::terminate(p);
+        }
         m["status"] = json!("stopped");
         write_atomic(&dir.join("meta.json"), &m.to_string());
         println!("stopped {name}");
@@ -1313,6 +1486,7 @@ mod tests {
         cmd_init(&tmp.0);
         let run_path = tmp.0.join(".nib/bin/run");
         assert!(run_path.is_file());
+        #[cfg(unix)]
         assert_ne!(fs::metadata(&run_path).unwrap().permissions().mode() & 0o111, 0);
 
         fs::write(&run_path, "#!/bin/sh\n# custom\n").unwrap();
@@ -1492,9 +1666,14 @@ mod tests {
         fs::create_dir_all(dir.join("out")).unwrap();
 
         let tpath = dir.join("transcript.json");
+        let py = test_python();
+        let mut hex = String::new();
+        for b in tpath.to_string_lossy().as_bytes() {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
         let edit_cmd = format!(
-            "python3 -c 'import json,pathlib; p=pathlib.Path({:?}); d=json.loads(p.read_text()); p.write_text(json.dumps([d[0], d[1], d[-1]]))'",
-            tpath.to_string_lossy()
+            "{py} -c \"import json,pathlib;p=pathlib.Path(bytes.fromhex('{hex}').decode());d=json.loads(p.read_text());p.write_text(json.dumps([d[0],d[1],d[-1]]))\""
         );
 
         let (base, rx, handle) = spawn_mock_http(vec![
@@ -1553,5 +1732,48 @@ mod tests {
         assert_eq!(r3.1["messages"].as_array().unwrap().len(), 4);
         assert_eq!(r3.1["messages"][2]["tool_calls"][0]["id"], "c2");
         assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("\"kind\":\"transcript_edited\""));
+    }
+
+    fn test_python() -> &'static str {
+        ["python3", "python"]
+            .into_iter()
+            .find(|p| {
+                Command::new(p)
+                    .args(["-c", "import sys"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .unwrap_or("python3")
+    }
+
+    #[test]
+    fn test_bash_timeout_kills_process() {
+        let tmp = TempDir::new("timeout");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut agent = Agent {
+            dir,
+            cfg: defaults(),
+            msgs: vec![],
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
+        };
+        let py = test_python();
+        let res = agent.bash(&json!({"command": format!("{py} -c \"import time; time.sleep(10)\""), "timeout_s": 1}));
+        assert!(res.contains("[killed after 1s timeout"), "unexpected output: {res}");
     }
 }
