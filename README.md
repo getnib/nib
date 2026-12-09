@@ -37,10 +37,14 @@
 **`nib` delivers the core thesis in 1 Rust file (`3,121` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.43 MB` binary, `2.08 ms` cold start), and adds interactive terminal streaming, standalone `/goal` continuation loops, and native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
-  <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, and updating a live status bar" width="880">
+  <img src="assets/anim_live_cli.gif" alt="nib v0.2.6 interactive CLI: 2.02 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms" width="880">
 </p>
 
 ## Benchmarks
+
+<p align="center">
+  <img src="assets/anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired provisional dev pilot (20/20): nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10) plus cold-start comparison vs microsoft/FreeHand" width="880">
+</p>
 
 ### Minimal-Scaffold Architecture Reference
 
