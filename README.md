@@ -225,9 +225,12 @@ Precedence: CLI `key=value` > `.nib/config.json` > `~/.config/nib/config.json` >
 | `model` | `$NIB_MODEL` | Model name |
 | `api_base` | `$NIB_API_BASE` or auto-detected | API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, etc.) |
 | `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
-| `api_format` | `""` (auto) | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
-| `context_window` | `128000` | Shown in the meter |
-| `max_output_tokens` | `4096` | Max output tokens per completion |
+| `api_format` | `$NIB_API_FORMAT` or auto | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
+| `reasoning_effort` | `$NIB_REASONING_EFFORT` | Optional reasoning effort (`low`, `medium`, `high`, ...) sent on OpenAI payloads |
+| `model_cmd` | `$NIB_MODEL_CMD` (`null`) | Command argv (or string) receiving OpenAI request JSON on `stdin` and writing response JSON on `stdout` |
+| `prompt_cache` | `true` | Attach Anthropic `cache_control` breakpoints to system prompt, tool schema, and latest user turn |
+| `context_window` | `200000` | Shown in the meter and triggers 75% auto-elision |
+| `max_output_tokens` | `16384` | Max output tokens per completion |
 | `max_turns` | `200` | Stop after N turns (`0` off) |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
 | `max_minutes` | `0.0` | Wall-clock limit (`0` off) |
@@ -247,6 +250,7 @@ Copy any recipe into `.nib/bin/` and make it executable — **zero Rust recompil
 - [`recipes/swarm-board/`](recipes/swarm-board/README.md) — replace `nib ls` with a status board showing each worker's goal, turn, tokens, cost, and PID
 - [`recipes/watch/`](recipes/watch/README.md) - live terminal swarm monitor tracking PIDs, turns, context %, USD spend, and latest event
 - [`recipes/autoresearch-loop/`](recipes/autoresearch-loop/README.md) — keep/discard iterative research loop driven directly by `nib run`
+- [`recipes/cli-adapter/`](recipes/cli-adapter/README.md) — pipe model calls via `model_cmd` stdin/stdout to any custom endpoint or local CLI
 
 Browse all patterns in [`recipes/README.md`](recipes/README.md).
 

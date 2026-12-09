@@ -12,7 +12,11 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fs, io::Write, process, thread};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    process, thread,
+};
 
 #[cfg(windows)]
 mod win {
@@ -118,9 +122,9 @@ fn default_shell() -> Vec<String> {
     }
 }
 
-const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal as fast and as cheaply as you can.
+const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
-Tool: bash(command, timeout_s?, background?). background=true returns at once with a pid and a log file.
+Tool: bash(command, timeout_s?, background?). Each bash call starts a fresh shell in the working directory. background=true returns at once with a pid and a log file.
 
 Your context is the file {transcript}. nib rewrites it after every turn. You may edit it to drop or shorten anything; if it changed, your version is what gets sent next.
 
@@ -141,9 +145,11 @@ const HELP: &str = "nib - a minimal agent loop
   nib skills                       list skills the agent is told about
 
 Providers: set NIB_MODEL and any of ANTHROPIC_API_KEY, OPENAI_API_KEY,
-OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, or NIB_API_BASE / NIB_API_KEY.
-Settings: .nib/config.json (then ~/.config/nib/config.json). AGENTS.md next to
-.nib/ is prepended to the goal.
+OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or
+NIB_API_BASE / NIB_API_KEY / model_cmd (stdio adapter).
+Settings: .nib/config.json (then ~/.config/nib/config.json). Supports
+reasoning_effort, prompt_cache, model_cmd. AGENTS.md next to .nib/ is
+prepended to the goal.
 Skills: .nib/skills/NAME/SKILL.md (then ~/.config/nib/skills/). Only each
 skill's name and description line go into the first message; the agent reads
 the file with its shell when the work matches. skills=off disables this.
@@ -164,6 +170,7 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "openai",
     ),
+    ("ZAI_API_KEY", "https://api.z.ai/api/coding/paas/v4", "openai"),
 ];
 
 fn now_ms() -> u128 {
@@ -199,18 +206,46 @@ fn find_root() -> PathBuf {
     }
 }
 
-fn env_nonempty(name: &str) -> bool {
-    env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
+fn env_model_cmd(raw: Option<String>) -> Value {
+    let Some(cmd) = raw else {
+        return Value::Null;
+    };
+    let t = cmd.trim();
+    if t.is_empty() {
+        return Value::Null;
+    }
+    if t.starts_with('[') {
+        serde_json::from_str::<Value>(t).unwrap_or_else(|_| json!([t]))
+    } else {
+        json!([t])
+    }
 }
 
-fn defaults() -> Value {
+fn parse_model_cmd(val: &Value) -> Option<Vec<String>> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(vec![t.to_string()]) }
+        }
+        Value::Array(arr) => {
+            let v: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect();
+            if v.is_empty() { None } else { Some(v) }
+        }
+        _ => None,
+    }
+}
+
+fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
     json!({
-        "model": env::var("NIB_MODEL").unwrap_or_default(),
-        "api_base": env::var("NIB_API_BASE").unwrap_or_else(|_| DEFAULT_API_BASE.into()),
+        "model": get_env("NIB_MODEL").unwrap_or_default(),
+        "api_base": get_env("NIB_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()),
         "api_key_env": DEFAULT_API_KEY_ENV,
-        "api_format": "",
-        "context_window": 128000,
-        "max_output_tokens": 4096,
+        "api_format": get_env("NIB_API_FORMAT").unwrap_or_default(),
+        "reasoning_effort": get_env("NIB_REASONING_EFFORT").unwrap_or_default(),
+        "model_cmd": env_model_cmd(get_env("NIB_MODEL_CMD")),
+        "prompt_cache": true,
+        "context_window": 200000,
+        "max_output_tokens": 16384,
         "max_turns": 200,
         "max_cost_usd": 0.0,
         "max_minutes": 0.0,
@@ -221,6 +256,10 @@ fn defaults() -> Value {
         "price_out_per_m": 0.0,
         "request_timeout_s": 600
     })
+}
+
+fn defaults() -> Value {
+    defaults_with(&|k| env::var(k).ok())
 }
 
 fn merge(base: &mut Value, over: &Value) {
@@ -259,8 +298,8 @@ fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
     }
 }
 
-fn load_config_with(root: &Path, home: Option<&Path>, overrides: &[(String, String)], has_env: &dyn Fn(&str) -> bool) -> Value {
-    let mut c = defaults();
+fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, String)], get_env: &dyn Fn(&str) -> Option<String>) -> Value {
+    let mut c = defaults_with(get_env);
     let mut files = vec![];
     if let Some(h) = home {
         files.push(h.join(".config/nib/config.json"));
@@ -274,11 +313,17 @@ fn load_config_with(root: &Path, home: Option<&Path>, overrides: &[(String, Stri
             }
         }
     }
+    if c["model_cmd"].is_null() {
+        let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
+        if !mc.is_null() {
+            c["model_cmd"] = mc;
+        }
+    }
     for (k, v) in overrides {
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
     }
-    resolve_provider(&mut c, has_env);
+    resolve_provider(&mut c, &|k| get_env(k).is_some_and(|v| !v.is_empty()));
     c
 }
 
@@ -288,7 +333,7 @@ fn home_dir() -> Option<PathBuf> {
 
 fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
     let home = home_dir();
-    load_config_with(root, home.as_deref(), overrides, &env_nonempty)
+    load_config_env(root, home.as_deref(), overrides, &|k| env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
 /// Shrink old tool outputs once the context passes 75% of the window. The transcript keeps the
@@ -366,7 +411,7 @@ fn repair_pairs(msgs: &mut Vec<Value>) {
             out.push(json!({"role": "tool", "tool_call_id": id, "content": "[nib] no result was recorded for this call (the run was interrupted)."}));
         }
     };
-    for m in msgs.drain(..) {
+    for mut m in msgs.drain(..) {
         if m["role"] == "tool" {
             let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
             if let Some(i) = open.iter().position(|x| *x == id) {
@@ -376,6 +421,11 @@ fn repair_pairs(msgs: &mut Vec<Value>) {
             continue;
         }
         close(&mut out, &mut open);
+        if m.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty()) {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("tool_calls");
+            }
+        }
         if let Some(calls) = m["tool_calls"].as_array() {
             open = calls.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
         }
@@ -386,7 +436,7 @@ fn repair_pairs(msgs: &mut Vec<Value>) {
 }
 
 /// Translate OpenAI-style conversation history into an Anthropic Messages API payload.
-fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value]) -> Value {
+fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_cache: bool) -> Value {
     let mut systems = vec![];
     let mut converted = vec![];
     for m in msgs {
@@ -439,26 +489,42 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value]) -> Valu
             _ => {}
         }
     }
+    if prompt_cache {
+        if let Some(last_user) = converted.iter_mut().rev().find(|m| m["role"].as_str() == Some("user")) {
+            if let Some(last_block) = last_user["content"].as_array_mut().and_then(|arr| arr.last_mut()) {
+                last_block["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
+    }
+    let mut tool = json!({
+        "name": "bash",
+        "description": "Run a bash command. Returns stdout and stderr.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+            },
+            "required": ["command"]
+        }
+    });
+    if prompt_cache {
+        tool["cache_control"] = json!({"type": "ephemeral"});
+    }
     let mut body = json!({
         "model": model,
         "max_tokens": max_tokens,
         "messages": converted,
-        "tools": [{
-            "name": "bash",
-            "description": "Run a bash command. Returns stdout and stderr.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
-                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
-                },
-                "required": ["command"]
-            }
-        }]
+        "tools": [tool]
     });
     if !systems.is_empty() {
-        body["system"] = json!(systems.join("\n\n"));
+        let joined = systems.join("\n\n");
+        body["system"] = if prompt_cache {
+            json!([{"type": "text", "text": joined, "cache_control": {"type": "ephemeral"}}])
+        } else {
+            json!(joined)
+        };
     }
     body
 }
@@ -497,14 +563,68 @@ fn anthropic_to_openai_resp(resp: &Value) -> Value {
         message["tool_calls"] = json!(tool_calls);
     }
     let u = &resp["usage"];
+    let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
     let pi = u["input_tokens"].as_u64().unwrap_or(0)
         + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-        + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        + cache_read;
     let po = u["output_tokens"].as_u64().unwrap_or(0);
     json!({
         "choices": [{"finish_reason": finish, "message": message}],
-        "usage": {"prompt_tokens": pi, "completion_tokens": po}
+        "usage": {
+            "prompt_tokens": pi,
+            "completion_tokens": po,
+            "prompt_tokens_details": {"cached_tokens": cache_read}
+        }
     })
+}
+
+fn parse_retry_after(val: Option<&str>) -> Option<u64> {
+    val.and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.clamp(1, 300))
+}
+
+fn validate_model_resp(v: Value) -> Result<Value, String> {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+        return Err(format!("model error: {}", truncate(&msg, 600)));
+    }
+    if v["choices"].as_array().is_none_or(|c| c.is_empty()) {
+        return Err(format!("missing choices in response: {}", truncate(&v.to_string(), 400)));
+    }
+    Ok(v)
+}
+
+fn wait_with_timeout(child: &mut process::Child, timeout: Duration) -> Option<process::ExitStatus> {
+    #[cfg(unix)]
+    let pid = child.id() as i32;
+    #[cfg(windows)]
+    let job = win::assign_job(child.as_raw_handle());
+    let deadline = Instant::now() + timeout;
+    let mut nap = 2u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            {
+                if let Some(ref j) = job {
+                    win::kill_job(j);
+                } else {
+                    let _ = child.kill();
+                }
+            }
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(nap));
+        nap = (nap * 2).min(50);
+    }
 }
 
 struct Agent {
@@ -515,6 +635,7 @@ struct Agent {
     turn: u64,
     tok_in: u64,
     tok_out: u64,
+    tok_cached: u64,
     empties: u64,
     ctx: u64,
     cost: f64,
@@ -542,8 +663,9 @@ impl Agent {
         self.last_written = s;
         let meta = json!({
             "status": status, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
-            "ctx": self.ctx, "cost_usd": self.cost, "elapsed_s": self.start.elapsed().as_secs(),
-            "model": self.cfg["model"], "pid": process::id(), "updated_ms": now_ms() as u64
+            "tok_cached": self.tok_cached, "ctx": self.ctx, "cost_usd": self.cost,
+            "elapsed_s": self.start.elapsed().as_secs(), "model": self.cfg["model"],
+            "pid": process::id(), "updated_ms": now_ms() as u64
         });
         write_atomic(&self.dir.join("meta.json"), &meta.to_string());
     }
@@ -591,12 +713,14 @@ impl Agent {
 
     fn meter(&self) -> String {
         let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
+        let cached = if self.tok_cached > 0 { format!(" ({} cached)", k(self.tok_cached)) } else { String::new() };
         format!(
-            "[turn {} | ctx {}/{} | tok {} in {} out | ${:.4} | {}s]",
+            "[turn {} | ctx {}/{} | tok {}{} in {} out | ${:.4} | {}s]",
             self.turn,
             k(self.ctx),
             k(self.cfg["context_window"].as_u64().unwrap_or(0)),
             k(self.tok_in),
+            cached,
             k(self.tok_out),
             self.cost,
             self.start.elapsed().as_secs()
@@ -651,35 +775,7 @@ impl Agent {
             });
             return format!("started in background: pid {pid}, output in {}", out_path.display());
         }
-        #[cfg(windows)]
-        let job = win::assign_job(child.as_raw_handle());
-        let deadline = Instant::now() + Duration::from_secs(t);
-        let mut nap = 2u64;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {}
-                Err(_) => break None,
-            }
-            if Instant::now() >= deadline {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                #[cfg(windows)]
-                {
-                    if let Some(ref j) = job {
-                        win::kill_job(j);
-                    } else {
-                        let _ = child.kill();
-                    }
-                }
-                let _ = child.wait();
-                break None;
-            }
-            thread::sleep(Duration::from_millis(nap));
-            nap = (nap * 2).min(50);
-        };
+        let status = wait_with_timeout(&mut child, Duration::from_secs(t));
         let raw = fs::read(&out_path).unwrap_or_default();
         let text = String::from_utf8_lossy(&raw);
         let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
@@ -690,11 +786,110 @@ impl Agent {
             let _ = fs::remove_file(&out_path);
         }
         match status {
-            Some(st) if st.success() => {}
+            Some(st) if st.success() => {
+                if res.is_empty() {
+                    res = "(ok, no output)".into();
+                }
+            }
             Some(st) => res.push_str(&format!("\n[exit {}]", st.code().unwrap_or(-1))),
             None => res.push_str(&format!("\n[killed after {t}s timeout; use a larger timeout_s (max {max_t}) or background=true]")),
         }
         res
+    }
+
+    fn openai_req_body(&self) -> Value {
+        let mut body = json!({
+            "model": self.cfg["model"],
+            "messages": self.msgs,
+            "max_tokens": self.cfg["max_output_tokens"],
+            "tools": [{"type": "function", "function": {
+                "name": "bash",
+                "description": "Run a bash command. Returns stdout and stderr.",
+                "parameters": {"type": "object", "properties": {
+                    "command": {"type": "string"},
+                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                }, "required": ["command"]}
+            }}]
+        });
+        if let Some(eff) = self.cfg["reasoning_effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            body["reasoning_effort"] = json!(eff);
+        }
+        body
+    }
+
+    fn call_model_cmd(&mut self, argv: &[String], body: &Value) -> Result<Value, String> {
+        let payload = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
+        let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
+        let mut last = String::new();
+        for attempt in 0..4u64 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(2u64.pow(attempt as u32) * self.retry_base_ms));
+            }
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(unix)]
+            c.process_group(0);
+            #[cfg(windows)]
+            c.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+            let mut child = match c.spawn() {
+                Ok(ch) => ch,
+                Err(e) => {
+                    last = format!("cannot start model_cmd: {e}");
+                    self.event("model_error", json!({"attempt": attempt, "error": last}));
+                    continue;
+                }
+            };
+            let mut stdin = child.stdin.take();
+            let mut stdout = child.stdout.take();
+            let mut stderr = child.stderr.take();
+            let input = payload.clone();
+            let w_thread = thread::spawn(move || {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(&input);
+                }
+            });
+            let out_thread = thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut s) = stdout.take() {
+                    let _ = s.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let err_thread = thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut s) = stderr.take() {
+                    let _ = s.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let status = wait_with_timeout(&mut child, timeout);
+            let _ = w_thread.join();
+            let out_bytes = out_thread.join().unwrap_or_default();
+            let err_bytes = err_thread.join().unwrap_or_default();
+            match status {
+                None => last = format!("model_cmd timed out after {}s", timeout.as_secs()),
+                Some(st) if st.success() => match serde_json::from_slice::<Value>(&out_bytes) {
+                    Ok(v) => match validate_model_resp(v) {
+                        Ok(ok_v) => return Ok(ok_v),
+                        Err(e) => last = e,
+                    },
+                    Err(e) => last = format!("model_cmd invalid JSON: {e}"),
+                },
+                Some(st) => {
+                    let err_s = String::from_utf8_lossy(&err_bytes);
+                    let out_s = String::from_utf8_lossy(&out_bytes);
+                    let detail = if err_s.trim().is_empty() { out_s.trim() } else { err_s.trim() };
+                    last = format!("model_cmd exited {}: {}", st.code().unwrap_or(-1), truncate(detail, 600));
+                    if st.code() == Some(2) {
+                        self.event("model_error", json!({"attempt": attempt, "error": last}));
+                        return Err(last);
+                    }
+                }
+            }
+            self.event("model_error", json!({"attempt": attempt, "error": last}));
+        }
+        Err(last)
     }
 
     fn call_model(&mut self) -> Result<Value, String> {
@@ -706,30 +901,19 @@ impl Agent {
                 self.event("elided", json!({"outputs": n, "ctx": self.ctx}));
             }
         }
+        if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
+            let body = self.openai_req_body();
+            return self.call_model_cmd(&argv, &body);
+        }
         let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
         let base = self.cfg["api_base"].as_str().unwrap_or("");
         let (url, body) = if is_anthropic {
             let model = self.cfg["model"].as_str().unwrap_or("");
-            let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(4096);
-            (anthropic_url(base), openai_to_anthropic_req(model, max_tok, &self.msgs))
+            let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(16384);
+            let cache = self.cfg["prompt_cache"].as_bool().unwrap_or(true);
+            (anthropic_url(base), openai_to_anthropic_req(model, max_tok, &self.msgs, cache))
         } else {
-            (
-                format!("{}/chat/completions", base.trim_end_matches('/')),
-                json!({
-                    "model": self.cfg["model"],
-                    "messages": self.msgs,
-                    "max_tokens": self.cfg["max_output_tokens"],
-                    "tools": [{"type": "function", "function": {
-                        "name": "bash",
-                        "description": "Run a bash command. Returns stdout and stderr.",
-                        "parameters": {"type": "object", "properties": {
-                            "command": {"type": "string"},
-                            "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
-                            "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
-                        }, "required": ["command"]}
-                    }}]
-                }),
-            )
+            (format!("{}/chat/completions", base.trim_end_matches('/')), self.openai_req_body())
         };
         let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default();
         let agent = ureq::AgentBuilder::new()
@@ -737,15 +921,22 @@ impl Agent {
             .build();
         let mut last = String::new();
         // A rate limit (429) clears on the provider's clock, not ours: wait far longer
-        // for it (30s doubling to 5 min, 10 tries) than for a transient error.
+        // for it (Retry-After or 30s doubling to 5 min, 10 tries) than for a transient error.
         let mut limited = false;
+        let mut retry_after_s: Option<u64> = None;
         let mut attempt = 0u64;
         loop {
             if attempt >= if limited { 10 } else { 4 } {
                 break;
             }
             if attempt > 0 {
-                let s = if limited { (30 * 2u64.pow(attempt.min(4) as u32 - 1)).min(300) } else { 2u64.pow(attempt as u32) };
+                let s = if let Some(ra) = retry_after_s.take() {
+                    ra
+                } else if limited {
+                    (30 * 2u64.pow(attempt.min(4) as u32 - 1)).min(300)
+                } else {
+                    2u64.pow(attempt as u32)
+                };
                 thread::sleep(Duration::from_millis(s * self.retry_base_ms));
             }
             let mut req = agent.post(&url);
@@ -759,10 +950,25 @@ impl Agent {
             }
             match req.send_json(&body) {
                 Ok(r) => match r.into_json::<Value>() {
-                    Ok(v) => return Ok(if is_anthropic { anthropic_to_openai_resp(&v) } else { v }),
+                    Ok(v) => {
+                        if is_anthropic {
+                            if v.get("error").is_some_and(|e| !e.is_null()) || v["type"].as_str() == Some("error") {
+                                let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                                last = format!("model error: {}", truncate(&msg, 600));
+                            } else {
+                                return Ok(anthropic_to_openai_resp(&v));
+                            }
+                        } else {
+                            match validate_model_resp(v) {
+                                Ok(ok_v) => return Ok(ok_v),
+                                Err(e) => last = e,
+                            }
+                        }
+                    }
                     Err(e) => last = format!("bad response body: {e}"),
                 },
                 Err(ureq::Error::Status(code, r)) => {
+                    retry_after_s = if code == 429 { parse_retry_after(r.header("retry-after")) } else { None };
                     let t = r.into_string().unwrap_or_default();
                     last = format!("HTTP {code}: {}", truncate(&t, 600));
                     limited = code == 429;
@@ -770,7 +976,10 @@ impl Agent {
                         break;
                     }
                 }
-                Err(e) => last = format!("{e}"),
+                Err(e) => {
+                    retry_after_s = None;
+                    last = format!("{e}");
+                }
             }
             self.event("model_error", json!({"attempt": attempt, "error": last}));
             attempt += 1;
@@ -790,7 +999,7 @@ impl Agent {
                 self.msgs.push(w);
             }
             self.drain_inbox();
-            let over = if self.turn >= max_turns {
+            let over = if max_turns > 0 && self.turn >= max_turns {
                 Some("max_turns")
             } else if max_cost > 0.0 && self.cost >= max_cost {
                 Some("max_cost_usd")
@@ -817,8 +1026,10 @@ impl Agent {
             };
             let u = &resp["usage"];
             let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
+            let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
             self.tok_in += pi;
             self.tok_out += po;
+            self.tok_cached += pc;
             self.ctx = pi + po;
             self.cost += pi as f64 * pin + po as f64 * pout;
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
@@ -840,7 +1051,7 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.msgs.push(am);
-            self.event("assistant", json!({"content": content, "calls": calls.len(), "in": pi, "out": po}));
+            self.event("assistant", json!({"content": content, "calls": calls.len(), "in": pi, "cached": pc, "out": po}));
             if calls.is_empty() && textual {
                 self.msgs.push(json!({"role": "user", "content":
                     "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the goal is reached."}));
@@ -1149,8 +1360,8 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         return 0;
     }
     let cfg = load_config(root, &over);
-    if cfg["model"].as_str().unwrap_or("").is_empty() {
-        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+    if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
+        die("no model set. Examples:\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-4o nib \"fix tests\"\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-4-5 nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-sonnet-4 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-4.7 nib \"fix tests\"\n  NIB_API_BASE=http://localhost:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
     }
     let goal_text = match goal.strip_prefix('@') {
         Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
@@ -1159,6 +1370,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     let tpath = dir.join("transcript.json");
     let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     repair_pairs(&mut msgs);
+    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
     if msgs.is_empty() {
         let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
         let sys = custom.as_deref().unwrap_or(PROMPT).replace("{transcript}", &tpath.to_string_lossy()).replace("{nibdir}", &root.join(".nib").to_string_lossy());
@@ -1195,12 +1407,13 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         cfg,
         msgs,
         last_written: String::new(),
-        turn: 0,
-        tok_in: 0,
-        tok_out: 0,
+        turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
+        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
+        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
         empties: 0,
-        ctx: 0,
-        cost: 0.0,
+        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
+        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
         start: Instant::now(),
         bg: 0,
         quiet: env::var("NIB_QUIET").is_ok(),
@@ -1365,7 +1578,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
     struct TempDir(PathBuf);
@@ -1382,12 +1595,37 @@ mod tests {
         }
     }
 
-    fn spawn_mock_http(responses: Vec<(u16, Value)>) -> (String, std::sync::mpsc::Receiver<(String, Value, String)>, thread::JoinHandle<()>) {
+    fn test_agent(dir: PathBuf, cfg: Value, msgs: Vec<Value>) -> Agent {
+        Agent {
+            dir,
+            cfg,
+            msgs,
+            last_written: String::new(),
+            turn: 0,
+            tok_in: 0,
+            tok_out: 0,
+            tok_cached: 0,
+            empties: 0,
+            ctx: 0,
+            cost: 0.0,
+            start: Instant::now(),
+            bg: 0,
+            quiet: true,
+            retry_base_ms: 1,
+            last_cmd: String::new(),
+            repeats: 0,
+        }
+    }
+
+    type MockResp = (u16, Vec<(&'static str, &'static str)>, Value);
+    type MockServer = (String, std::sync::mpsc::Receiver<(String, Value, String)>, thread::JoinHandle<()>);
+
+    fn spawn_mock_http_with_headers(responses: Vec<MockResp>) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
-            for (status, body) in responses {
+            for (status, extra_headers, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1417,8 +1655,12 @@ mod tests {
                     429 => "Too Many Requests",
                     _ => "Error",
                 };
+                let mut extra = String::new();
+                for (k, v) in extra_headers {
+                    extra.push_str(&format!("{k}: {v}\r\n"));
+                }
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                     payload.len(),
                     payload
                 );
@@ -1428,6 +1670,11 @@ mod tests {
         (format!("http://{addr}/v1"), rx, handle)
     }
 
+    fn spawn_mock_http(responses: Vec<(u16, Value)>) -> MockServer {
+        let wrapped = responses.into_iter().map(|(s, b)| (s, vec![], b)).collect();
+        spawn_mock_http_with_headers(wrapped)
+    }
+
     #[test]
     fn repair_pairs_drops_orphans_and_fills_missing_results() {
         let mut m = vec![
@@ -1435,11 +1682,13 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "gone", "content": "x"}),
             json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]}),
             json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+            json!({"role": "assistant", "content": "plain", "tool_calls": []}),
             json!({"role": "user", "content": "next"}),
         ];
         repair_pairs(&mut m);
         let ids: Vec<&str> = m.iter().map(|x| x["tool_call_id"].as_str().unwrap_or("-")).collect();
-        assert_eq!(ids, vec!["-", "-", "a", "b", "-"]);
+        assert_eq!(ids, vec!["-", "-", "a", "b", "-", "-"]);
+        assert!(m[4].get("tool_calls").is_none());
         let mut ok = m.clone();
         repair_pairs(&mut ok);
         assert_eq!(ok, m);
@@ -1486,28 +1735,41 @@ mod tests {
         fs::create_dir_all(tmp.0.join(".nib")).unwrap();
         fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 42}"#).unwrap();
 
-        let cfg = load_config_with(&tmp.0, None, &[("model".into(), "claude-sonnet-4-5".into())], &|k| {
-            k == "ANTHROPIC_API_KEY"
+        let cfg = load_config_env(&tmp.0, None, &[("model".into(), "claude-sonnet-4-5".into())], &|k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "1".into())
         });
         assert_eq!(cfg["max_turns"], 42);
         assert_eq!(cfg["api_base"], "https://api.anthropic.com/v1");
         assert_eq!(cfg["api_key_env"], "ANTHROPIC_API_KEY");
         assert_eq!(cfg["api_format"], "anthropic");
 
-        let cfg_or = load_config_with(&tmp.0, None, &[], &|k| k == "OPENROUTER_API_KEY");
+        let cfg_or = load_config_env(&tmp.0, None, &[], &|k| (k == "OPENROUTER_API_KEY").then(|| "1".into()));
         assert_eq!(cfg_or["api_base"], "https://openrouter.ai/api/v1");
         assert_eq!(cfg_or["api_key_env"], "OPENROUTER_API_KEY");
         assert_eq!(cfg_or["api_format"], "openai");
 
-        let cfg_explicit = load_config_with(
+        let cfg_explicit = load_config_env(
             &tmp.0,
             None,
             &[("api_base".into(), "http://127.0.0.1:8000/v1".into())],
-            &|k| k == "ANTHROPIC_API_KEY" || k == "NIB_API_KEY",
+            &|k| (k == "ANTHROPIC_API_KEY" || k == "NIB_API_KEY").then(|| "1".into()),
         );
         assert_eq!(cfg_explicit["api_base"], "http://127.0.0.1:8000/v1");
         assert_eq!(cfg_explicit["api_key_env"], "NIB_API_KEY");
         assert_eq!(cfg_explicit["api_format"], "openai");
+
+        let cfg_zai = load_config_env(&tmp.0, None, &[], &|k| match k {
+            "ZAI_API_KEY" => Some("zai-test".into()),
+            "NIB_REASONING_EFFORT" => Some("high".into()),
+            "NIB_API_FORMAT" => Some("openai".into()),
+            "NIB_MODEL_CMD" => Some("/usr/local/bin/adapter".into()),
+            _ => None,
+        });
+        assert_eq!(cfg_zai["api_base"], "https://api.z.ai/api/coding/paas/v4");
+        assert_eq!(cfg_zai["api_key_env"], "ZAI_API_KEY");
+        assert_eq!(cfg_zai["api_format"], "openai");
+        assert_eq!(cfg_zai["reasoning_effort"], "high");
+        assert_eq!(cfg_zai["model_cmd"], json!(["/usr/local/bin/adapter"]));
     }
 
     #[test]
@@ -1523,13 +1785,21 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "tc1", "content": "file.txt"}),
             json!({"role": "user", "content": "inbox ping"}),
         ];
-        let req = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs);
-        assert_eq!(req["system"], "sys prompt");
-        assert_eq!(req["messages"].as_array().unwrap().len(), 3);
-        assert_eq!(req["messages"][2]["role"], "user");
-        assert_eq!(req["messages"][2]["content"][0]["type"], "tool_result");
-        assert_eq!(req["messages"][2]["content"][1]["type"], "text");
-        assert_eq!(req["tools"][0]["input_schema"]["required"][0], "command");
+        let req_nocache = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, false);
+        assert_eq!(req_nocache["system"], "sys prompt");
+        assert_eq!(req_nocache["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(req_nocache["messages"][2]["role"], "user");
+        assert_eq!(req_nocache["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(req_nocache["messages"][2]["content"][1]["type"], "text");
+        assert!(req_nocache["messages"][2]["content"][1].get("cache_control").is_none());
+        assert_eq!(req_nocache["tools"][0]["input_schema"]["required"][0], "command");
+        assert!(req_nocache["tools"][0].get("cache_control").is_none());
+
+        let req_cached = openai_to_anthropic_req("claude-sonnet-4-5", 2048, &msgs, true);
+        assert_eq!(req_cached["system"][0]["text"], "sys prompt");
+        assert_eq!(req_cached["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(req_cached["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(req_cached["messages"][2]["content"][1]["cache_control"]["type"], "ephemeral");
 
         let resp = json!({
             "stop_reason": "tool_use",
@@ -1545,6 +1815,7 @@ mod tests {
         assert_eq!(oai["choices"][0]["message"]["tool_calls"][0]["id"], "tu_9");
         assert_eq!(oai["usage"]["prompt_tokens"], 150);
         assert_eq!(oai["usage"]["completion_tokens"], 25);
+        assert_eq!(oai["usage"]["prompt_tokens_details"]["cached_tokens"], 50);
 
         let max_tok_resp = json!({"stop_reason": "max_tokens", "content": [], "usage": {"input_tokens": 10, "output_tokens": 4096}});
         assert_eq!(anthropic_to_openai_resp(&max_tok_resp)["choices"][0]["finish_reason"], "length");
@@ -1595,24 +1866,7 @@ mod tests {
         let dir = tmp.0.join("agent");
         fs::create_dir_all(dir.join("inbox")).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
-        let mut agent = Agent {
-            dir: dir.clone(),
-            cfg: defaults(),
-            msgs: vec![json!({"role": "system", "content": "s"})],
-            last_written: String::new(),
-            turn: 0,
-            tok_in: 0,
-            tok_out: 0,
-            empties: 0,
-            ctx: 0,
-            cost: 0.0,
-            start: Instant::now(),
-            bg: 0,
-            quiet: true,
-            retry_base_ms: 1,
-            last_cmd: String::new(),
-            repeats: 0,
-        };
+        let mut agent = test_agent(dir.clone(), defaults(), vec![json!({"role": "system", "content": "s"})]);
         agent.save("running");
 
         fs::write(dir.join("inbox/002.msg"), "second").unwrap();
@@ -1662,27 +1916,11 @@ mod tests {
         cfg["model"] = json!("test-model");
         cfg["api_base"] = json!(base);
         cfg["api_format"] = json!("openai");
-        let mut agent = Agent {
-            dir: dir.clone(),
+        let mut agent = test_agent(
+            dir.clone(),
             cfg,
-            msgs: vec![
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "run echo"}),
-            ],
-            last_written: String::new(),
-            turn: 0,
-            tok_in: 0,
-            tok_out: 0,
-            empties: 0,
-            ctx: 0,
-            cost: 0.0,
-            start: Instant::now(),
-            bg: 0,
-            quiet: true,
-            retry_base_ms: 1,
-            last_cmd: String::new(),
-            repeats: 0,
-        };
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "run echo"})],
+        );
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
 
@@ -1720,27 +1958,11 @@ mod tests {
         cfg["model"] = json!("claude-sonnet-4-5");
         cfg["api_base"] = json!(base);
         cfg["api_format"] = json!("anthropic");
-        let mut agent = Agent {
-            dir: dir.clone(),
+        let mut agent = test_agent(
+            dir.clone(),
             cfg,
-            msgs: vec![
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "go"}),
-            ],
-            last_written: String::new(),
-            turn: 0,
-            tok_in: 0,
-            tok_out: 0,
-            empties: 0,
-            ctx: 0,
-            cost: 0.0,
-            start: Instant::now(),
-            bg: 0,
-            quiet: true,
-            retry_base_ms: 1,
-            last_cmd: String::new(),
-            repeats: 0,
-        };
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "go"})],
+        );
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
 
@@ -1796,27 +2018,11 @@ mod tests {
         cfg["model"] = json!("test-model");
         cfg["api_base"] = json!(base);
         cfg["api_format"] = json!("openai");
-        let mut agent = Agent {
-            dir: dir.clone(),
+        let mut agent = test_agent(
+            dir.clone(),
             cfg,
-            msgs: vec![
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "compact"}),
-            ],
-            last_written: String::new(),
-            turn: 0,
-            tok_in: 0,
-            tok_out: 0,
-            empties: 0,
-            ctx: 0,
-            cost: 0.0,
-            start: Instant::now(),
-            bg: 0,
-            quiet: true,
-            retry_base_ms: 1,
-            last_cmd: String::new(),
-            repeats: 0,
-        };
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "compact"})],
+        );
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
 
@@ -1849,17 +2055,151 @@ mod tests {
         let tmp = TempDir::new("timeout");
         let dir = tmp.0.join("main");
         fs::create_dir_all(dir.join("out")).unwrap();
-        let mut agent = Agent {
-            dir,
-            cfg: defaults(),
-            msgs: vec![],
+        let mut agent = test_agent(dir, defaults(), vec![]);
+        let py = test_python();
+        let res = agent.bash(&json!({"command": format!("{py} -c \"import time; time.sleep(10)\""), "timeout_s": 1}));
+        assert!(res.contains("[killed after 1s timeout"), "unexpected output: {res}");
+        let ok_empty = agent.bash(&json!({"command": "true"}));
+        assert_eq!(ok_empty, "(ok, no output)");
+    }
+
+    #[test]
+    fn test_model_cmd_stdio_tool_loop_and_nonretryable_exit() {
+        let tmp = TempDir::new("model-cmd");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let script = tmp.0.join("adapter.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+req = json.load(sys.stdin)
+assert req.get("reasoning_effort") == "high"
+msgs = req["messages"]
+if len(msgs) == 2:
+    out = {
+        "choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo adapter_ok\"}"}}]
+        }}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 4}},
+    }
+else:
+    assert any(m.get("role") == "tool" and "adapter_ok" in m.get("content", "") for m in msgs)
+    out = {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done via adapter"}}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 15}},
+    }
+print(json.dumps(out))
+"#,
+        )
+        .unwrap();
+
+        let py = test_python();
+        let mut cfg = defaults();
+        cfg["model"] = json!("adapter-model");
+        cfg["reasoning_effort"] = json!("high");
+        cfg["model_cmd"] = json!([py, script.to_string_lossy()]);
+        let mut agent = test_agent(
+            dir.clone(),
+            cfg,
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "go"})],
+        );
+        assert_eq!(agent.run(), 0);
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "done");
+        assert_eq!(meta["tok_cached"], 19);
+        assert!(agent.meter().contains("(19 cached)"));
+
+        // Exit code 2 stops immediately without retrying.
+        let fail_script = tmp.0.join("fail.py");
+        fs::write(&fail_script, "import sys\nsys.stderr.write('auth error')\nsys.exit(2)\n").unwrap();
+        let mut cfg2 = defaults();
+        cfg2["model_cmd"] = json!([py, fail_script.to_string_lossy()]);
+        let mut agent2 = test_agent(dir.clone(), cfg2, vec![json!({"role": "user", "content": "go"})]);
+        assert_eq!(agent2.run(), 1);
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert_eq!(evs.lines().filter(|l| l.contains("\"kind\":\"model_error\"")).count(), 1);
+    }
+
+    #[test]
+    fn test_max_turns_zero_and_retry_after_and_200_error() {
+        assert_eq!(parse_retry_after(Some("12")), Some(12));
+        assert_eq!(parse_retry_after(Some("999")), Some(300));
+        assert_eq!(parse_retry_after(Some("0")), Some(1));
+        assert_eq!(parse_retry_after(Some("not-a-num")), None);
+
+        let tmp = TempDir::new("zero-turns");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, rx, handle) = spawn_mock_http_with_headers(vec![
+            (429, vec![("Retry-After", "1")], json!({"error": "slow down"})),
+            (200, vec![], json!({"error": {"message": "overloaded"}})),
+            (200, vec![], json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}})),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        cfg["max_turns"] = json!(0);
+        cfg["reasoning_effort"] = json!("medium");
+        let mut agent = test_agent(
+            dir.clone(),
+            cfg,
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "go"})],
+        );
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+
+        let req = rx.recv().unwrap();
+        assert_eq!(req.1["reasoning_effort"], "medium");
+        assert_eq!(read_meta(&dir)["status"], "done");
+        assert_eq!(read_meta(&dir)["turn"], 1);
+    }
+
+    #[test]
+    fn test_resume_preserves_counters_from_meta() {
+        let tmp = TempDir::new("resume-meta");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut a1 = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "first"})],
+        );
+        a1.turn = 3;
+        a1.tok_in = 100;
+        a1.tok_out = 25;
+        a1.tok_cached = 40;
+        a1.ctx = 125;
+        a1.cost = 0.015;
+        a1.save("done");
+
+        let prev = read_meta(&dir);
+        let (base, _rx, handle) = spawn_mock_http(vec![(
+            200,
+            json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "resumed ok"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 30}}}),
+        )]);
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut a2 = Agent {
+            dir: dir.clone(),
+            cfg,
+            msgs: vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "follow up"})],
             last_written: String::new(),
-            turn: 0,
-            tok_in: 0,
-            tok_out: 0,
+            turn: prev["turn"].as_u64().unwrap_or(0),
+            tok_in: prev["tok_in"].as_u64().unwrap_or(0),
+            tok_out: prev["tok_out"].as_u64().unwrap_or(0),
+            tok_cached: prev["tok_cached"].as_u64().unwrap_or(0),
             empties: 0,
-            ctx: 0,
-            cost: 0.0,
+            ctx: prev["ctx"].as_u64().unwrap_or(0),
+            cost: prev["cost_usd"].as_f64().unwrap_or(0.0),
             start: Instant::now(),
             bg: 0,
             quiet: true,
@@ -1867,8 +2207,12 @@ mod tests {
             last_cmd: String::new(),
             repeats: 0,
         };
-        let py = test_python();
-        let res = agent.bash(&json!({"command": format!("{py} -c \"import time; time.sleep(10)\""), "timeout_s": 1}));
-        assert!(res.contains("[killed after 1s timeout"), "unexpected output: {res}");
+        assert_eq!(a2.run(), 0);
+        handle.join().unwrap();
+        let meta = read_meta(&dir);
+        assert_eq!(meta["turn"], 4);
+        assert_eq!(meta["tok_in"], 150);
+        assert_eq!(meta["tok_out"], 35);
+        assert_eq!(meta["tok_cached"], 70);
     }
 }
