@@ -113,7 +113,7 @@ fn default_shell() -> Vec<String> {
         if has_bash {
             vec!["bash".to_string(), "-c".to_string()]
         } else {
-            vec!["cmd".to_string(), "/C".to_string()]
+            vec!["cmd".to_string(), "/D".to_string(), "/S".to_string(), "/C".to_string()]
         }
     }
 }
@@ -614,11 +614,24 @@ impl Agent {
         let sh: Vec<String> = self.cfg["shell"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         let sh = if sh.is_empty() { default_shell() } else { sh };
         let mut c = Command::new(&sh[0]);
-        c.args(&sh[1..]).arg(cmd).stdin(Stdio::null()).stdout(out).stderr(err);
         #[cfg(unix)]
-        c.process_group(0);
+        c.args(&sh[1..]).arg(cmd).stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
         #[cfg(windows)]
-        c.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+        {
+            let is_cmd = Path::new(&sh[0])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("cmd"));
+            if is_cmd {
+                if !sh[1..].iter().any(|a| a.eq_ignore_ascii_case("/s")) {
+                    c.arg("/S");
+                }
+                c.args(&sh[1..]).raw_arg(format!("\"{cmd}\""));
+            } else {
+                c.args(&sh[1..]).arg(cmd);
+            }
+            c.stdin(Stdio::null()).stdout(out).stderr(err).creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+        }
         let mut child = match c.spawn() {
             Ok(ch) => ch,
             Err(e) => return format!("error: cannot start bash: {e}"),
@@ -1654,9 +1667,13 @@ mod tests {
 
         let tpath = dir.join("transcript.json");
         let py = test_python();
+        let mut hex = String::new();
+        for b in tpath.to_string_lossy().as_bytes() {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
         let edit_cmd = format!(
-            "{py} -c 'import json,pathlib; p=pathlib.Path({:?}); d=json.loads(p.read_text()); p.write_text(json.dumps([d[0], d[1], d[-1]]))'",
-            tpath.to_string_lossy()
+            "{py} -c \"import json,pathlib;p=pathlib.Path(bytes.fromhex('{hex}').decode());d=json.loads(p.read_text());p.write_text(json.dumps([d[0],d[1],d[-1]]))\""
         );
 
         let (base, rx, handle) = spawn_mock_http(vec![
