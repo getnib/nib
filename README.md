@@ -180,16 +180,17 @@ See [examples/providers/](examples/providers/README.md) for OpenRouter, DeepSeek
 Launch `nib` in any interactive terminal (or `nib -i`) to enter a persistent multi-turn REPL while keeping `bash` as the model's sole tool:
 
 ```sh
-nib                          # interactive session (when stdin/stdout are a TTY)
+nib [-m MODEL] [--fresh]     # interactive session (when stdin/stdout are a TTY)
 nib -i                       # force interactive mode (works with piped input too)
-nib -i -n reviewer "audit auth.py" price_in_per_m=3.0 price_out_per_m=15.0
+nib -i -n reviewer -m gpt-4o "audit auth.py" price_in_per_m=3.0
+git diff | nib -p -m gpt-4o  # headless one-shot reading goal from stdin (-)
 ```
 
 - **Live SSE streaming & tool preview:** streams assistant text deltas over both OpenAI Chat Completions and Anthropic Messages (`/v1/messages`), prints each `$ <command>` invocation, and previews up to 12 compact lines (`│ ...`) of `bash` output while saving the full output to `.nib/agents/<name>/out/`.
-- **Bottom status bar:** shows active model, turn count, context window usage (`ctx X/Y (%)`), input/cached/output tokens, and cumulative USD cost.
+- **Bottom status bar & session resume:** shows active model, turn count, context window usage (`ctx X/Y (%)`), input/cached/output tokens, and cumulative USD cost; automatically notices resumed sessions on startup unless `--fresh` is passed.
 - **Ctrl+C turn interrupt:** cancels the active HTTP stream or running `bash` process tree without exiting the REPL so you can inspect `/diff`, adjust the prompt, or keep working.
 - **Slash commands & shell escapes:** `/help`, `/skills`, `/ls`, `/diff`, `/compact [keep]`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`, plus `!<cmd>` for direct local shell commands without calling the model and trailing `\` for multi-line prompts.
-- **Headless & swarms unchanged:** `nib "<goal>"`, `nib -p "<goal>"`, `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
+- **Headless & swarms unchanged:** `nib "<goal>"`, `nib -p "<goal>"`, `nib -p -` (or piped stdin), `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
 
 ---
 
