@@ -1,0 +1,65 @@
+$ErrorActionPreference = "Stop"
+
+$repo = "getnib/nib"
+$installDir = if ($env:NIB_INSTALL_DIR) { $env:NIB_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\nib\bin" }
+$version = if ($env:NIB_VERSION) { $env:NIB_VERSION } else { "latest" }
+$target = "x86_64-pc-windows-msvc"
+
+if ($version -eq "latest") {
+  $baseUrl = "https://github.com/$repo/releases/latest/download"
+} else {
+  $tag = if ($version.StartsWith("v")) { $version } else { "v$version" }
+  $baseUrl = "https://github.com/$repo/releases/download/$tag"
+}
+
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nib-install-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+try {
+  $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+  Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+
+  $line = Get-Content $sumsPath | Where-Object { $_ -match "$target\.zip$" } | Select-Object -First 1
+  if (-not $line) {
+    if (Get-Command cargo -ErrorAction SilentlyContinue) {
+      Write-Host "Prebuilt binary not yet published for $target; installing from source via cargo..."
+      cargo install --git "https://github.com/$repo" --locked
+      return
+    }
+    throw "No prebuilt release archive for $target yet. Install with: cargo install --git https://github.com/$repo --locked"
+  }
+
+  $parts = $line.Trim() -split "\s+"
+  $expected = $parts[0].ToLowerInvariant()
+  $asset = $parts[1]
+  $zipPath = Join-Path $tmp $asset
+
+  Write-Host "Downloading $asset..."
+  Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing
+
+  $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actual -ne $expected) {
+    throw "Checksum mismatch for $asset (expected $expected, got $actual)"
+  }
+
+  $extractDir = Join-Path $tmp "extract"
+  Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+  New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+  $dest = Join-Path $installDir "nib.exe"
+  Copy-Item (Join-Path $extractDir "nib.exe") $dest -Force
+
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  $paths = if ($userPath) { $userPath -split ";" } else { @() }
+  if ($paths -notcontains $installDir) {
+    $newPath = if ($userPath) { "$userPath;$installDir" } else { $installDir }
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    $env:Path = "$env:Path;$installDir"
+    Write-Host "Added $installDir to user PATH (open a new terminal if nib is not found)"
+  }
+
+  $ver = & $dest --version
+  Write-Host "Installed $ver to $dest"
+} finally {
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+}

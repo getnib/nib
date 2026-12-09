@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nib — The Bitter Lesson, actually minimal.</title>
-  <meta name="description" content="A minimal Rust AI agent harness: 1 file (1,096 core LOC), 3 crates, 2.27 MB binary, 2.30 ms startup, 1 bash tool, editable transcript.json, and self-modifying multi-agent swarms.">
+  <meta name="description" content="A minimal Rust AI agent harness for Linux, macOS, and Windows: 1 file (1,294 core LOC), 3 crates, 2.27 MB binary, 1.95 ms startup, 1 bash tool, editable transcript.json, and self-modifying swarms.">
   <meta property="og:title" content="nib — The Bitter Lesson, actually minimal.">
-  <meta property="og:description" content="1 Rust file · 3 crates · 2.26 MB binary · 2.57 ms startup · 1 bash tool · editable transcript · self-modifying multi-agent swarms.">
+  <meta property="og:description" content="1 Rust file · 3 crates · 2.27 MB binary · 1.95 ms startup · Linux/macOS/Windows · 1 bash tool · editable transcript · self-modifying multi-agent swarms.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://getnib.github.io/nib/">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -126,19 +126,23 @@
 
     <div class="install-box">
       <code class="install-cmd" id="installCmd">curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh</code>
-      <button class="copy-btn" onclick="copyInstall(this)">Copy</button>
+      <button class="copy-btn" onclick="copyInstall(this, 'installCmd')">Copy</button>
+    </div>
+    <div class="install-box">
+      <code class="install-cmd" id="installPs">irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex</code>
+      <button class="copy-btn" onclick="copyInstall(this, 'installPs')">Copy Win</button>
     </div>
     <div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px;">
       <a class="btn" href="https://github.com/getnib/nib">View on GitHub →</a>
       <a class="btn-ghost" href="./trace.html">Interactive Trace (-91% context)</a>
-      <a class="btn-ghost" href="./walkthrough.html">Rust Walkthrough (1,049 LOC)</a>
+      <a class="btn-ghost" href="./walkthrough.html">Rust Walkthrough (1 file)</a>
       <a class="btn-ghost mono" href="https://github.com/getnib/homebrew-tap">brew install getnib/tap/nib</a>
     </div>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">1,096</div><div class="stat-lbl">lines of core Rust (1 file)</div></div>
+      <div class="stat"><div class="stat-num mono">1,294</div><div class="stat-lbl">lines of core Rust (1 file)</div></div>
       <div class="stat"><div class="stat-num mono">2.27 MB</div><div class="stat-lbl">stripped release binary</div></div>
-      <div class="stat"><div class="stat-num mono">2.30 ms</div><div class="stat-lbl">median cold start (20 runs)</div></div>
+      <div class="stat"><div class="stat-num mono">1.95 ms</div><div class="stat-lbl">median cold start (20 runs)</div></div>
       <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
     </div>
 
@@ -212,10 +216,11 @@ printf '%s' "[message from $from] $*" > "$d/$stem.tmp" && mv "$d/$stem.tmp" "$d/
       document.querySelectorAll('.tree-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
     }
-    function copyInstall(btn) {
-      navigator.clipboard.writeText(document.getElementById('installCmd').textContent);
+    function copyInstall(btn, id) {
+      navigator.clipboard.writeText(document.getElementById(id).textContent);
+      const orig = id === 'installPs' ? 'Copy Win' : 'Copy';
       btn.textContent = 'Copied!';
-      setTimeout(() => btn.textContent = 'Copy', 1500);
+      setTimeout(() => btn.textContent = orig, 1500);
     }
     showFile('transcript', document.querySelector('.tree-btn'));
   </script>

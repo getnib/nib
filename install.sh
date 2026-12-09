@@ -30,6 +30,10 @@ arch="$(uname -m)"
 case "$os" in
   Linux)  os_part="unknown-linux-gnu" ;;
   Darwin) os_part="apple-darwin" ;;
+  MINGW*|MSYS*|CYGWIN*)
+    echo "nib installer: on Windows run: irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex" >&2
+    exit 1
+    ;;
   *)
     echo "nib installer: unsupported OS '$os' (build from source with cargo)" >&2
     exit 1
