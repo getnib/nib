@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Drop-in live terminal swarm monitor for nib (.nib/bin/ls or standalone)."""
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+
+
+def find_root(explicit: str | None) -> pathlib.Path:
+    if explicit:
+        return pathlib.Path(explicit).resolve()
+    if os.environ.get("NIB_ROOT"):
+        return pathlib.Path(os.environ["NIB_ROOT"]).resolve()
+    cur = pathlib.Path.cwd().resolve()
+    while True:
+        if (cur / ".nib").is_dir():
+            return cur
+        if cur.parent == cur:
+            return pathlib.Path.cwd().resolve()
+        cur = cur.parent
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_json(path: pathlib.Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def latest_event(events_path: pathlib.Path) -> str:
+    if not events_path.is_file():
+        return ""
+    try:
+        lines = [ln for ln in events_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except Exception:
+        return ""
+    if not lines:
+        return ""
+    try:
+        ev = json.loads(lines[-1])
+    except Exception:
+        return lines[-1][:64]
+    kind = ev.get("kind", "")
+    detail = ev.get("command") or ev.get("reason") or ev.get("text") or ev.get("content") or ev.get("error") or ""
+    if isinstance(detail, (dict, list)):
+        detail = json.dumps(detail)
+    detail_s = " ".join(str(detail).split())
+    return f"{kind}: {detail_s}"[:64] if detail_s else str(kind)
+
+
+def fmt_elapsed(secs: float) -> str:
+    total = max(0, int(secs))
+    m, s = divmod(total, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def render(root: pathlib.Path) -> str:
+    nib_dir = root / ".nib"
+    cfg = read_json(nib_dir / "config.json", {})
+    default_cw = int(cfg.get("context_window") or 128000)
+    agents_dir = nib_dir / "agents"
+    if not agents_dir.is_dir():
+        return f"nib watch: no agents in {nib_dir}"
+
+    counts: dict[str, int] = {}
+    total_cost = 0.0
+    rows: list[tuple[str, str, int, str, float, str, str]] = []
+
+    for d in sorted(p for p in agents_dir.iterdir() if p.is_dir()):
+        meta = read_json(d / "meta.json", {})
+        status = str(meta.get("status") or "new")
+        pid = int(meta.get("pid") or 0)
+        if status == "running" and not pid_alive(pid):
+            status = "dead"
+        counts[status] = counts.get(status, 0) + 1
+        turn = int(meta.get("turn") or 0)
+        ctx = int(meta.get("ctx") or 0)
+        pct = f"{(100.0 * ctx / default_cw):.0f}%" if default_cw > 0 else "-"
+        ctx_str = f"{ctx // 1000}k({pct})" if ctx >= 1000 else f"{ctx}({pct})"
+        cost = float(meta.get("cost_usd") or 0.0)
+        total_cost += cost
+        elapsed = fmt_elapsed(float(meta.get("elapsed_s") or 0.0))
+        last = latest_event(d / "events.jsonl")
+        rows.append((d.name, status, turn, ctx_str, cost, elapsed, last))
+
+    summary = " ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+    ts = time.strftime("%H:%M:%S")
+    out = [f"nib watch [{ts}] {summary} | total=${total_cost:.4f} | root={root}"]
+    out.append(f"{'NAME':<14} {'STATUS':<8} {'TURN':>4} {'CTX':>11} {'COST':>9} {'TIME':>7}  LATEST")
+    for name, status, turn, ctx_str, cost, elapsed, last in rows:
+        out.append(f"{name:<14} {status:<8} {turn:>4} {ctx_str:>11} ${cost:>8.4f} {elapsed:>7}  {last}")
+    return "\n".join(out)
+
+
+def main() -> int:
+    invoked_as_ls = pathlib.Path(sys.argv[0]).name == "ls"
+    ap = argparse.ArgumentParser(description="Live swarm monitor for nib (.nib/agents/)")
+    ap.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    ap.add_argument("-f", "--follow", action="store_true", help="Watch continuously (default unless invoked as ls)")
+    ap.add_argument("-i", "--interval", type=float, default=1.0, help="Refresh interval in seconds (default 1.0)")
+    ap.add_argument("-r", "--root", help="Project root containing .nib/")
+    args, _ = ap.parse_known_args()
+
+    once = args.once or (invoked_as_ls and not args.follow)
+    root = find_root(args.root)
+    if once:
+        print(render(root))
+        return 0
+
+    is_tty = sys.stdout.isatty()
+    try:
+        while True:
+            frame = render(root)
+            if is_tty:
+                sys.stdout.write("\033[2J\033[H" + frame + "\n")
+            else:
+                sys.stdout.write(frame + "\n---\n")
+            sys.stdout.flush()
+            time.sleep(max(0.1, args.interval))
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
