@@ -282,8 +282,12 @@ fn load_config_with(root: &Path, home: Option<&Path>, overrides: &[(String, Stri
     c
 }
 
+fn home_dir() -> Option<PathBuf> {
+    env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok().map(PathBuf::from)
+}
+
 fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
-    let home = env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok().map(PathBuf::from);
+    let home = home_dir();
     load_config_with(root, home.as_deref(), overrides, &env_nonempty)
 }
 
@@ -990,9 +994,9 @@ const SCAFFOLD: &[(&str, &str)] = &[
 /// shadow home skills of the same name.
 fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf)> {
     let mut out: Vec<(String, String, PathBuf)> = vec![];
-    let mut dirs = vec![root.join(".nib/skills")];
+    let mut dirs = vec![root.join(".nib").join("skills")];
     if let Some(h) = home {
-        dirs.push(h.join(".config/nib/skills"));
+        dirs.push(h.join(".config").join("nib").join("skills"));
     }
     for d in dirs {
         let mut found = vec![];
@@ -1164,7 +1168,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
             first.push_str("\n\n");
         }
         if cfg["skills"].as_str() != Some("off") {
-            let home = env::var("HOME").ok().map(PathBuf::from);
+            let home = home_dir();
             first.push_str(&skills_block(&find_skills(root, home.as_deref())));
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
@@ -1301,7 +1305,7 @@ fn main() {
             0
         }
         Some("skills") => {
-            let home = env::var("HOME").ok().map(PathBuf::from);
+            let home = home_dir();
             for (n, d, p) in find_skills(&root, home.as_deref()) {
                 println!("{n}\t{d}\t{}", p.display());
             }
@@ -1567,7 +1571,7 @@ mod tests {
         assert_eq!(sk[1].1, "Run the test before claiming.");
         let block = skills_block(&sk);
         assert!(block.contains("- prove: Run the test before claiming. ("));
-        assert!(block.contains(".nib/skills/prove/SKILL.md"));
+        assert!(block.replace('\\', "/").contains(".nib/skills/prove/SKILL.md"));
         assert_eq!(skills_block(&[]), "");
     }
 
