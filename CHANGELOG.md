@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- **Interactive SSE reasoning progress:** `ThinkingIndicator` now surfaces live elapsed time and character counts for `delta.reasoning_content` / `delta.reasoning` (OpenAI SSE) and `thinking` / `thinking_delta` (Anthropic SSE) without leaking reasoning traces into visible transcript content.
+- **Documentation refresh:** updated `docs/walkthrough.html` to `v0.2.6` metrics, Windows Job Object timeout coverage, interactive SSE streaming, and standalone `/goal` documentation.
+
 ## v0.2.6
 
 - **`nib init` workspace isolation:** `nib init` now targets the current working directory unless `NIB_ROOT` is set, preventing ancestor `.nib/` directories from hijacking initialization in nested folders or temp containers.
