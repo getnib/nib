@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Inside nib: 1,049 lines of Rust for a minimal agent loop</title>
-  <meta name="description" content="Notes on nib v0.2.1: dual OpenAI/Anthropic wire translation in ureq, process-group SIGKILL timeouts, atomic transcript.json reloading (-91.0% payload in mock trace), and .nib/bin/ POSIX hooks.">
-  <meta property="og:title" content="Inside nib: 1,049 lines of Rust for a minimal agent loop">
-  <meta property="og:description" content="1 Rust file, 3 direct crates (serde_json, ureq, libc), 2.26 MB stripped binary, 2.57 ms cold start, and self-editable .nib/bin/ hooks.">
+  <title>Inside nib: 1 Rust file, 3 crates — Architecture Walkthrough</title>
+  <meta name="description" content="Notes on nib v0.2.6: dual OpenAI/Anthropic wire + SSE streaming in ureq, Unix process-group &amp; Windows Job Object timeouts, atomic transcript.json reloading, .nib/bin/ hooks, and standalone /goal.">
+  <meta property="og:title" content="Inside nib: 1 Rust file, 3 crates">
+  <meta property="og:description" content="1 Rust file (3,121 core LOC in v0.2.6), 3 direct crates (serde_json, ureq, libc), 2.43 MB stripped binary, 2.08 ms cold start, cross-platform Linux/macOS/Windows.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://getnib.github.io/nib/walkthrough.html">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -103,28 +103,28 @@
       </nav>
     </header>
 
-    <div class="badge mono">Architecture Notes · main (v0.2.1+)</div>
-    <h1>Inside <span class="accent">nib</span>: ~1,100 lines of Rust</h1>
+    <div class="badge mono">Architecture Notes · v0.2.6 (main)</div>
+    <h1>Inside <span class="accent">nib</span>: 1 Rust file, 3 crates</h1>
     <p class="lead">
       <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in one
-      Rust source file (<code>src/main.rs</code>, 1,049 core LOC in <code>v0.2.1</code>, 1,096 core LOC on
-      <code>main</code>) and three direct crates (<code>serde_json</code>, <code>ureq</code>, <code>libc</code>). The
-      binary gives the model one <code>bash</code> tool, keeps the live conversation in <code>transcript.json</code> on
-      disk, and delegates multi-agent commands to POSIX scripts in <code>.nib/bin/</code>. The trade-off is explicit:
-      blocking HTTP calls (one request in flight per agent process) and Unix-only process control via <code>libc</code>.
+      Rust source file (<code>src/main.rs</code>, <code>3,121</code> core LOC in <code>v0.2.6</code>) and three
+      direct crates (<code>serde_json</code>, <code>ureq</code>, plus <code>libc</code> on Unix). The binary gives the
+      model one <code>bash</code> tool, keeps the live conversation in <code>transcript.json</code> on disk, delegates
+      multi-agent commands to editable scripts in <code>.nib/bin/</code>, and runs natively across Linux, macOS, and
+      Windows using blocking HTTP (one request in flight per agent process) and native OS process-tree isolation.
     </p>
 
     <div class="stats">
-      <div class="stat"><div class="stat-num mono">1,096 LOC</div><div class="stat-lbl">core Rust on main (1,049 in v0.2.1)</div></div>
-      <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
-      <div class="stat"><div class="stat-num mono">2.27 MB</div><div class="stat-lbl">LTO + strip release binary</div></div>
-      <div class="stat"><div class="stat-num mono">1.89 ms</div><div class="stat-lbl">median cold start (2.39 MB RSS)</div></div>
-      <div class="stat"><div class="stat-num mono">-91.0%</div><div class="stat-lbl">Turn 4 bytes in $0 mock trace</div></div>
+      <div class="stat"><div class="stat-num mono">3,121 LOC</div><div class="stat-lbl">core Rust in v0.2.6 (1 file)</div></div>
+      <div class="stat"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc (Unix)</div></div>
+      <div class="stat"><div class="stat-num mono">2.43 MB</div><div class="stat-lbl">LTO + strip release binary (v0.2.6)</div></div>
+      <div class="stat"><div class="stat-num mono">2.08 ms</div><div class="stat-lbl">median cold start (2.62 MB RSS)</div></div>
+      <div class="stat"><div class="stat-num mono">-90.0%</div><div class="stat-lbl">Turn 4 bytes on v0.2.6 (-91.0% in v0.2.1 trace)</div></div>
     </div>
 
     <article>
       <section>
-        <h2>1. Blocking HTTP and dual-wire translation <span class="loc mono">src/main.rs:202-372</span></h2>
+        <h2>1. Blocking HTTP and dual-wire translation <span class="loc mono">src/main.rs:472-659</span></h2>
         <p>
           An agent turn makes one model request, runs shell commands locally, and repeats, so an async runtime adds
           dependencies without speeding up the loop. <code>nib</code> uses blocking <code>ureq</code> (<code>v2</code>
@@ -157,43 +157,44 @@
       </section>
 
       <section>
-        <h2>2. Process-group timeouts and background commands <span class="loc mono">src/main.rs:470-532</span></h2>
+        <h2>2. Process-group &amp; Windows Job Object timeouts <span class="loc mono">src/main.rs:60-143, 708-759, 1189-1305</span></h2>
         <p>
-          Subprocesses are spawned via <code>std::os::unix::process::CommandExt</code> with <code>.process_group(0)</code>,
-          giving each command and its children a fresh process group ID equal to <code>child.id()</code>. Because
-          <code>libc</code> process groups are Unix-specific, native Windows job objects remain open work (tracked in
-          <a class="ext" href="https://github.com/getnib/nib/issues/2">issue #2</a>).
+          On Unix, subprocesses spawn via <code>std::os::unix::process::CommandExt</code> with <code>.process_group(0)</code>,
+          giving each command and its children a fresh process group ID equal to <code>child.id()</code>. On Windows,
+          <code>mod win</code> calls <code>kernel32</code> directly via raw FFI (zero extra crates) with
+          <code>CREATE_NEW_PROCESS_GROUP</code>, <code>CreateJobObjectW</code>, and <code>AssignProcessToJobObject</code>
+          so child trees are killed cleanly via <code>TerminateJobObject</code>.
         </p>
         <p>
-          Foreground commands poll <code>child.try_wait()</code> with sleep intervals doubling from <code>2 ms</code> to
-          <code>50 ms</code> until <code>deadline</code>. When a command times out, <code>nib</code> kills the negative PID
-          so subshells and child pipelines terminate together:
+          <code>wait_with_timeout_poll</code> polls <code>child.try_wait()</code> with sleep intervals doubling from
+          <code>2 ms</code> to <code>50 ms</code> until <code>deadline</code>, streaming output previews on interactive
+          ticks and checking <code>Ctrl+C</code> cancellation. When a command times out or is interrupted, the entire
+          process tree terminates together:
         </p>
-        <pre class="mono">let deadline = Instant::now() + Duration::from_secs(t);
-let mut nap = 2u64;
-let status = loop {
-    match child.try_wait() {
-        Ok(Some(st)) =&gt; break Some(st),
-        Ok(None) =&gt; {}
-        Err(_) =&gt; break None,
+        <pre class="mono">let kill_child = |child: &amp;mut process::Child| {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
     }
-    if Instant::now() &gt;= deadline {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-        let _ = child.wait();
-        break None;
+    #[cfg(windows)]
+    {
+        if let Some(ref j) = job {
+            win::kill_job(j);
+        } else {
+            let _ = child.kill();
+        }
     }
-    thread::sleep(Duration::from_millis(nap));
-    nap = (nap * 2).min(50);
+    let _ = child.wait();
 };</pre>
         <p>
           Passing <code>background=true</code> detaches a reaper thread calling <code>child.wait()</code> and returns the
           PID and log file path immediately. Outputs larger than <code>output_max_chars</code> (default <code>20,000</code>)
-          are middle-truncated in the tool result while the full bytes stay in <code>.nib/agents/&lt;name&gt;/out/</code>.
+          are middle-truncated in the tool result while full bytes remain in <code>.nib/agents/&lt;name&gt;/out/</code>.
         </p>
       </section>
 
       <section>
-        <h2>3. Atomic writes and self-editable transcripts <span class="loc mono">src/main.rs:64-69, 225-250, 416-434, 740-746</span></h2>
+        <h2>3. Atomic writes and self-editable transcripts <span class="loc mono">src/main.rs:247-252, 486-516, 1118-1134, 1827-1839</span></h2>
         <p>
           <code>nib</code> exposes the conversation array at <code>.nib/agents/&lt;name&gt;/transcript.json</code>.
           <code>write_atomic</code> writes to a per-PID temp file and calls <code>fs::rename</code> so peer readers never
@@ -209,26 +210,28 @@ let status = loop {
           <code>Agent::reload_if_edited</code> compares disk contents against <code>self.last_written</code> before every
           model call and right after tool execution. If valid non-empty JSON is present, <code>nib</code> logs
           <code>transcript_edited</code> and swaps <code>self.msgs</code>. Before every model request,
-          <code>repair_pairs</code> also closes any interrupted <code>tool_calls</code> IDs and drops orphaned
-          <code>tool</code> results so providers do not reject resumed histories. After tool calls run, lines 741-746
-          verify whether the edited tail still contains the active <code>tool_calls</code> IDs before pushing tool
-          responses.
+          <code>repair_pairs</code> closes any interrupted <code>tool_calls</code> IDs, strips empty
+          <code>tool_calls</code> arrays, and drops orphaned <code>tool</code> results so providers do not reject resumed
+          histories. After tool calls run (lines 1827–1839), <code>Agent::run</code> checks whether the edited tail still
+          contains the active <code>tool_calls</code> IDs before pushing tool responses.
         </p>
         <div class="callout">
           <strong>Local verification ($0 mock server, not a live LLM run):</strong>
           <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> triggers
-          <code>transcript_edited</code> (<code>7 -&gt; 3</code> messages) on Turn 3, shrinking Turn 4 HTTP request bytes
-          by <strong>91.0%</strong> (<code>25,230 -&gt; 2,277 B</code>) before all 5 SemVer unit tests pass. See every HTTP
-          request and edit in the <a class="ext" href="./trace.html">Trace Viewer</a>.
+          <code>transcript_edited</code> (<code>7 -&gt; 3</code> messages) on Turn 3, cutting Turn 4 HTTP request bytes by
+          <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>v0.2.6</code>) before all 5 SemVer unit tests
+          pass. Inspect the recorded <code>v0.2.1</code> capture (<code>-91.0%</code>, <code>25,230 -&gt; 2,277 B</code>)
+          request-by-request in the <a class="ext" href="./trace.html">Trace Viewer</a>.
         </div>
       </section>
 
       <section>
-        <h2>4. Overridable <code>.nib/bin/</code> scripts and atomic inbox <span class="loc mono">src/main.rs:785-839, 880-899, 980-1095</span></h2>
+        <h2>4. Overridable <code>.nib/bin/</code> scripts and atomic inbox <span class="loc mono">src/main.rs:1137-1156, 1995-2004, 2586-2639, 3071-3176</span></h2>
         <p>
           <code>nib init</code> creates five executable POSIX scripts in <code>.nib/bin/</code> (<code>run</code>,
           <code>msg</code>, <code>ls</code>, <code>tail</code>, <code>stop</code>) that call <code>$NIB_BIN _run</code>,
-          <code>_ls</code>, and so on. Underscore commands always dispatch straight to Rust so wrapper scripts never recurse:
+          <code>_ls</code>, and so on (with <code>.exe</code>/<code>.cmd</code>/<code>.bat</code> override lookup on
+          Windows). Underscore commands always dispatch straight to Rust so wrapper scripts never recurse:
         </p>
         <pre class="mono">Some("_run") =&gt; cmd_run(&amp;root, &amp;args[1..]),
 ...
@@ -239,41 +242,67 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
         <p>
           Rewriting <code>.nib/bin/run</code> adds git worktree isolation, Docker wrappers, or spawn logging at runtime
           without rebuilding Rust (see <a class="ext" href="https://github.com/getnib/nib/tree/main/recipes">recipes/</a>).
-          Detached spawns (<code>nib run -d</code>) call <code>libc::setsid()</code> in <code>pre_exec</code>, and
-          <code>nib msg</code> drops <code>&lt;stem&gt;.tmp</code> files renamed to <code>.msg</code> into the peer's
-          <code>inbox/</code> directory, which <code>Agent::drain_inbox</code> drains before the next turn.
+          Detached spawns (<code>nib run -d</code>) call <code>libc::setsid()</code> on Unix or spawn with
+          <code>DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP</code> on Windows, and <code>nib msg</code> drops
+          <code>&lt;stem&gt;.tmp</code> files renamed to <code>.msg</code> into the peer's <code>inbox/</code>
+          directory, which <code>Agent::drain_inbox</code> drains before the next turn.
         </p>
       </section>
 
       <section>
-        <h2>5. Retry and truncation guards in the loop <span class="loc mono">src/main.rs:534-705</span></h2>
+        <h2>5. Retry, textual tool-call, and truncation guards <span class="loc mono">src/main.rs:1467-1848</span></h2>
         <p>
-          <code>call_model</code> separates HTTP <code>429</code> backoff (<code>30s</code> doubling up to <code>300s</code>,
-          10 tries) from transient <code>5xx</code> or network retries (<code>2s</code> doubling, 4 tries). Inside
-          <code>Agent::run</code>, three edge cases keep open-weight and reasoning models from stalling:
+          <code>call_model</code> separates HTTP <code>429</code> backoff (honoring <code>Retry-After</code> or
+          <code>30s</code> doubling up to <code>300s</code>, 10 tries) from transient <code>5xx</code> or network retries
+          (<code>2s</code> doubling, 4 tries). Inside <code>Agent::run</code>, four edge cases keep open-weight and
+          reasoning models from stalling:
         </p>
         <p>
           1. Textual tool calls (<code>&lt;function=</code> or <code>tool_call&gt;</code>) are parsed via <code>text_call</code>
           and run as <code>bash</code>, or rejected with a short prompt telling the model nothing ran.<br>
           2. Responses cut off at <code>finish_reason == "length"</code> with zero tool calls log a <code>truncated</code>
           event and send a concise continuation message instead of exiting early.<br>
-          3. Empty replies (no text, no tool calls) are popped and retried up to 6 times.
+          3. Empty replies (no text, no tool calls) are popped and retried up to 6 times.<br>
+          4. Repeating the exact same shell command 4+ times appends a loop-break nudge to the tool result.
+        </p>
+      </section>
+
+      <section>
+        <h2>6. Interactive SSE streaming, reasoning feedback, and <code>/goal</code> <span class="loc mono">src/main.rs:773-1032, 1430-1615, 2416-2497, 2863-2970</span></h2>
+        <p>
+          Running <code>nib</code> in a TTY (or <code>nib -i</code>) launches <code>run_interactive_loop</code> with
+          live OpenAI &amp; Anthropic SSE streaming (<code>parse_openai_sse</code>, <code>parse_anthropic_sse</code>),
+          compact shell output previews, <code>/help</code>, <code>/skills</code>, <code>/diff</code>, <code>/compact</code>,
+          <code>/cost</code>, <code>/model</code>, <code>!shell</code> escapes, and <code>Ctrl+C</code> interruption that
+          cancels the active turn cleanly without exiting the REPL. During reasoning models' pre-output thinking phases
+          (<code>delta.reasoning_content</code>, <code>delta.reasoning</code>, or Anthropic <code>thinking_delta</code>),
+          <code>ThinkingIndicator</code> shows elapsed seconds and character progress without writing internal thoughts
+          into <code>transcript.json</code>.
+        </p>
+        <p>
+          For unattended multi-pass objectives, <code>nib goal</code> (and REPL <code>/goal</code>) persists state in
+          <code>.nib/agents/&lt;name&gt;/goal.json</code> (<code>objective</code>, <code>status</code>,
+          <code>tokenBudget</code>, <code>tokensUsed</code>, <code>timeUsedSeconds</code>, <code>continuations</code>)
+          and re-enters <code>Agent::run</code> until the model emits <code>&lt;!-- GOAL_COMPLETE --&gt;</code>, hits
+          <code>--max-tokens</code>, or pauses cleanly on <code>Ctrl+C</code>.
         </p>
       </section>
 
       <section>
         <h2>Reproduce locally ($0, zero API keys)</h2>
         <pre class="mono">git clone https://github.com/getnib/nib &amp;&amp; cd nib
-cargo build --release &amp;&amp; cargo test
+cargo build --release --locked &amp;&amp; cargo test --locked
 ./bench/footprint.sh
 ./bench/compare.sh
 NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py
-NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py</pre>
+NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py
+python3 bench/compaction.py</pre>
         <p>
           Release builds enable LTO, single codegen unit, symbol stripping, and <code>panic = "abort"</code> in
-          <code>Cargo.toml</code>, yielding a ~<code>2.27 MB</code> Linux <code>x86_64</code> binary with a median
-          cold start near <code>1.9 ms</code> (vs <code>33.39 ms</code> for <code>python3 -c ''</code> and
-          <code>50.69 ms</code> for <code>node -e ''</code> via <code>./bench/compare.sh</code>).
+          <code>Cargo.toml</code>, yielding a <code>2.43 MB</code> Linux <code>x86_64</code> binary in <code>v0.2.6</code>
+          with a median cold start of <code>2.08 ms</code> via <code>./bench/footprint.sh</code> (and <code>2.02 ms</code> vs
+          <code>36.54 ms</code> for <code>python3 -c ''</code> and <code>57.62 ms</code> for <code>node -e ''</code> via
+          <code>./bench/compare.sh</code>).
         </p>
       </section>
     </article>

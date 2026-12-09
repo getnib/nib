@@ -774,6 +774,7 @@ fn parse_openai_sse<R: BufRead>(
     mut reader: R,
     cancelled: &dyn Fn() -> bool,
     mut on_text: impl FnMut(&str),
+    mut on_thinking: impl FnMut(&str),
 ) -> Result<(Value, bool), String> {
     let mut content = String::new();
     let mut finish = String::new();
@@ -825,6 +826,13 @@ fn parse_openai_sse<R: BufRead>(
                 finish = fr.to_string();
             }
             let d = &c0["delta"];
+            if let Some(r) = d["reasoning_content"]
+                .as_str()
+                .or_else(|| d["reasoning"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                on_thinking(r);
+            }
             if let Some(t) = d["content"].as_str().filter(|s| !s.is_empty()) {
                 on_text(t);
                 content.push_str(t);
@@ -876,6 +884,7 @@ fn parse_anthropic_sse<R: BufRead>(
     mut reader: R,
     cancelled: &dyn Fn() -> bool,
     mut on_text: impl FnMut(&str),
+    mut on_thinking: impl FnMut(&str),
 ) -> Result<(Value, bool), String> {
     let mut text = String::new();
     let mut blocks: Vec<(String, String, String, String)> = vec![];
@@ -942,6 +951,11 @@ fn parse_anthropic_sse<R: BufRead>(
                         cb["name"].as_str().unwrap_or("").to_string(),
                         init,
                     );
+                } else if bt == "thinking" {
+                    blocks[idx].0 = bt;
+                    if let Some(t) = cb["thinking"].as_str().filter(|s| !s.is_empty()) {
+                        on_thinking(t);
+                    }
                 } else if bt == "text" {
                     blocks[idx].0 = bt;
                     if let Some(t) = cb["text"].as_str().filter(|s| !s.is_empty()) {
@@ -954,6 +968,11 @@ fn parse_anthropic_sse<R: BufRead>(
                 let idx = v["index"].as_u64().unwrap_or(0) as usize;
                 let d = &v["delta"];
                 match d["type"].as_str().unwrap_or("") {
+                    "thinking_delta" => {
+                        if let Some(t) = d["thinking"].as_str().filter(|s| !s.is_empty()) {
+                            on_thinking(t);
+                        }
+                    }
                     "text_delta" => {
                         if let Some(t) = d["text"].as_str().filter(|s| !s.is_empty()) {
                             on_text(t);
@@ -1408,20 +1427,47 @@ impl Agent {
                 self.event("elided", json!({"outputs": n, "ctx": self.ctx}));
             }
         }
-        struct ThinkingIndicator(bool);
+        struct ThinkingIndicator {
+            active: std::cell::Cell<bool>,
+            reasoning_chars: std::cell::Cell<usize>,
+            started: Instant,
+            last_draw: std::cell::Cell<Option<Instant>>,
+        }
         impl ThinkingIndicator {
             fn show(active: bool) -> Self {
                 if active {
                     print!("\r\x1b[2m· thinking...\x1b[0m");
                     let _ = io::stdout().flush();
                 }
-                Self(active)
+                Self {
+                    active: std::cell::Cell::new(active),
+                    reasoning_chars: std::cell::Cell::new(0),
+                    started: Instant::now(),
+                    last_draw: std::cell::Cell::new(None),
+                }
             }
-            fn clear(&mut self) {
-                if self.0 {
+            fn pulse_thinking(&self, chunk: &str) {
+                if !self.active.get() {
+                    return;
+                }
+                let chars = self.reasoning_chars.get() + chunk.chars().count();
+                self.reasoning_chars.set(chars);
+                let should_draw = match self.last_draw.get() {
+                    None => true,
+                    Some(prev) => prev.elapsed() >= Duration::from_millis(100),
+                };
+                if should_draw {
+                    let secs = self.started.elapsed().as_secs_f64();
+                    print!("\r\x1b[2K\x1b[2m· thinking ({secs:.1}s, {chars} chars)...\x1b[0m");
+                    let _ = io::stdout().flush();
+                    self.last_draw.set(Some(Instant::now()));
+                }
+            }
+            fn clear(&self) {
+                if self.active.get() {
                     print!("\r\x1b[2K");
                     let _ = io::stdout().flush();
-                    self.0 = false;
+                    self.active.set(false);
                 }
             }
         }
@@ -1526,23 +1572,33 @@ impl Agent {
                         let reader = BufReader::new(r.into_reader());
                         let is_anthropic_sse = is_anthropic;
                         let parsed = if is_anthropic_sse {
-                            parse_anthropic_sse(reader, &is_canc, |chunk| {
-                                if interactive {
-                                    indicator.clear();
-                                    print!("{chunk}");
-                                    let _ = io::stdout().flush();
-                                    streamed = true;
-                                }
-                            })
+                            parse_anthropic_sse(
+                                reader,
+                                &is_canc,
+                                |chunk| {
+                                    if interactive {
+                                        indicator.clear();
+                                        print!("{chunk}");
+                                        let _ = io::stdout().flush();
+                                        streamed = true;
+                                    }
+                                },
+                                |chunk| indicator.pulse_thinking(chunk),
+                            )
                         } else {
-                            parse_openai_sse(reader, &is_canc, |chunk| {
-                                if interactive {
-                                    indicator.clear();
-                                    print!("{chunk}");
-                                    let _ = io::stdout().flush();
-                                    streamed = true;
-                                }
-                            })
+                            parse_openai_sse(
+                                reader,
+                                &is_canc,
+                                |chunk| {
+                                    if interactive {
+                                        indicator.clear();
+                                        print!("{chunk}");
+                                        let _ = io::stdout().flush();
+                                        streamed = true;
+                                    }
+                                },
+                                |chunk| indicator.pulse_thinking(chunk),
+                            )
                         };
                         match parsed {
                             Ok((_, true)) => return Err("interrupted by user".into()),
@@ -3778,7 +3834,7 @@ print(json.dumps(out))
             "data: [DONE]\n\n"
         );
         let mut streamed = String::new();
-        let (resp, cancelled) = parse_openai_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t)).unwrap();
+        let (resp, cancelled) = parse_openai_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t), |_| {}).unwrap();
         assert!(!cancelled);
         assert_eq!(streamed, "Hello ");
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
@@ -3801,7 +3857,7 @@ print(json.dumps(out))
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
         let mut streamed = String::new();
-        let (resp, cancelled) = parse_anthropic_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t)).unwrap();
+        let (resp, cancelled) = parse_anthropic_sse(io::Cursor::new(sse.as_bytes()), &|| false, |t| streamed.push_str(t), |_| {}).unwrap();
         assert!(!cancelled);
         assert_eq!(streamed, "Check ");
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
@@ -3810,6 +3866,58 @@ print(json.dumps(out))
         assert_eq!(resp["usage"]["prompt_tokens"], 95);
         assert_eq!(resp["usage"]["completion_tokens"], 15);
         assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 80);
+    }
+
+    #[test]
+    fn test_sse_streaming_reasoning_and_thinking_deltas() {
+        let oa_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan step 1; \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 2\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"id\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (mut oa_text, mut oa_think) = (String::new(), String::new());
+        let (oa_resp, oa_canc) = parse_openai_sse(
+            io::Cursor::new(oa_sse.as_bytes()),
+            &|| false,
+            |t| oa_text.push_str(t),
+            |r| oa_think.push_str(r),
+        )
+        .unwrap();
+        assert!(!oa_canc);
+        assert_eq!(oa_think, "plan step 1; step 2");
+        assert_eq!(oa_text, "Done");
+        assert_eq!(oa_resp["choices"][0]["message"]["content"], "Done");
+        assert_eq!(oa_resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"id\"}");
+
+        let ant_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"first \"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_r1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"date\\\"}\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (mut ant_text, mut ant_think) = (String::new(), String::new());
+        let (ant_resp, ant_canc) = parse_anthropic_sse(
+            io::Cursor::new(ant_sse.as_bytes()),
+            &|| false,
+            |t| ant_text.push_str(t),
+            |r| ant_think.push_str(r),
+        )
+        .unwrap();
+        assert!(!ant_canc);
+        assert_eq!(ant_think, "first second");
+        assert_eq!(ant_text, "Answer");
+        assert_eq!(ant_resp["choices"][0]["message"]["content"], "Answer");
+        assert_eq!(ant_resp["choices"][0]["message"]["tool_calls"][0]["id"], "tu_r1");
+        assert_eq!(ant_resp["usage"]["prompt_tokens"], 35);
+        assert_eq!(ant_resp["usage"]["completion_tokens"], 9);
     }
 
     #[test]
