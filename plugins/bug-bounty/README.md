@@ -6,7 +6,7 @@ Swarm-driven vulnerability research and proof-gated bug bounty reporting for [`n
 
 ## Install
 
-Into the current project's `.nib/skills/` (installs the 6 swarm/hunting skills below plus the 5 core proof-gate skills from [`../../skills/`](../../skills/)):
+Into the current project's `.nib/skills/` (installs the 7 swarm/hunting skills below plus the 5 core proof-gate skills from [`../../skills/`](../../skills/)):
 
 ```sh
 ./plugins/bug-bounty/install.sh
@@ -36,6 +36,7 @@ nib skills
 | [`investigate-source-slice`](skills/investigate-source-slice/SKILL.md) | Worker | Trace one `input -> caller -> guard -> effect -> impact` chain with exact file:line citations |
 | [`adversarial-challenge`](skills/adversarial-challenge/SKILL.md) | Refuter | Attack reachability, preconditions, config defaults, and existing mitigations before writing a PoC |
 | [`write-bounty-report`](skills/write-bounty-report/SKILL.md) | Reporter | Write a clean advisory only after every proof, caller, history, and log gate passes |
+| [`bounty-packet-and-demo-video`](skills/bounty-packet-and-demo-video/SKILL.md) | Packet | Build submit-ready packets, clear live terminal demo videos, individual clean PoC files, and ToS/leak checks |
 
 ### Proof & Verification Gates (`skills/`, installed automatically)
 

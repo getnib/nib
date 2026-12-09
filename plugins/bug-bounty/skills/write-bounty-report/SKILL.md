@@ -11,3 +11,4 @@ Never draft or submit a report until the finding passes `check-design-history`, 
 3. **Root Cause:** Cite the exact vulnerable `file:line` spans and trace `untrusted input -> missing/broken guard -> effect`.
 4. **Reproducible PoC & Control:** Include the exact failing command/test against the unmodified real code and its quoted raw output, alongside the honest-input control run showing normal behaviour. Zero mocks, zero skipped assertions.
 5. **Remediation:** Provide the minimal concrete fix and re-run the failing test against it to confirm remediation without breaking honest behavior.
+6. **Submission Packet & Live Demo Video:** Use `bounty-packet-and-demo-video` to instrument plain-English runtime PoC output, record and verify a live terminal demo video, prepare individual clean PoC files (no zip/tar bundles), and run scope/ToS/leak checks before filing.
