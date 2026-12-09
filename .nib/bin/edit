@@ -1,0 +1,3 @@
+#!/bin/sh
+# nib scaffold: atomically inspect or edit an agent's transcript under lock.
+exec "$NIB_BIN" _edit "$@"
