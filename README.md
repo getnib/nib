@@ -8,8 +8,9 @@
 <p align="center">
   <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
   <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
-  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C096%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-1%2C294%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
   <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.27%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-94A3B8?style=for-the-badge&labelColor=0B0E14">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
 
@@ -31,7 +32,7 @@
 
 [FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
 
-**`nib` delivers the core thesis in 1 Rust file (`1,096` lines of implementation, `3` crates, `2.27 MB` binary, `2.30 ms` cold start), and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.
+**`nib` delivers the core thesis in 1 Rust file (`1,294` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.27 MB` binary, `1.95 ms` cold start), and adds native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
   <img src="assets/demo.gif" alt="nib rewriting .nib/bin/run, detaching peers, compacting transcript.json by 91%, and finishing with a live cost meter" width="880">
@@ -39,28 +40,29 @@
 
 ## Why `nib`?
 
-| | `nib` (`v0.2.2`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.3`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
 | --- | --- | --- | --- |
-| **Source footprint** | **1 Rust file** (`1,096` core LOC) | 329 files (`Python` + desktop + web) | 50–500+ files |
-| **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, `libc`) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
-| **Binary / Cold start** | **`2.27 MB` · `2.30 ms` · `2.47 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
-| **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10–30 rigid built-in tools |
-| **Context compaction** | **Model edits `transcript.json` directly** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
+| **Source footprint** | **1 Rust file** (`1,294` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
+| **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
+| **Binary / Cold start** | **`2.27 MB` · `1.95 ms` · `2.65 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Platforms** | **Linux, macOS, Windows** (native process trees) | Unix-first Python runtime | Node / Python runtime |
+| **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10-30 rigid built-in tools |
+| **Context compaction** | **Model edits `transcript.json` + 75% auto-elide** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
 | **Multi-agent swarms** | **Native + self-editable `.nib/bin/`** | Single agent loop | Hardcoded orchestrator |
 | **Anthropic + OpenAI wire** | **Zero-SDK built-in** | Official `anthropic` SDK + OpenAI | Separate provider SDKs |
 
 <sub>`nib` metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
 
-## Reproducible Benchmarks (`v0.2.2`)
+## Reproducible Benchmarks (`v0.2.3`)
 
 Every claim in this repo can be verified locally in seconds with **zero API key** (`$0`):
 
-| Check | Command | Verified Result (`nib 0.2.2`) |
+| Check | Command | Verified Result (`nib 0.2.3`) |
 | --- | --- | --- |
-| **Footprint & cold start** | `./bench/footprint.sh` | `1,096` core LOC · `3` crates · `2.27 MB` binary · `2.30 ms` cold start · `2.47 MB` RSS |
-| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.94 ms` (`2.33 MB` RSS) vs `/bin/sh` `1.93 ms` (`1.70 MB`), `python3` `33.39 ms` (`9.99 MB`), `node` `50.69 ms` (`42.62 MB`) |
-| **Self-compacting `transcript.json`** | `NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
-| **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN=./target/release/nib python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
+| **Footprint & cold start** | `./bench/footprint.sh` | `1,294` core LOC · `3` crates · `2.27 MB` binary · `1.95 ms` cold start · `2.65 MB` RSS |
+| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.84 ms` (`2.77 MB` RSS) vs `/bin/sh` `1.41 ms` (`1.70 MB`), `node` `49.32 ms` (`42.27 MB`), `python3` `127.38 ms` (`21.03 MB`) |
+| **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
+| **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 | **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.4%` (`155,776 -> 125,506`), `model-edited` cuts `-72.6%` (`42,646`) |
 
 ---
@@ -74,6 +76,14 @@ curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 ```
 
 Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`).
+
+### Windows (PowerShell, x86_64)
+
+```powershell
+irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex
+```
+
+Verifies `SHA256SUMS.txt`, extracts `nib.exe` to `%LOCALAPPDATA%\Programs\nib\bin`, and adds it to your user `PATH`. Uses `bash` when available or falls back to `cmd /D /S /C` with Job Object timeout cleanup.
 
 ### Homebrew
 
@@ -203,7 +213,7 @@ Browse all patterns in [`recipes/README.md`](recipes/README.md).
 
 ## Examples
 
-- [Inside `nib`: 1,049-LOC Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html) — line-by-line dive into zero-SDK Anthropic/OpenAI translation, `libc` process-group timeouts, atomic `transcript.json` reloading, and `.nib/bin/` dispatch
+- [Inside `nib`: 1-File Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html) — line-by-line dive into zero-SDK Anthropic/OpenAI translation, process-group timeouts, atomic `transcript.json` reloading, and `.nib/bin/` dispatch
 - [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)) — deterministic test-harness run on `nib 0.2.1` (zero API key) cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes) via synchronous `transcript_edited`
 - [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md) — zero-API-key test harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
 - [Self-compacting transcript](examples/self-compacting/README.md) — let the model prune its own `transcript.json`
