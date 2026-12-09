@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.5
+
+- **Standalone `/goal` autonomy (`nib goal` & `/goal`):** persisted state in `.nib/agents/<name>/goal.json` with `status`, `pause`, `resume`, `clear`, `--max-tokens <N>` budget caps (`budgetLimited`), `goal_max_passes` (default `20`), and multi-pass continuation until `<!-- GOAL_COMPLETE -->` or `<!-- GOAL_CANCELLED -->` (with `Ctrl+C` cleanly saving `"paused"`).
+- **CLI & REPL ergonomics:** added `-m`/`--model`, `--fresh`, `-` / `@-` (and piped `nib -p`) stdin goal support, fixed `key=value` override parsing before positional goals, added `-p`/`--print`, `!<cmd>` shell escapes, `\` multiline continuation, interactive session resume banner, and interactive retry-backoff notices.
+- **Default `bash` timeout visibility & config precedence:** surfaced default `timeout_s` (`120s`, max `3600s`) in both the system prompt and OpenAI/Anthropic `bash` tool schemas, and fixed `load_config_env` so `NIB_*` environment variables and `~/.config/nib/config.json` are not wiped by empty `.nib/config.json` fields from `nib init`.
+- **Bug-bounty skills & CI reliability:** added `bounty-packet-and-demo-video` plus anti-stub / authentic caller validation rules in `prove-before-claim` and `critical-hunt-fork-poc`, updated `ci.yml` macOS builds to `macos-15-intel` with `Swatinem/rust-cache@v2`, and refreshed `v0.2.5` footprint/benchmark tables.
+
 ## v0.2.4
 
 - **Interactive CLI (`nib` / `nib -i`):** enters a persistent multi-turn REPL in a TTY (or with `-i` / `--interactive`), live-streams assistant text over OpenAI & Anthropic SSE, previews compact `bash` output (`│ ...`), renders a live status bar (`model · turn · ctx · tok · $cost`), handles `Ctrl+C` (`SIGINT` / Windows `SetConsoleCtrlHandler`) to abort the active turn without exiting the session, and supports `/help`, `/skills`, `/ls`, `/diff`, `/compact`, `/cost`, `/model`, `/msg`, `/clear`, and `/exit`. Replaced `assets/demo.gif` & `docs/demo.gif` with a real live interactive CLI capture.
