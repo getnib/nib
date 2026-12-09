@@ -37,7 +37,7 @@
 **`nib` delivers the core thesis in 1 Rust file (`3,121` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.43 MB` binary, `2.08 ms` cold start), and adds interactive terminal streaming, standalone `/goal` continuation loops, and native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
-  <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, running /compact, and updating a live status bar" width="880">
+  <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, and updating a live status bar" width="880">
 </p>
 
 ## Benchmarks
@@ -189,7 +189,7 @@ git diff | nib -p -m gpt-4o  # headless one-shot reading goal from stdin (-)
 - **Live SSE streaming & tool preview:** streams assistant text deltas over both OpenAI Chat Completions and Anthropic Messages (`/v1/messages`), prints each `$ <command>` invocation, and previews up to 12 compact lines (`│ ...`) of `bash` output while saving the full output to `.nib/agents/<name>/out/`.
 - **Bottom status bar & session resume:** shows active model, turn count, context window usage (`ctx X/Y (%)`), input/cached/output tokens, and cumulative USD cost; automatically notices resumed sessions on startup unless `--fresh` is passed.
 - **Ctrl+C turn interrupt:** cancels the active HTTP stream or running `bash` process tree without exiting the REPL so you can inspect `/diff`, adjust the prompt, or keep working.
-- **Slash commands & `/goal` loops:** `/help`, `/goal [status|pause|resume|clear|[--max-tokens N] <goal>]`, `/skills`, `/ls`, `/diff`, `/compact [keep]`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`, plus `!<cmd>` for direct local shell commands without calling the model and trailing `\` for multi-line prompts.
+- **Slash commands & `/goal` loops:** `/help`, `/goal [status|pause|resume|clear|[--max-tokens N] <goal>]`, `/skills`, `/ls`, `/diff`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`, plus `!<cmd>` for direct local shell commands without calling the model and trailing `\` for multi-line prompts.
 - **Headless & swarms unchanged:** `nib "<goal>"`, `nib -p "<goal>"`, `nib -p -` (or piped stdin), `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
 
 ---
