@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
   <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
-  <img alt="Core LOC" src="https://img.shields.io/badge/core-3%2C111%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-3%2C121%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
   <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.43%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-94A3B8?style=for-the-badge&labelColor=0B0E14">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
@@ -34,7 +34,7 @@
 
 [FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
 
-**`nib` delivers the core thesis in 1 Rust file (`3,111` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.43 MB` binary, `2.02 ms` cold start), and adds interactive terminal streaming, standalone `/goal` continuation loops, and native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
+**`nib` delivers the core thesis in 1 Rust file (`3,121` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.43 MB` binary, `2.08 ms` cold start), and adds interactive terminal streaming, standalone `/goal` continuation loops, and native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
   <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, running /compact, and updating a live status bar" width="880">
@@ -52,14 +52,14 @@
 | **Terminal-Bench 4** *(GPT-6-astra)* | **`57.1%`** (`$3.12/task`) | **Codex CLI** `54.6%` (`$5.88/task`) | **`+2.5pp` · `-47%` cost** |
 | **4-Benchmark Suite Mean** | Baseline architecture implemented by `nib` in 1 Rust file | First-party multi-tool scaffolds | **`+5.1pp` avg · `-49%` cost** |
 
-### Verified `nib` Runtime & Compaction Suite (`v0.2.5`)
+### Verified `nib` Runtime & Compaction Suite (`v0.2.6`)
 
-Every harness, startup, compaction, swarm, and CI metric below is measured on `nib v0.2.5` and reproducible locally in seconds with **zero API key** (`$0`):
+Every harness, startup, compaction, swarm, and CI metric below is measured on `nib v0.2.6` and reproducible locally in seconds with **zero API key** (`$0`):
 
-| Check | Command | Verified Result (`nib 0.2.5`) |
+| Check | Command | Verified Result (`nib 0.2.6`) |
 | --- | --- | --- |
-| **Footprint & cold start** | `./bench/footprint.sh` | `3,111` core LOC · `3` crates · `2.43 MB` binary · `2.02 ms` cold start · `2.60 MB` RSS |
-| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.92 ms` (`2.52 MB` RSS) vs `/bin/sh` `1.52 ms` (`1.70 MB`), `python3` `32.11 ms` (`10.02 MB`), `node` `52.68 ms` (`42.58 MB`) |
+| **Footprint & cold start** | `./bench/footprint.sh` | `3,121` core LOC · `3` crates · `2.43 MB` binary · `2.08 ms` cold start · `2.62 MB` RSS |
+| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `2.02 ms` (`2.59 MB` RSS) vs `/bin/sh` `1.63 ms` (`1.77 MB`), `python3` `36.54 ms` (`9.96 MB`), `node` `57.62 ms` (`42.57 MB`) |
 | **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-90.0%` (`25,509 -> 2,556 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 | **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.2%` (`157,914 -> 127,641`), `model-edited` cuts `-71.6%` (`44,777`) |
@@ -69,11 +69,11 @@ Every harness, startup, compaction, swarm, and CI metric below is measured on `n
 
 ## Why `nib`?
 
-| | `nib` (`v0.2.5`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.6`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
 | --- | --- | --- | --- |
-| **Source footprint** | **1 Rust file** (`3,111` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
+| **Source footprint** | **1 Rust file** (`3,121` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
-| **Binary / Cold start** | **`2.43 MB` · `2.02 ms` · `2.60 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Binary / Cold start** | **`2.43 MB` · `2.08 ms` · `2.62 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
 | **Platforms** | **Linux, macOS, Windows** (native process trees) | Unix-first Python runtime | Node / Python runtime |
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10-30 rigid built-in tools |
 | **Context compaction** | **Model edits `transcript.json` + 75% auto-elide** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |

@@ -6,7 +6,7 @@ Swarm-driven vulnerability research and proof-gated bug bounty reporting for [`n
 
 ## Install
 
-Into the current project's `.nib/skills/` (installs the 7 swarm/hunting skills below plus the 5 core proof-gate skills from [`../../skills/`](../../skills/)):
+Into the current project's `.nib/skills/` (installs the 10 bug-bounty/verification skills below plus the 5 core proof-gate skills from [`../../skills/`](../../skills/), `15` skills total):
 
 ```sh
 ./plugins/bug-bounty/install.sh
@@ -37,6 +37,9 @@ nib skills
 | [`adversarial-challenge`](skills/adversarial-challenge/SKILL.md) | Refuter | Attack reachability, preconditions, config defaults, and existing mitigations before writing a PoC |
 | [`write-bounty-report`](skills/write-bounty-report/SKILL.md) | Reporter | Write a clean advisory only after every proof, caller, history, and log gate passes |
 | [`bounty-packet-and-demo-video`](skills/bounty-packet-and-demo-video/SKILL.md) | Packet | Build submit-ready packets, clear live terminal demo videos, individual clean PoC files, and ToS/leak checks |
+| [`differential-fuzz-and-invariants`](skills/differential-fuzz-and-invariants/SKILL.md) | Fuzz | Build stateful invariant and differential tests to uncover multi-step rounding, ordering, and state bugs |
+| [`critical-hunt-fork-poc`](skills/critical-hunt-fork-poc/SKILL.md) | Fork PoC | Verify critical findings on live-state forks against deployed source and real entry points with an honest control |
+| [`patch-and-regression-proof`](skills/patch-and-regression-proof/SKILL.md) | Patch | Prove fixes fail the exploit PoC while keeping honest behavior and full tests green |
 
 ### Proof & Verification Gates (`skills/`, installed automatically)
 

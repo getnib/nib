@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.6
+
+- **`nib init` workspace isolation:** `nib init` now targets the current working directory unless `NIB_ROOT` is set, preventing ancestor `.nib/` directories from hijacking initialization in nested folders or temp containers.
+- **Bug-bounty & security-skills parity:** synced `critical-hunt-fork-poc`, `differential-fuzz-and-invariants`, and `patch-and-regression-proof` into `plugins/bug-bounty/` (`15` skills installed cleanly alongside `skills/`), matching `getnib/security-skills`, and updated `v0.2.6` footprint & benchmark metrics.
+
 ## v0.2.5
 
 - **Standalone `/goal` autonomy (`nib goal` & `/goal`):** persisted state in `.nib/agents/<name>/goal.json` with `status`, `pause`, `resume`, `clear`, `--max-tokens <N>` budget caps (`budgetLimited`), `goal_max_passes` (default `20`), and multi-pass continuation until `<!-- GOAL_COMPLETE -->` or `<!-- GOAL_CANCELLED -->` (with `Ctrl+C` cleanly saving `"paused"`).
