@@ -1439,7 +1439,8 @@ impl Agent {
             if self.cancelled() {
                 return Err("interrupted by user".into());
             }
-            if attempt >= if limited { 10 } else { 4 } {
+            let max_attempts = if limited { 10 } else { 4 };
+            if attempt >= max_attempts {
                 break;
             }
             if attempt > 0 {
@@ -1450,6 +1451,16 @@ impl Agent {
                 } else {
                     2u64.pow(attempt as u32)
                 };
+                if self.interactive {
+                    indicator.clear();
+                    let note = format!("[retry {attempt}/{max_attempts} in {s}s: {}]", truncate(&last, 120));
+                    if self.color {
+                        println!("\x1b[2m{note}\x1b[0m");
+                    } else {
+                        println!("{note}");
+                    }
+                    let _ = io::stdout().flush();
+                }
                 let cancel_flag = self.cancel.clone();
                 let use_global = self.use_global_cancel;
                 if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
@@ -1457,6 +1468,7 @@ impl Agent {
                 }) {
                     return Err("interrupted by user".into());
                 }
+                indicator = ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
             }
             let mut body = if is_anthropic {
                 let model = self.cfg["model"].as_str().unwrap_or("");

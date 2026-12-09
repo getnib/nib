@@ -188,8 +188,8 @@ nib -i -n reviewer "audit auth.py" price_in_per_m=3.0 price_out_per_m=15.0
 - **Live SSE streaming & tool preview:** streams assistant text deltas over both OpenAI Chat Completions and Anthropic Messages (`/v1/messages`), prints each `$ <command>` invocation, and previews up to 12 compact lines (`│ ...`) of `bash` output while saving the full output to `.nib/agents/<name>/out/`.
 - **Bottom status bar:** shows active model, turn count, context window usage (`ctx X/Y (%)`), input/cached/output tokens, and cumulative USD cost.
 - **Ctrl+C turn interrupt:** cancels the active HTTP stream or running `bash` process tree without exiting the REPL so you can inspect `/diff`, adjust the prompt, or keep working.
-- **Slash commands:** `/help`, `/skills`, `/ls`, `/diff`, `/compact [keep]`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`.
-- **Headless & swarms unchanged:** `nib "<goal>"`, `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
+- **Slash commands & shell escapes:** `/help`, `/skills`, `/ls`, `/diff`, `/compact [keep]`, `/cost`, `/model [NAME]`, `/msg <NAME|all> <text>`, `/clear`, `/exit`, plus `!<cmd>` for direct local shell commands without calling the model and trailing `\` for multi-line prompts.
+- **Headless & swarms unchanged:** `nib "<goal>"`, `nib -p "<goal>"`, `nib run -d`, and `.nib/bin/*` hooks stay non-interactive for scripts, benchmarks, and multi-agent swarms.
 
 ---
 
@@ -233,6 +233,7 @@ If an `AGENTS.md` file sits next to `.nib/`, `nib` prepends it to the goal. If `
 ```text
 nib                              enter interactive session (in a TTY)
 nib -i [-n NAME] [goal] [k=v]    interactive multi-turn REPL with slash commands
+nib -p <goal> [key=value ...]    run headless in foreground (alias for nib <goal>)
 nib <goal>                       run an agent named 'main' in the foreground
 nib run [-n NAME] [-d] <goal|@file> [key=value ...]
                                  -d detaches; key=value overrides settings
