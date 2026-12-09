@@ -187,12 +187,12 @@ When the goal is reached, reply without calling a tool. That reply ends the run,
 
 const HELP: &str = "nib - a minimal agent loop
 
-  nib                              start interactive CLI session (in a terminal)
-  nib -i [-n NAME] [goal] [k=v..]  start interactive CLI session explicitly
-  nib -p <goal> [k=v..]            run headless in foreground (alias for nib <goal>)
-  nib <goal>                       run an agent named 'main' in the foreground
-  nib run [-n NAME] [-d] <goal|@file> [key=value ...]
-                                   -d detaches; key=value overrides settings
+  nib [-m MODEL] [--fresh]                              start interactive CLI session (in a terminal)
+  nib -i [-n NAME] [-m MODEL] [--fresh] [goal] [k=v..]  start interactive CLI session explicitly
+  nib -p [-m MODEL] [--fresh] <goal|@file|-> [k=v..]    run headless in foreground (reads stdin with '-')
+  nib [-m MODEL] [--fresh] <goal|@file|-> [k=v..]       run an agent named 'main' in the foreground
+  nib run [-n NAME] [-d] [-m MODEL] [--fresh] <goal|@file> [key=value ...]
+                                                        -d detaches; key=value overrides settings
   nib ls                           agents: status, turn, cost, minutes
   nib msg <NAME|all> <text>        deliver a message to an agent's inbox
   nib tail <NAME> [N]              last N events of an agent (default 10)
@@ -1118,29 +1118,27 @@ impl Agent {
     }
 
     fn status_bar(&self) -> String {
-        let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
         let model = self.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         let pct = self.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
-        let cached = if self.tok_cached > 0 { format!(" ({} cached)", k(self.tok_cached)) } else { String::new() };
+        let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         let line = format!(
             "─ {} · turn {} · ctx {}/{} ({}%) · tok {}{}/{} · ${:.4} ─",
-            model, self.turn, k(self.ctx), k(win), pct, k(self.tok_in), cached, k(self.tok_out), self.cost
+            model, self.turn, fmt_k(self.ctx), fmt_k(win), pct, fmt_k(self.tok_in), cached, fmt_k(self.tok_out), self.cost
         );
         if self.color { format!("\x1b[2m{line}\x1b[0m") } else { line }
     }
 
     fn meter(&self) -> String {
-        let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() };
-        let cached = if self.tok_cached > 0 { format!(" ({} cached)", k(self.tok_cached)) } else { String::new() };
+        let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         format!(
             "[turn {} | ctx {}/{} | tok {}{} in {} out | ${:.4} | {}s]",
             self.turn,
-            k(self.ctx),
-            k(self.cfg["context_window"].as_u64().unwrap_or(0)),
-            k(self.tok_in),
+            fmt_k(self.ctx),
+            fmt_k(self.cfg["context_window"].as_u64().unwrap_or(0)),
+            fmt_k(self.tok_in),
             cached,
-            k(self.tok_out),
+            fmt_k(self.tok_out),
             self.cost,
             self.start.elapsed().as_secs()
         )
@@ -1984,42 +1982,154 @@ fn setup_agent_env(root: &Path, name: &str) {
     let _ = env::set_current_dir(root);
 }
 
-fn cmd_run(root: &Path, args: &[String]) -> i32 {
-    let (mut name, mut detach, mut goal, mut over) = ("main".to_string(), false, None::<String>, vec![]);
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedRunArgs {
+    name: String,
+    detach: bool,
+    fresh: bool,
+    goal: Option<String>,
+    over: Vec<(String, String)>,
+}
+
+fn fmt_k(n: u64) -> String {
+    if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
+}
+
+fn is_kv_override(s: &str) -> Option<(&str, &str)> {
+    s.split_once('=').filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn validate_agent_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        Err("bad agent name".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn clear_agent_state(dir: &Path) -> Result<(), String> {
+    for fname in ["transcript.json", "meta.json"] {
+        if let Err(e) = fs::remove_file(dir.join(fname)) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("cannot clear {fname}: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse run / interactive CLI flags, key=value overrides, and optional positional goal in any order.
+fn parse_run_args(args: &[String], allow_detach: bool) -> Result<ParsedRunArgs, String> {
+    let mut parsed = ParsedRunArgs {
+        name: "main".to_string(),
+        detach: false,
+        fresh: false,
+        goal: None,
+        over: vec![],
+    };
+    let mut end_of_opts = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "-n" && i + 1 < args.len() {
-            name = args[i + 1].clone();
-            i += 1;
-        } else if a == "-d" {
-            detach = true;
-        } else if goal.is_none() {
-            goal = Some(a.clone());
-        } else if let Some((k, v)) = a.split_once('=') {
-            over.push((k.to_string(), v.to_string()));
+        if !end_of_opts {
+            match a.as_str() {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-n" | "--name" => {
+                    let Some(v) = args.get(i + 1) else {
+                        return Err(format!("missing value for {a}"));
+                    };
+                    parsed.name = v.clone();
+                    i += 2;
+                    continue;
+                }
+                "-m" | "--model" => {
+                    let Some(v) = args.get(i + 1) else {
+                        return Err(format!("missing value for {a}"));
+                    };
+                    parsed.over.push(("model".to_string(), v.clone()));
+                    i += 2;
+                    continue;
+                }
+                "-d" => {
+                    if !allow_detach {
+                        return Err("unexpected argument: -d".into());
+                    }
+                    parsed.detach = true;
+                    i += 1;
+                    continue;
+                }
+                "--fresh" => {
+                    parsed.fresh = true;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    if let Some((k, v)) = is_kv_override(a) {
+                        parsed.over.push((k.to_string(), v.to_string()));
+                        i += 1;
+                        continue;
+                    }
+                    if a != "-" && a.starts_with('-') {
+                        return Err(format!("unknown option: {a}"));
+                    }
+                }
+            }
+        }
+        if parsed.goal.is_none() {
+            parsed.goal = Some(a.clone());
         } else {
-            die(&format!("unexpected argument: {a}"));
+            return Err(format!("unexpected argument: {a}"));
         }
         i += 1;
     }
-    let goal = goal.unwrap_or_else(|| die("run needs a goal"));
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
-        die("bad agent name");
+    Ok(parsed)
+}
+
+/// Resolve an inline goal string, `@file` path, or `-`/`@-` stdin stream.
+fn resolve_goal_text(goal: &str, stdin: &mut dyn Read) -> Result<String, String> {
+    if goal == "-" || goal == "@-" {
+        let mut s = String::new();
+        stdin.read_to_string(&mut s).map_err(|e| format!("cannot read stdin: {e}"))?;
+        if s.trim().is_empty() {
+            return Err("empty goal on stdin".into());
+        }
+        Ok(s)
+    } else if let Some(p) = goal.strip_prefix('@') {
+        fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))
+    } else {
+        Ok(goal.to_string())
     }
+}
+
+fn cmd_run(root: &Path, args: &[String]) -> i32 {
+    let parsed = parse_run_args(args, true).unwrap_or_else(|e| die(&e));
+    let goal = parsed.goal.unwrap_or_else(|| die("run needs a goal"));
+    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
+    let name = parsed.name;
     let dir = agents_dir(root).join(&name);
     if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
         die(&format!("agent {name} is already running; use nib msg {name} <text>"));
     }
     fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-    if detach {
+    if parsed.fresh {
+        clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
+    }
+    if parsed.detach {
+        if goal == "-" || goal == "@-" {
+            die("cannot combine -d with stdin goal '-'");
+        }
         let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
         let log = fs::File::create(dir.join("run.log")).unwrap_or_else(|e| die(&format!("{e}")));
         let mut c = Command::new(exe);
-        c.arg("_run").arg("-n").arg(&name).arg(&goal);
-        for (k, v) in &over {
+        c.arg("_run").arg("-n").arg(&name);
+        for (k, v) in &parsed.over {
             c.arg(format!("{k}={v}"));
         }
+        c.arg("--").arg(&goal);
         c.env("NIB_ROOT", root).env("NIB_QUIET", "1").stdin(Stdio::null()).stderr(log.try_clone().unwrap()).stdout(log);
         #[cfg(unix)]
         unsafe {
@@ -2035,12 +2145,9 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         println!("{name} started, pid {}, folder {}", ch.id(), dir.display());
         return 0;
     }
-    let cfg = load_config(root, &over);
+    let cfg = load_config(root, &parsed.over);
     check_model_configured(&cfg);
-    let goal_text = match goal.strip_prefix('@') {
-        Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
-        None => goal,
-    };
+    let goal_text = resolve_goal_text(&goal, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e));
     let tpath = dir.join("transcript.json");
     let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     repair_pairs(&mut msgs);
@@ -2246,6 +2353,17 @@ fn read_interactive_input(agent: &Agent, reader: &mut dyn BufRead) -> Result<Opt
     }
 }
 
+fn interactive_resume_notice(agent: &Agent, name: &str) -> Option<String> {
+    if agent.msgs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "resumed \"{name}\" · turn {} · {} ctx (/clear to start fresh)",
+        agent.turn,
+        fmt_k(agent.ctx)
+    ))
+}
+
 fn run_interactive_loop(
     agent: &mut Agent,
     root: &Path,
@@ -2262,6 +2380,13 @@ fn run_interactive_loop(
     } else {
         println!("nib {ver} · {mod_s} · {} skills (/skills)", skills.len());
         println!("commands: /help /skills /ls /diff /compact /cost /clear /exit · Ctrl+C interrupts turn");
+    }
+    if let Some(notice) = interactive_resume_notice(agent, name) {
+        if agent.color {
+            println!("\x1b[2m{notice}\x1b[0m");
+        } else {
+            println!("{notice}");
+        }
     }
 
     let run_prompt = |agent: &mut Agent, prompt_text: &str| {
@@ -2342,36 +2467,26 @@ fn run_interactive_loop(
 }
 
 fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
-    let (mut name, mut goal, mut over) = ("main".to_string(), None::<String>, vec![]);
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-n" && i + 1 < args.len() {
-            name = args[i + 1].clone();
-            i += 1;
-        } else if let Some((k, v)) = a.split_once('=').filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
-            over.push((k.to_string(), v.to_string()));
-        } else if goal.is_none() {
-            goal = Some(a.clone());
-        } else {
-            die(&format!("unexpected argument: {a}"));
-        }
-        i += 1;
-    }
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
-        die("bad agent name");
+    let parsed = parse_run_args(args, false).unwrap_or_else(|e| die(&e));
+    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
+    let name = parsed.name;
+    if parsed.goal.as_deref().is_some_and(|g| g == "-" || g == "@-") {
+        die("stdin goal '-' is for headless mode (use nib -p -)");
     }
     let dir = agents_dir(root).join(&name);
     if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
         die(&format!("agent {name} is already running; use nib msg {name} <text>"));
     }
     fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-    let cfg = load_config(root, &over);
+    if parsed.fresh {
+        clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
+    }
+    let cfg = load_config(root, &parsed.over);
     check_model_configured(&cfg);
-    let goal_text = goal.map(|g| match g.strip_prefix('@') {
-        Some(p) => fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read {p}: {e}"))),
-        None => g,
-    });
+    let goal_text = parsed
+        .goal
+        .as_deref()
+        .map(|g| resolve_goal_text(g, &mut io::empty()).unwrap_or_else(|e| die(&e)));
     let tpath = dir.join("transcript.json");
     let mut msgs: Vec<Value> = fs::read_to_string(&tpath).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     repair_pairs(&mut msgs);
@@ -2502,10 +2617,15 @@ fn main() {
         }
         Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..]),
         Some("-p") | Some("--print") => {
-            if args.len() < 2 {
-                die("usage: nib -p <goal|@file> [key=value ...]");
+            let mut rest = args[1..].to_vec();
+            if parse_run_args(&rest, true).is_ok_and(|p| p.goal.is_none()) {
+                if !io::stdin().is_terminal() {
+                    rest.push("-".to_string());
+                } else {
+                    die("usage: nib -p [-m MODEL] [--fresh] <goal|@file|-> [key=value ...]");
+                }
             }
-            bin_dispatch(&root, "run", &args[1..]).unwrap_or_else(|| cmd_run(&root, &args[1..]))
+            bin_dispatch(&root, "run", &rest).unwrap_or_else(|| cmd_run(&root, &rest))
         }
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
@@ -2567,8 +2687,17 @@ fn main() {
                 }
             }
         }
-        // Bare goal: `nib "<goal>"` -> the run scaffold, then built-in run.
-        Some(_) => bin_dispatch(&root, "run", &args).unwrap_or_else(|| cmd_run(&root, &args)),
+        // Bare goal or interactive options without a positional goal.
+        Some(_) => {
+            if parse_run_args(&args, true).is_ok_and(|p| p.goal.is_none() && !p.detach)
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal()
+            {
+                cmd_interactive(&root, &args)
+            } else {
+                bin_dispatch(&root, "run", &args).unwrap_or_else(|| cmd_run(&root, &args))
+            }
+        }
     };
     process::exit(code);
 }
@@ -3454,5 +3583,76 @@ print(json.dumps(out))
         let oai_req = agent.openai_req_body();
         let oai_desc = oai_req["tools"][0]["function"]["parameters"]["properties"]["timeout_s"]["description"].as_str().unwrap();
         assert!(oai_desc.contains("default 120"), "unexpected openai schema desc: {oai_desc}");
+    }
+
+    #[test]
+    fn test_parse_run_args_and_resolve_goal() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        let p = parse_run_args(&s(&["-m", "gpt-4o", "--fresh", "model_extra=1", "fix tests", "-n", "rev"]), true).unwrap();
+        assert_eq!(
+            p,
+            ParsedRunArgs {
+                name: "rev".into(),
+                detach: false,
+                fresh: true,
+                goal: Some("fix tests".into()),
+                over: vec![("model".into(), "gpt-4o".into()), ("model_extra".into(), "1".into())],
+            }
+        );
+
+        let before = parse_run_args(&s(&["model=gpt-4o", "fix tests"]), true).unwrap();
+        assert_eq!(before.goal.as_deref(), Some("fix tests"));
+        assert_eq!(before.over, vec![("model".into(), "gpt-4o".into())]);
+
+        let dashdash = parse_run_args(&s(&["--model", "claude-sonnet-4-5", "--", "a=b"]), true).unwrap();
+        assert_eq!(dashdash.goal.as_deref(), Some("a=b"));
+        assert_eq!(dashdash.over, vec![("model".into(), "claude-sonnet-4-5".into())]);
+
+        let leading_dash = parse_run_args(&s(&["--", "-literal-goal"]), true).unwrap();
+        assert_eq!(leading_dash.goal.as_deref(), Some("-literal-goal"));
+
+        assert_eq!(parse_run_args(&s(&["-d", "go"]), false).unwrap_err(), "unexpected argument: -d");
+        assert_eq!(parse_run_args(&s(&["-m"]), true).unwrap_err(), "missing value for -m");
+        assert_eq!(parse_run_args(&s(&["--model"]), true).unwrap_err(), "missing value for --model");
+        assert_eq!(parse_run_args(&s(&["--bogus", "go"]), true).unwrap_err(), "unknown option: --bogus");
+
+        let mut pipe = io::Cursor::new(b"summarize diff\n");
+        assert_eq!(resolve_goal_text("-", &mut pipe).unwrap(), "summarize diff\n");
+        let mut pipe2 = io::Cursor::new(b"check bug");
+        assert_eq!(resolve_goal_text("@-", &mut pipe2).unwrap(), "check bug");
+        let mut empty_pipe = io::Cursor::new(b"   \n");
+        assert_eq!(resolve_goal_text("-", &mut empty_pipe).unwrap_err(), "empty goal on stdin");
+    }
+
+    #[test]
+    fn test_interactive_resume_banner_and_fresh() {
+        let tmp = TempDir::new("resume-fresh");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("transcript.json"), r#"[{"role":"user","content":"old"}]"#).unwrap();
+        fs::write(dir.join("meta.json"), r#"{"turn":3,"ctx":1400}"#).unwrap();
+
+        let p = parse_run_args(&["--fresh".into()], false).unwrap();
+        assert!(p.fresh);
+        assert!(p.goal.is_none());
+
+        let mut agent = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![json!({"role": "user", "content": "old"})],
+        );
+        agent.turn = 3;
+        agent.ctx = 1400;
+        let notice = interactive_resume_notice(&agent, "main").unwrap();
+        assert!(notice.contains("resumed \"main\""));
+        assert!(notice.contains("turn 3"));
+        assert!(notice.contains("1.4k ctx"));
+
+        clear_agent_state(&dir).unwrap();
+        assert!(!dir.join("transcript.json").exists());
+        assert!(!dir.join("meta.json").exists());
+        agent.msgs.clear();
+        assert!(interactive_resume_notice(&agent, "main").is_none());
     }
 }
