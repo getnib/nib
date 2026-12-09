@@ -1947,6 +1947,13 @@ fn bin_dispatch(root: &Path, cmd: &str, args: &[String]) -> Option<i32> {
     Some(c.status().ok()?.code().unwrap_or(1))
 }
 
+fn init_root_from(cwd: &Path, env_root: Option<&str>) -> PathBuf {
+    match env_root.filter(|s| !s.is_empty()) {
+        Some(r) => PathBuf::from(r),
+        None => cwd.to_path_buf(),
+    }
+}
+
 fn cmd_init(root: &Path) {
     let d = root.join(".nib");
     fs::create_dir_all(d.join("agents")).unwrap_or_else(|e| die(&format!("cannot create .nib: {e}")));
@@ -3038,7 +3045,10 @@ fn main() {
             0
         }
         Some("init") => {
-            cmd_init(&root);
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let env_root = env::var("NIB_ROOT").ok();
+            let target = init_root_from(&cwd, env_root.as_deref());
+            cmd_init(&target);
             0
         }
         Some("goal") => cmd_goal(&root, &args[1..]),
@@ -4216,5 +4226,23 @@ print(json.dumps(out))
         assert!(read_goal(&d3).is_none());
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_init_root_targets_cwd_ignoring_ancestor_nib() {
+        let tmp = TempDir::new("init-cwd");
+        let parent = &tmp.0;
+        let child = parent.join("child");
+        fs::create_dir_all(parent.join(".nib")).unwrap();
+        fs::create_dir_all(&child).unwrap();
+
+        let target = init_root_from(&child, None);
+        assert_eq!(target, child);
+        cmd_init(&target);
+        assert!(child.join(".nib/config.json").is_file());
+        assert!(child.join(".nib/bin/run").is_file());
+
+        let override_target = init_root_from(&child, Some("/custom-root"));
+        assert_eq!(override_target, PathBuf::from("/custom-root"));
     }
 }
