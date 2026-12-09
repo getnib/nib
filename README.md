@@ -15,12 +15,13 @@
 </p>
 
 <p align="center">
-  <a href="#evaluations--benchmarks">Evaluations</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="https://getnib.github.io/nib/">Website</a> ·
   <a href="https://getnib.github.io/nib/trace.html">Interactive Trace</a> ·
   <a href="https://getnib.github.io/nib/walkthrough.html">Rust Walkthrough</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="plugins/bug-bounty/README.md">Bug Bounty Plugin</a> ·
   <a href="#the-editable-scaffold">Editable Scaffold</a> ·
   <a href="#drop-in-nibbin-recipes">Recipes</a> ·
   <a href="examples/providers/README.md">Providers</a>
@@ -38,21 +39,21 @@
   <img src="assets/demo.gif" alt="nib rewriting .nib/bin/run, detaching peers, compacting transcript.json by 91%, and finishing with a live cost meter" width="880">
 </p>
 
-## Evaluations & Benchmarks
+## Benchmarks
 
-### Frontier Coding & Terminal Track
+### Minimal-Scaffold Architecture Reference
 
-`nib` implements the minimal `1-bash + editable transcript.json` architecture shown in [FreeHand](https://arxiv.org/abs/2612.02442) to outperform heavier scaffolds on the same frontier models:
+`nib` implements the `1-bash + editable transcript.json` architecture introduced in [FreeHand](https://arxiv.org/abs/2612.02442), which established that stripping fixed multi-tool scaffolds improves pass rates while nearly halving token cost on the same frontier models:
 
-| Benchmark | Architecture / Harness Comparison | Verified / Published Status |
-| --- | --- | --- |
-| **Terminal-Bench 4** *(published minimal-harness baseline)* | Minimal `1-bash + editable transcript` ([FreeHand, arXiv:2612.02442](https://arxiv.org/abs/2612.02442)) vs incumbent scaffolds | **`61.9%`** (`$3.38/task`) vs **Claude Code** `54.9%` (`$4.91/task`) on Claude Opus 5.5; **`57.1%`** (`$3.12/task`) vs **Codex CLI** `54.6%` (`$5.88/task`) on GPT-6-astra (`+5.1pp` avg, `-49%` cost across 4 benchmarks) |
-| **SWE-bench Verified** *(500 issues)* | `nib v0.2.3` vs **Claude Code**, **Codex CLI**, and **Antigravity** on paired frontier models *(Claude Opus, GPT frontier, Gemini frontier)* | **Running**: full trajectories, token counts, and `pass@1` receipts will be published here as each split completes |
-| **Terminal-Bench 2.0 / 4** *(paired `nib` runs)* | `nib v0.2.3` vs **Claude Code**, **Codex CLI**, and **Antigravity** on paired frontier models | **Running**: same-model comparisons in progress; verified tables and logs will land in `bench/` |
+| Benchmark *(published reference)* | Minimal `1-bash + editable transcript` (`FreeHand`) | Incumbent First-Party Harness | Delta |
+| --- | --- | --- | --- |
+| **Terminal-Bench 4** *(Claude Opus 5.5)* | **`61.9%`** (`$3.38/task`) | **Claude Code** `54.9%` (`$4.91/task`) | **`+7.0pp` · `-31%` cost** |
+| **Terminal-Bench 4** *(GPT-6-astra)* | **`57.1%`** (`$3.12/task`) | **Codex CLI** `54.6%` (`$5.88/task`) | **`+2.5pp` · `-47%` cost** |
+| **4-Benchmark Suite Mean** | Baseline architecture implemented by `nib` in 1 Rust file | First-party multi-tool scaffolds | **`+5.1pp` avg · `-49%` cost** |
 
-### Verified Harness & Compaction Suite (`nib v0.2.3`)
+### Verified `nib` Runtime & Compaction Suite (`v0.2.3`)
 
-Every harness, startup, swarm, and compaction measurement below is checked on `v0.2.3` and reproducible locally in seconds with **zero API key** (`$0`):
+Every harness, startup, compaction, swarm, and CI metric below is measured on `nib v0.2.3` and reproducible locally in seconds with **zero API key** (`$0`):
 
 | Check | Command | Verified Result (`nib 0.2.3`) |
 | --- | --- | --- |
@@ -61,7 +62,7 @@ Every harness, startup, swarm, and compaction measurement below is checked on `v
 | **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 | **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.4%` (`155,776 -> 125,506`), `model-edited` cuts `-72.6%` (`42,646`) |
-| **Cross-platform CI** | [`ci.yml`](https://github.com/getnib/nib/actions/workflows/ci.yml) | `13/13` integration tests passing on Ubuntu, macOS, and Windows |
+| **Cross-platform CI** | [`ci.yml`](https://github.com/getnib/nib/actions/workflows/ci.yml) | All integration tests green on Ubuntu, macOS, and Windows |
 
 ---
 
@@ -93,7 +94,13 @@ description: Before reporting any bug, write a test that fails because of it.
 ...
 ```
 
-`nib skills` lists what the agent will be told. `skills=off` turns it off. Starter skills are in [`skills/`](skills/): copy the ones you want into `.nib/skills/`. Security and bug-finding skill packs are planned under `github.com/getnib` alongside reproducible vulnerability research.
+`nib skills` lists what the agent will be told. `skills=off` turns it off. Because `nib` exposes only the single `bash` tool, the model reads and backgrounds skill workflows directly with standard shell commands rather than using a separate `skill` tool.
+
+Starter verification skills live in [`skills/`](skills/), and the full swarm hunting + proof-gated reporting pack ships in [`plugins/bug-bounty/`](plugins/bug-bounty/README.md):
+
+```sh
+./plugins/bug-bounty/install.sh
+```
 
 ---
 
