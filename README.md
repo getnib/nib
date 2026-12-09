@@ -100,6 +100,13 @@ irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex
 
 Verifies `SHA256SUMS.txt`, extracts `nib.exe` to `%LOCALAPPDATA%\Programs\nib\bin`, and adds it to your user `PATH`. Uses `bash` when available or falls back to `cmd /D /S /C` with Job Object timeout cleanup.
 
+Or via Scoop:
+
+```powershell
+scoop bucket add getnib https://github.com/getnib/scoop-bucket
+scoop install nib
+```
+
 ### Homebrew
 
 ```sh
