@@ -272,7 +272,7 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
         <p>
           Running <code>nib</code> in a TTY (or <code>nib -i</code>) launches <code>run_interactive_loop</code> with
           live OpenAI &amp; Anthropic SSE streaming (<code>parse_openai_sse</code>, <code>parse_anthropic_sse</code>),
-          compact shell output previews, <code>/help</code>, <code>/skills</code>, <code>/diff</code>, <code>/compact</code>,
+          compact shell output previews, <code>/help</code>, <code>/skills</code>, <code>/diff</code>,
           <code>/cost</code>, <code>/model</code>, <code>!shell</code> escapes, and <code>Ctrl+C</code> interruption that
           cancels the active turn cleanly without exiting the REPL. During reasoning models' pre-output thinking phases
           (<code>delta.reasoning_content</code>, <code>delta.reasoning</code>, or Anthropic <code>thinking_delta</code>),
