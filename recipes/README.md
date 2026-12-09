@@ -11,6 +11,7 @@ Drop any recipe below into `.nib/bin/` and make it executable (`chmod +x`) — *
 | [`swarm-board/`](swarm-board/README.md) | `.nib/bin/ls` | Extends `nib ls` with active/done counts, total USD spend, and each worker's latest event |
 | [`watch/`](watch/README.md) | `.nib/bin/ls` or CLI | Live swarm monitor tracking PIDs, turns, context %, USD spend, and latest event |
 | [`autoresearch-loop/`](autoresearch-loop/README.md) | `.nib/bin/run` | Repeats hypothesis -> edit -> benchmark -> keep/revert cycles automatically in 25 lines of shell |
+| [`cli-adapter/`](cli-adapter/README.md) | `model_cmd` | Pipe model requests over stdin/stdout to any custom endpoint or local CLI without touching Rust |
 
 ## Quick install of a recipe
 
