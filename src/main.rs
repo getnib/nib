@@ -173,6 +173,24 @@ fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
     load_config_with(root, home.as_deref(), overrides, &env_nonempty)
 }
 
+/// Shrink old tool outputs once the context passes 75% of the window. The transcript keeps the
+/// goal, every command and the last `keep` messages in full; only stale outputs are cut.
+fn elide_old(msgs: &mut [Value], keep: usize) -> usize {
+    let end = msgs.len().saturating_sub(keep);
+    let mut n = 0;
+    for m in msgs.iter_mut().take(end).skip(2) {
+        if m["role"].as_str() != Some("tool") {
+            continue;
+        }
+        let c = m["content"].as_str().unwrap_or("");
+        if c.len() > 600 {
+            m["content"] = json!(format!("{}\n[older output cut to save context; rerun the command if you need it]", truncate(c, 300)));
+            n += 1;
+        }
+    }
+    n
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -533,6 +551,13 @@ impl Agent {
 
     fn call_model(&mut self) -> Result<Value, String> {
         repair_pairs(&mut self.msgs);
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+        if win > 0 && self.ctx * 4 > win * 3 {
+            let n = elide_old(&mut self.msgs, 12);
+            if n > 0 {
+                self.event("elided", json!({"outputs": n, "ctx": self.ctx}));
+            }
+        }
         let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
         let base = self.cfg["api_base"].as_str().unwrap_or("");
         let (url, body) = if is_anthropic {
@@ -1175,6 +1200,23 @@ mod tests {
         let mut ok = m.clone();
         repair_pairs(&mut ok);
         assert_eq!(ok, m);
+    }
+
+    #[test]
+    fn test_elide_old_cuts_only_stale_tool_outputs() {
+        let big = "x".repeat(5000);
+        let mut msgs = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": big.clone()})];
+        for i in 0..10 {
+            msgs.push(json!({"role": "assistant", "content": big.clone()}));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big.clone()}));
+        }
+        let n = elide_old(&mut msgs, 12);
+        assert_eq!(n, 4);
+        assert_eq!(msgs[1]["content"].as_str().unwrap().len(), 5000);
+        assert!(msgs[3]["content"].as_str().unwrap().len() < 500);
+        assert_eq!(msgs[2]["content"].as_str().unwrap().len(), 5000);
+        assert_eq!(msgs[21]["content"].as_str().unwrap().len(), 5000);
+        assert_eq!(elide_old(&mut msgs, 12), 0);
     }
 
     #[test]
