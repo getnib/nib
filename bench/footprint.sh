@@ -15,7 +15,7 @@ src_bytes="$(wc -c < "$ROOT/src/main.rs" | tr -d ' ')"
 tracked_files="$(git -C "$ROOT" ls-files | wc -l | tr -d ' ')"
 bin_bytes="$(wc -c < "$BIN" | tr -d ' ')"
 bin_mb="$(awk -v b="$bin_bytes" 'BEGIN { printf "%.2f", b / 1048576 }')"
-direct_deps="$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /^[a-zA-Z0-9_-]+ *=/{c++} END{print c+0}' "$ROOT/Cargo.toml")"
+direct_deps="$(awk '/^\[(.*\.)?dependencies\]/{f=1;next} /^\[/{f=0} f && /^[a-zA-Z0-9_-]+ *=/{c++} END{print c+0}' "$ROOT/Cargo.toml")"
 
 # Median cold startup over 20 runs (ms)
 cold_ms="$(python3 - "$BIN" <<'PY'
