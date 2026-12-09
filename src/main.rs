@@ -1565,6 +1565,7 @@ struct Agent {
     last_cmd: String,
     repeats: u64,
     acp_sink: Option<AcpSink>,
+    work_dir: Option<PathBuf>,
 }
 
 impl Agent {
@@ -1719,6 +1720,9 @@ impl Agent {
             return "error: cannot create output file".into();
         };
         let mut c = shell_command(&self.cfg, cmd);
+        if let Some(ref wd) = self.work_dir {
+            c.current_dir(wd);
+        }
         #[cfg(unix)]
         c.stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
         #[cfg(windows)]
@@ -1917,6 +1921,9 @@ impl Agent {
             }
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]);
+            if let Some(ref wd) = self.work_dir {
+                c.current_dir(wd);
+            }
             match self.run_command_with_timeout(&mut c, &payload, timeout) {
                 Err(e) if e == "interrupted by user" => return Err(e),
                 Err(e) => {
@@ -1954,7 +1961,7 @@ impl Agent {
         self.call_subscription_cli_with(backend, sub_model, None)
     }
 
-    fn call_subscription_cli_with(&mut self, backend: SubBackend, sub_model: &str, bin_override: Option<&str>) -> Result<(Value, bool), String> {
+    fn call_subscription_cli_with(&mut self, backend: SubBackend, sub_model: &str, cmd_override: Option<&[String]>) -> Result<(Value, bool), String> {
         let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
         let effort = self.cfg["reasoning_effort"].as_str().unwrap_or("").trim().to_string();
         let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
@@ -1986,15 +1993,20 @@ impl Agent {
             TempSchemaCleanup(None)
         };
 
-        let bin = if let Some(b) = bin_override {
-            b.to_string()
+        let (bin, extra_args): (String, Vec<String>) = if let Some(argv) = cmd_override.filter(|a| !a.is_empty()) {
+            (argv[0].clone(), argv[1..].to_vec())
         } else {
-            match backend {
+            let b = match backend {
                 SubBackend::Claude => env::var("NIB_CLAUDE_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "claude".into()),
                 SubBackend::Agy => env::var("NIB_AGY_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "agy".into()),
                 SubBackend::Codex => env::var("NIB_CODEX_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "codex".into()),
-            }
+            };
+            (b, vec![])
         };
+        #[cfg(windows)]
+        let is_batch = bin.to_ascii_lowercase().ends_with(".cmd") || bin.to_ascii_lowercase().ends_with(".bat");
+        #[cfg(not(windows))]
+        let is_batch = false;
 
         let mut last = String::new();
         for attempt in 0..3u64 {
@@ -2012,6 +2024,12 @@ impl Agent {
             }
 
             let mut c = Command::new(&bin);
+            if !extra_args.is_empty() {
+                c.args(&extra_args);
+            }
+            if let Some(ref wd) = self.work_dir {
+                c.current_dir(wd);
+            }
             let stdin_text = match backend {
                 SubBackend::Claude => {
                     for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] {
@@ -2034,11 +2052,18 @@ impl Agent {
                     if !effort.is_empty() {
                         c.args(["--effort", &effort]);
                     }
-                    c.args(["--system-prompt", &sys_prompt]);
-                    if !no_tools {
-                        c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                    if is_batch {
+                        if !no_tools {
+                            c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                        }
+                        format!("[SYSTEM]\n{sys_prompt}\n\n{conv_prompt}")
+                    } else {
+                        c.args(["--system-prompt", &sys_prompt]);
+                        if !no_tools {
+                            c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                        }
+                        conv_prompt.clone()
                     }
-                    conv_prompt.clone()
                 }
                 SubBackend::Agy => {
                     for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
@@ -3652,6 +3677,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let mut agent = open_agent(dir, cfg.clone(), false, false);
                 agent.quiet = true;
                 agent.color = false;
+                agent.work_dir = Some(cwd.clone());
                 agent.acp_sink = Some(AcpSink {
                     writer: shared_writer.clone(),
                     session_id: sid.clone(),
@@ -3782,7 +3808,6 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                             } else {
                                 ag.msgs.push(json!({"role": "user", "content": prompt_text}));
                             }
-                            let _ = env::set_current_dir(&cwd);
                             ag.run()
                         }
                     } else {
@@ -4063,6 +4088,7 @@ fn open_ephemeral_agent(dir: PathBuf, cfg: Value) -> Agent {
         last_cmd: String::new(),
         repeats: 0,
         acp_sink: None,
+        work_dir: None,
     }
 }
 
@@ -4102,6 +4128,7 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
         last_cmd: String::new(),
         repeats: 0,
         acp_sink: None,
+        work_dir: None,
     }
 }
 
@@ -5216,6 +5243,7 @@ mod tests {
             last_cmd: String::new(),
             repeats: 0,
             acp_sink: None,
+            work_dir: None,
         }
     }
 
@@ -5814,6 +5842,7 @@ print(json.dumps(out))
             last_cmd: String::new(),
             repeats: 0,
             acp_sink: None,
+            work_dir: None,
         };
         assert_eq!(a2.run(), 0);
         handle.join().unwrap();
@@ -6714,29 +6743,14 @@ print(json.dumps(out))
         let tmp = TempDir::new("sub-cli");
         let py = test_python();
 
-        // Write standalone Python mock CLI scripts invoked via env overrides?
-        // Instead verify parse + env removal directly with dedicated mock commands using script path in cfg/PATH or NIB_* env?
-        // To avoid mutating process-wide env across parallel tests, invoke mock commands cleanly and verify SubBackend helpers + CLI invocation:
         let claude_script = tmp.0.join("mock_claude.py");
         let agy_script = tmp.0.join("mock_agy.py");
         let codex_script = tmp.0.join("mock_codex.py");
         let log_file = tmp.0.join("env_audit.jsonl");
 
-        let mk_wrapper = |py_path: &Path, sh_path: &Path, body: &str| {
-            fs::write(py_path, body).unwrap();
-            let sh = format!("#!/bin/sh\nexec \"{py}\" \"{}\" \"$@\"\n", py_path.display());
-            fs::write(sh_path, sh).unwrap();
-            #[cfg(unix)]
-            fs::set_permissions(sh_path, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-
-        let claude_bin = tmp.0.join("claude");
-        let agy_bin = tmp.0.join("agy");
-        let codex_bin = tmp.0.join("codex");
-        mk_wrapper(
+        fs::write(
             &claude_script,
-            &claude_bin,
-            &format!(
+            format!(
                 r#"import json, os, sys
 stdin_s = sys.stdin.read()
 with open({:?}, "a") as f:
@@ -6750,11 +6764,11 @@ print(json.dumps(out))
 "#,
                 log_file.display()
             ),
-        );
-        mk_wrapper(
+        )
+        .unwrap();
+        fs::write(
             &agy_script,
-            &agy_bin,
-            &format!(
+            format!(
                 r#"import json, os, sys
 stdin_s = sys.stdin.read().strip()
 has_stream = "--input-format" in sys.argv and "stream-json" in sys.argv
@@ -6783,11 +6797,11 @@ print(json.dumps(out))
 "#,
                 log_file.display()
             ),
-        );
-        mk_wrapper(
+        )
+        .unwrap();
+        fs::write(
             &codex_script,
-            &codex_bin,
-            &format!(
+            format!(
                 r#"import json, os, sys
 _ = sys.stdin.read()
 with open({:?}, "a") as f:
@@ -6797,30 +6811,25 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
 "#,
                 log_file.display()
             ),
-        );
+        )
+        .unwrap();
 
-        // Run child `nib` process with isolated PATH and poison API keys set so we verify real end-to-end key stripping!
-        let exe = env::current_exe().unwrap();
-        let target_nib = exe.parent().and_then(|p| p.parent()).map(|p| p.join("nib"));
         let dir = tmp.0.join(".nib/agents/sub1");
         fs::create_dir_all(dir.join("inbox")).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
 
-        // Direct test of `parse_subscription_output` + env removal via subprocess when target binary exists or via Command test:
-        let path_with_mocks = format!("{}:{}", tmp.0.display(), env::var("PATH").unwrap_or_default());
-        for (bin_path, model_arg, args_extra, check_env) in [
-            (&claude_bin, "claude/claude-opus-5-5", vec!["ANTHROPIC_API_KEY=sk-paid", "ANTHROPIC_AUTH_TOKEN=tok-paid"], "claude"),
-            (&agy_bin, "agy/gemini-4-carbon", vec!["GEMINI_API_KEY=gk-paid", "ANTHROPIC_API_KEY=sk-paid"], "agy"),
-            (&codex_bin, "codex/gpt-6.2-astra", vec!["OPENAI_API_KEY=ok-paid"], "codex"),
+        for (script_path, args_extra, check_env) in [
+            (&claude_script, vec!["ANTHROPIC_API_KEY=sk-paid", "ANTHROPIC_AUTH_TOKEN=tok-paid"], "claude"),
+            (&agy_script, vec!["GEMINI_API_KEY=gk-paid", "ANTHROPIC_API_KEY=sk-paid"], "agy"),
+            (&codex_script, vec!["OPENAI_API_KEY=ok-paid"], "codex"),
         ] {
-            let mut cmd = Command::new(bin_path);
+            let mut cmd = Command::new(py);
+            cmd.arg(script_path);
             let dummy = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "hi"})]);
-            cmd.env("PATH", &path_with_mocks);
             for kv in &args_extra {
                 let (k, v) = kv.split_once('=').unwrap();
                 cmd.env(k, v);
             }
-            // Verify the exact same key-stripping logic used by call_subscription_cli:
             match check_env {
                 "claude" => {
                     cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_BASE_URL");
@@ -6835,7 +6844,6 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
                     cmd.args(["exec", "--json", "-m", "gpt-6.2-astra", "-"]);
                 }
             }
-            let _ = (&model_arg, &target_nib);
             let CmdOut { stdout: out_b, .. } = dummy.run_command_with_timeout(&mut cmd, b"go", Duration::from_secs(5)).unwrap();
             let out_s = String::from_utf8_lossy(&out_b);
             let backend = match check_env {
@@ -6865,21 +6873,25 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         assert!(rows[1]["argv"].as_array().unwrap().contains(&json!("gemini-4-carbon-high")));
         assert!(rows[2]["openai_key"].is_null());
 
-        // Exercise call_subscription_cli_with end-to-end across Claude, Agy, and Codex mock binaries.
+        let py_s = py.to_string();
+        let cl_cmd = [py_s.clone(), claude_script.to_string_lossy().into_owned()];
+        let ag_cmd = [py_s.clone(), agy_script.to_string_lossy().into_owned()];
+        let cx_cmd = [py_s, codex_script.to_string_lossy().into_owned()];
+
         let mut ag_cl = test_agent(
             dir.clone(),
             defaults(),
             vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
         );
-        let (cl1, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(claude_bin.to_str().unwrap())).unwrap();
+        let (cl1, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd)).unwrap();
         assert_eq!(cl1["choices"][0]["finish_reason"], "tool_calls");
         ag_cl.msgs.push(cl1["choices"][0]["message"].clone());
         ag_cl.msgs.push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_claude_ok"}));
-        let (cl2, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(claude_bin.to_str().unwrap())).unwrap();
+        let (cl2, _) = ag_cl.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd)).unwrap();
         assert_eq!(cl2["choices"][0]["message"]["content"], "claude tool loop ok");
 
         let mut ag_agy = test_agent(dir.clone(), json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "high"}), vec![json!({"role": "user", "content": "hi"})]);
-        let (ag1, _) = ag_agy.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        let (ag1, _) = ag_agy.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd)).unwrap();
         assert_eq!(ag1["choices"][0]["message"]["content"], "agy no-tools ok");
 
         let mut ag_agy_tools = test_agent(
@@ -6887,16 +6899,16 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "high"}),
             vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
         );
-        let (agt1, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        let (agt1, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd)).unwrap();
         assert_eq!(agt1["choices"][0]["finish_reason"], "tool_calls");
         assert!(ag_agy_tools.dir.join("cli-schema.json").is_file());
         ag_agy_tools.msgs.push(agt1["choices"][0]["message"].clone());
         ag_agy_tools.msgs.push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_agy_ok"}));
-        let (agt2, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(agy_bin.to_str().unwrap())).unwrap();
+        let (agt2, _) = ag_agy_tools.call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd)).unwrap();
         assert_eq!(agt2["choices"][0]["message"]["content"], "agy tool loop ok");
 
         let mut ag_cdx = test_agent(dir, json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "medium"}), vec![json!({"role": "user", "content": "hi"})]);
-        let (cx1, _) = ag_cdx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.2-astra", Some(codex_bin.to_str().unwrap())).unwrap();
+        let (cx1, _) = ag_cdx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.2-astra", Some(&cx_cmd)).unwrap();
         assert_eq!(cx1["choices"][0]["message"]["content"], "codex plain ok");
         assert!(ag_cdx.dir.join("cli-schema.json").is_file());
     }
@@ -6911,7 +6923,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
                     "message": {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": [{"id": "call_acp_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf acp_hi\"}"}}]
+                        "tool_calls": [{"id": "call_acp_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo acp_hi\"}"}}]
                     }
                 }],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 4}
@@ -6948,11 +6960,12 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             }
         }
 
-        let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"__CWD__\",\"mcpServers\":[]}}\n"
-        )
-        .replace("__CWD__", &tmp.0.to_string_lossy());
+        let cwd_s = tmp.0.to_string_lossy().into_owned();
+        let input = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": []}})
+        );
 
         // Step 1: initialize + session/new to obtain real sessionId, then drive set_model + prompt.
         let out_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6969,11 +6982,11 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         assert!(sid.starts_with("acp-"));
 
         let session_msgs = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{sid}\",\"cwd\":\"{}\"}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_model\",\"params\":{{\"sessionId\":\"{sid}\",\"modelId\":\"custom-acp-model\"}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{sid}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"run printf acp_hi\"}}]}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"unknown/method\",\"params\":{{}}}}\n",
-            tmp.0.to_string_lossy()
+            "{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_model", "params": {"sessionId": &sid, "modelId": "custom-acp-model"}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"sessionId": &sid, "prompt": [{"type": "text", "text": "run echo acp_hi"}]}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "unknown/method", "params": {}})
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
         assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone())), 0);
