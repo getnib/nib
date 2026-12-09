@@ -34,7 +34,7 @@
 
 [FreeHand](https://arxiv.org/abs/2612.02442) showed that frontier models perform better, faster, and cheaper with ~200 words of prompt, one `bash` tool, editable memory, and a cost meter than inside bloated harnesses. Then the reference implementation shipped 329 files across Python, `uv`, `prompt_toolkit`, `rich`, provider SDKs, web UI, and desktop wrappers.
 
-**`nib` delivers the core thesis in 1 Rust file (`2,463` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.38 MB` binary, `1.76 ms` cold start), and adds interactive terminal streaming plus native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
+**`nib` delivers the core thesis in 1 Rust file (`2,463` lines of implementation across Linux, macOS, and Windows, `3` crates, `2.38 MB` binary, `1.96 ms` cold start), and adds interactive terminal streaming plus native multi-agent swarms whose coordination scripts (`.nib/bin/`) the agents themselves can rewrite on disk.**
 
 <p align="center">
   <img src="assets/demo.gif" alt="nib interactive CLI running /skills, streaming SSE fixes with one bash tool, inspecting /diff, running /compact, and updating a live status bar" width="880">
@@ -52,28 +52,28 @@
 | **Terminal-Bench 4** *(GPT-6-astra)* | **`57.1%`** (`$3.12/task`) | **Codex CLI** `54.6%` (`$5.88/task`) | **`+2.5pp` · `-47%` cost** |
 | **4-Benchmark Suite Mean** | Baseline architecture implemented by `nib` in 1 Rust file | First-party multi-tool scaffolds | **`+5.1pp` avg · `-49%` cost** |
 
-### Verified `nib` Runtime & Compaction Suite (`v0.2.3`)
+### Verified `nib` Runtime & Compaction Suite (`v0.2.4`)
 
-Every harness, startup, compaction, swarm, and CI metric below is measured on `nib v0.2.3` and reproducible locally in seconds with **zero API key** (`$0`):
+Every harness, startup, compaction, swarm, and CI metric below is measured on `nib v0.2.4` and reproducible locally in seconds with **zero API key** (`$0`):
 
-| Check | Command | Verified Result (`nib 0.2.3`) |
+| Check | Command | Verified Result (`nib 0.2.4`) |
 | --- | --- | --- |
-| **Footprint & cold start** | `./bench/footprint.sh` | `2,463` core LOC · `3` crates · `2.38 MB` binary · `1.76 ms` cold start · `2.48 MB` RSS |
-| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `1.84 ms` (`2.77 MB` RSS) vs `/bin/sh` `1.41 ms` (`1.70 MB`), `node` `49.32 ms` (`42.27 MB`), `python3` `127.38 ms` (`21.03 MB`) |
-| **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-91.0%` (`25,230 -> 2,277 B`); `5/5` tests pass |
+| **Footprint & cold start** | `./bench/footprint.sh` | `2,463` core LOC · `3` crates · `2.38 MB` binary · `1.96 ms` cold start · `2.54 MB` RSS |
+| **Runtime startup comparison** | `./bench/compare.sh` | `nib` `6.51 ms` (`2.41 MB` RSS) vs `/bin/sh` `2.41 ms` (`1.70 MB`), `python3` `82.82 ms` (`10.04 MB`), `node` `88.20 ms` (`42.61 MB`) |
+| **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-90.5%` (`25,351 -> 2,398 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
-| **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.4%` (`155,776 -> 125,506`), `model-edited` cuts `-72.6%` (`42,646`) |
+| **Compaction suite (3 tasks, `$0` mock + `--mode live`)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.3%` (`156,726 -> 126,458`), `model-edited` cuts `-72.2%` (`43,596`) |
 | **Cross-platform CI** | [`ci.yml`](https://github.com/getnib/nib/actions/workflows/ci.yml) | All integration tests green on Ubuntu, macOS, and Windows |
 
 ---
 
 ## Why `nib`?
 
-| | `nib` (`v0.2.3`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.4`) | `microsoft/FreeHand` | Typical TS / Python Harnesses |
 | --- | --- | --- | --- |
 | **Source footprint** | **1 Rust file** (`2,463` core LOC) | 329 files (`Python` + desktop + web) | 50-500+ files |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Python 3.10+, `uv`, `prompt_toolkit`, `rich`, `anthropic` | Node / Python + dozens of packages |
-| **Binary / Cold start** | **`2.38 MB` · `1.76 ms` · `2.48 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
+| **Binary / Cold start** | **`2.38 MB` · `1.96 ms` · `2.54 MB` RSS** | Python interpreter + virtualenv startup | Heavy runtime startup |
 | **Platforms** | **Linux, macOS, Windows** (native process trees) | Unix-first Python runtime | Node / Python runtime |
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | `1` (`bash`) | 10-30 rigid built-in tools |
 | **Context compaction** | **Model edits `transcript.json` + 75% auto-elide** | Model edits `transcript.json` | Fixed-threshold auto-summarizer |
