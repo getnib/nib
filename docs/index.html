@@ -420,8 +420,13 @@
     <div class="grid">
       <div class="card glass-card">
         <h3>bb (getbb.app)</h3>
-        <p>Register <code>nib acp</code> in <code>provider-acp</code> and reuse user + project <code>SKILL.md</code> directories:</p>
-        <pre class="code mono">bb plugin config provider-acp set customAgents '[{"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}]'</pre>
+        <p>Merge <code>nib acp</code> into <code>provider-acp</code> without overwriting existing agents, reusing your <code>SKILL.md</code> folders:</p>
+        <pre class="code mono">python3 -c 'import json,subprocess
+cfg=json.loads(subprocess.check_output(["bb","plugin","config","provider-acp","--json"],text=True))
+cur=json.loads(cfg.get("values",{}).get("customAgents") or "[]")
+entry={"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}
+out=[a for a in cur if isinstance(a,dict) and a.get("id")!="nib"]+[entry]
+subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.dumps(out)],check=True)'</pre>
       </div>
       <div class="card glass-card">
         <h3>Zed &amp; JetBrains (ACP)</h3>

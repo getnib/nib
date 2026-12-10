@@ -76,10 +76,15 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
 
 `nib acp` speaks **Agent Client Protocol (JSON-RPC 2.0 over stdio)** so `nib` drops into modern agent IDEs and orchestrators while keeping its single `bash` tool and `.nib/` workspace state:
 
-- **bb (`getbb.app`):** Register `nib` with `provider-acp` so every bb workspace thread can pick `nib` natively and inherit your user/project skill folders:
+- **bb (`getbb.app`):** Register `nib` with `provider-acp` cleanly (merging into any existing `customAgents`) so every bb workspace thread can pick `nib` natively and inherit your user/project skill folders:
 
   ```sh
-  bb plugin config provider-acp set customAgents '[{"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}]'
+  python3 -c 'import json,subprocess
+  cfg=json.loads(subprocess.check_output(["bb","plugin","config","provider-acp","--json"],text=True))
+  cur=json.loads(cfg.get("values",{}).get("customAgents") or "[]")
+  entry={"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}
+  out=[a for a in cur if isinstance(a,dict) and a.get("id")!="nib"]+[entry]
+  subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.dumps(out)],check=True)'
   ```
 
 - **Conductor (`conductor.build`):** Add a custom CLI or ACP agent pointing at `nib acp` (or `nib -p` / `nib -i` inside isolated worktree runs alongside [`recipes/git-worktree/`](recipes/git-worktree/README.md)).
