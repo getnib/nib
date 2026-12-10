@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://github.com/getnib/nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/getnib/nib?style=for-the-badge&color=FF8A2A&labelColor=0B0E14"></a>
   <a href="https://github.com/getnib/nib/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/getnib/nib/ci.yml?style=for-the-badge&label=CI&labelColor=0B0E14"></a>
-  <img alt="Core LOC" src="https://img.shields.io/badge/core-5%2C201%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.63%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Core LOC" src="https://img.shields.io/badge/core-5%2C607%20LOC%20Rust-38BDF8?style=for-the-badge&labelColor=0B0E14">
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-2.69%20MB-4ADE80?style=for-the-badge&labelColor=0B0E14">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-94A3B8?style=for-the-badge&labelColor=0B0E14">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
@@ -32,10 +32,10 @@
 
 **The Bitter Lesson for AI agents, kept minimal.**
 
-`nib` ships the entire harness in **1 Rust file** (`5,201` lines of core implementation, `7,017` lines total with `35` unit & integration tests, `3` direct crates, `2.63 MB` stripped binary, `2.24 ms` median cold start). It gives the model **one `bash` tool**, an **editable `transcript.json`** on disk, a live **cost and context meter**, built-in **subscription auto-detection** (`nib setup`), **`nib acp`** stdio support for modern agent IDEs, standalone **`/goal`** continuation loops, and **self-editable `.nib/bin/` swarms**.
+`nib` ships the entire harness in **1 Rust file** (`5,607` lines of core implementation, `7,805` lines total with `39` unit & integration tests, `3` direct crates, `2.69 MB` stripped binary, `2.43 ms` median cold start). It gives the model **one `bash` tool**, an **editable `transcript.json`** on disk, a live **cost and context meter**, built-in **subscription auto-detection** (`nib setup`), **`nib acp`** stdio support for modern agent IDEs, standalone **`/goal`** continuation loops, and **self-editable `.nib/bin/` swarms**.
 
 <p align="center">
-  <img src="assets/anim_live_cli.gif" alt="nib v0.2.7 interactive CLI: 2.24 ms boot, SSE streaming with one bash tool, Ctrl-C interrupt, !shell escape, /goal continuation, and multi-agent swarms" width="880">
+  <img src="assets/anim_live_cli.gif" alt="nib v0.2.8 interactive CLI: 2.43 ms boot, SSE streaming with one bash tool, Ctrl-C interrupt, !shell escape, /goal continuation, and multi-agent swarms" width="880">
 </p>
 
 ---
@@ -111,28 +111,28 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
   <img src="assets/anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired dev pilot: nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10)" width="880">
 </p>
 
-### Verified `nib` Runtime &amp; Compaction Suite (`v0.2.7`, `$0` Mock)
+### Verified `nib` Runtime &amp; Compaction Suite (`v0.2.8`, `$0` Mock)
 
 Every runtime, startup, compaction, swarm, and CI check below runs locally in seconds with **zero API key**:
 
 | Check | Command | Verified Result |
 | --- | --- | --- |
-| **Footprint &amp; cold start** | `./bench/footprint.sh` | `5,201` core LOC (`7,017` total w/ tests) · `3` crates · `2.63 MB` binary · `2.24 ms` cold start · `2.80 MB` RSS |
-| **Runtime startup comparison** | `./bench/compare.sh python3 node` | `nib` `4.18 ms` (`2.67 MB` RSS) vs `/bin/sh` `1.95 ms` (`1.70 MB`), `python3` `46.49 ms` (`10.07 MB`), `node` `65.85 ms` (`42.61 MB`) |
+| **Footprint &amp; cold start** | `./bench/footprint.sh` | `5,607` core LOC (`7,805` total w/ tests) · `3` crates · `2.69 MB` binary · `2.43 ms` cold start · `2.72 MB` RSS |
+| **Runtime startup comparison** | `./bench/compare.sh python3 node` | `nib` `2.44 ms` (`2.62 MB` RSS) vs `/bin/sh` `2.09 ms` (`1.64 MB`), `python3` `52.76 ms` (`9.91 MB`), `node` `83.24 ms` (`42.71 MB`) |
 | **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-90.0%` (`25,509 -> 2,556 B`); `5/5` tests pass |
 | **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 | **Compaction suite (3 tasks, mock)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.2%` (`157,914 -> 127,641`), `model-edited` cuts `-71.6%` (`44,777`) |
-| **Rust test suite &amp; Clippy** | `cargo clippy --all-targets --locked -- -D warnings && cargo test --locked` | `0` warnings · `35/35` tests pass (incl. subscription key-stripping &amp; ACP JSON-RPC round-trip) |
+| **Rust test suite &amp; Clippy** | `cargo clippy --all-targets --locked -- -D warnings && cargo test --locked` | `0` warnings · `39/39` tests pass (incl. subscription key-stripping &amp; ACP JSON-RPC round-trip) |
 
 ---
 
 ## Why `nib`?
 
-| | `nib` (`v0.2.7`) | Typical TS / Python Harnesses |
+| | `nib` (`v0.2.8`) | Typical TS / Python Harnesses |
 | --- | --- | --- |
-| **Source footprint** | **1 Rust file** (`5,201` core LOC, `7,017` total) | 50-500+ source files across UI, SDKs, wrappers |
+| **Source footprint** | **1 Rust file** (`5,607` core LOC, `7,805` total) | 50-500+ source files across UI, SDKs, wrappers |
 | **Direct dependencies** | **`3` crates** (`serde_json`, `ureq`, Unix `libc`; `0` extra on Windows) | Node / Python runtime + dozens of packages |
-| **Binary / Cold start** | **`2.63 MB` · `2.24 ms` · `2.80 MB` RSS** | `46-66 ms+` runtime startup |
+| **Binary / Cold start** | **`2.69 MB` · `2.43 ms` · `2.72 MB` RSS** | `53-83 ms+` runtime startup |
 | **Platforms** | **Linux, macOS, Windows** (native process trees) | Runtime-dependent subprocess handling |
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | 10-30 rigid built-in tools |
 | **Subscription + IDE support** | **`claude/*`, `agy/*`, `codex/*` + `nib acp`** | Single vendor CLI or separate plugins |
@@ -360,7 +360,7 @@ Browse all patterns in [`recipes/README.md`](recipes/README.md).
 ## Examples
 
 - [Inside `nib`: 1-File Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html): zero-SDK Anthropic/OpenAI translation, process-group timeouts, lock-safe `transcript.json`, and `.nib/bin/` dispatch
-- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)): deterministic test-harness trace cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes on `v0.2.1`; `-90.0%` on `v0.2.7`) via synchronous `transcript_edited`
+- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)): deterministic test-harness trace cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes on `v0.2.1`; `-90.0%` on `v0.2.8`) via synchronous `transcript_edited`
 - [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md): zero-API-key harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
 - [Self-compacting transcript](examples/self-compacting/README.md): let the model prune its own `transcript.json`
 - [Multi-agent swarm](examples/multi-agent-swarm/README.md): detached peers, atomic inbox messaging, shared transcripts
