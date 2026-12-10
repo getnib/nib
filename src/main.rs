@@ -1,6 +1,7 @@
 // nib: a minimal agent loop. One tool (bash), a transcript the model can edit,
 // a meter line after every turn. State lives in ./.nib/.
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -682,6 +683,198 @@ fn push_anthropic_user_block(out: &mut Vec<Value>, block: Value) {
         }
     }
     out.push(json!({"role": "user", "content": [block]}));
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ModelStats {
+    turns: u64,
+    tok_in: u64,
+    tok_cached: u64,
+    tok_out: u64,
+    cost_usd: f64,
+}
+
+fn model_price_pair(cfg: &Value, model: &str) -> (f64, f64) {
+    if let Some(prices) = cfg["model_prices"].as_object() {
+        let pick = |entry: &Value| -> (f64, f64) {
+            let pin = entry["in"].as_f64().or_else(|| entry["price_in_per_m"].as_f64()).unwrap_or(0.0);
+            let pout = entry["out"].as_f64().or_else(|| entry["price_out_per_m"].as_f64()).unwrap_or(0.0);
+            (pin, pout)
+        };
+        if let Some(v) = prices.get(model) {
+            return pick(v);
+        }
+        if let Some(short) = model.split('/').next_back() {
+            if let Some(v) = prices.get(short) {
+                return pick(v);
+            }
+        }
+        if let Some(prefix) = model.split('/').next() {
+            if let Some(v) = prices.get(prefix) {
+                return pick(v);
+            }
+        }
+    }
+    (
+        cfg["price_in_per_m"].as_f64().unwrap_or(0.0),
+        cfg["price_out_per_m"].as_f64().unwrap_or(0.0),
+    )
+}
+
+fn compute_turn_cost(cfg: &Value, model: &str, usage: &Value, pi: u64, po: u64) -> f64 {
+    if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
+        if c.is_finite() && c >= 0.0 {
+            return c;
+        }
+    }
+    let (pin, pout) = model_price_pair(cfg, model);
+    (pi as f64) * pin / 1e6 + (po as f64) * pout / 1e6
+}
+
+fn sanitize_tool_call_id(raw: &str, idx: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(56)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && raw == trimmed && raw.len() <= 64 {
+        raw.to_string()
+    } else if trimmed.is_empty() {
+        format!("call_{idx}")
+    } else {
+        format!("call_{trimmed}_{idx}")
+    }
+}
+
+fn value_content_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .or_else(|| item["text"].as_str().map(String::from))
+                    .or_else(|| item["content"].as_str().map(String::from))
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// Strip provider-specific fields and ensure tool call IDs are valid across all model APIs.
+fn canonicalize_transcript_msgs(msgs: &mut Vec<Value>) {
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut seq = 0usize;
+    let mut out = Vec::with_capacity(msgs.len());
+    for m in msgs.drain(..) {
+        let Some(role_raw) = m["role"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let role = role_raw.to_ascii_lowercase();
+        let content = value_content_to_string(&m["content"]);
+        match role.as_str() {
+            "tool" => {
+                let raw_id = m["tool_call_id"].as_str().unwrap_or("");
+                let mapped_id = if let Some(existing) = id_map.get(raw_id) {
+                    existing.clone()
+                } else {
+                    let s = sanitize_tool_call_id(raw_id, seq);
+                    seq += 1;
+                    if !raw_id.is_empty() {
+                        id_map.insert(raw_id.to_string(), s.clone());
+                    }
+                    s
+                };
+                out.push(json!({"role": "tool", "tool_call_id": mapped_id, "content": content}));
+            }
+            "assistant" => {
+                let mut msg = json!({"role": "assistant", "content": content});
+                if let Some(arr) = m["tool_calls"].as_array() {
+                    let mut clean_tcs = Vec::new();
+                    for tc in arr {
+                        let f = if tc["function"].is_object() { &tc["function"] } else { tc };
+                        let name = f["name"].as_str().unwrap_or("").trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw_id = tc["id"].as_str().unwrap_or("");
+                        let safe_id = sanitize_tool_call_id(raw_id, seq);
+                        seq += 1;
+                        if !raw_id.is_empty() {
+                            id_map.insert(raw_id.to_string(), safe_id.clone());
+                        }
+                        let args_str = match &f["arguments"] {
+                            Value::String(s) => s.clone(),
+                            Value::Null => "{}".into(),
+                            v => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                        };
+                        clean_tcs.push(json!({
+                            "id": safe_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_str}
+                        }));
+                    }
+                    if !clean_tcs.is_empty() {
+                        msg["tool_calls"] = json!(clean_tcs);
+                    }
+                }
+                out.push(msg);
+            }
+            _ => {
+                out.push(json!({"role": role, "content": content}));
+            }
+        }
+    }
+    repair_pairs(&mut out);
+    *msgs = out;
+}
+
+fn detect_copied_parent_chat(msgs: &[Value], self_name: &str) -> Option<String> {
+    for msg in msgs.iter().take(2) {
+        let Some(txt) = msg["content"].as_str() else { continue };
+        for marker in ["/.nib/agents/", "\\.nib\\agents\\"] {
+            if let Some(pos) = txt.find(marker) {
+                let rest = &txt[pos + marker.len()..];
+                let src: String = rest.chars().take_while(|c| *c != '/' && *c != '\\' && !c.is_whitespace()).collect();
+                if !src.is_empty() && src != self_name {
+                    return Some(src);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_copied_agent_context(msgs: &mut [Value], from_name: &str, to_name: &str, to_tpath: &Path) {
+    if from_name == to_name {
+        return;
+    }
+    let to_tpath_s = to_tpath.to_string_lossy().into_owned();
+    for msg in msgs.iter_mut().take(2) {
+        let Some(txt) = msg["content"].as_str() else { continue };
+        let mut updated = txt.to_string();
+        for sep in ['/', '\\'] {
+            let needle = format!(".nib{sep}agents{sep}{from_name}{sep}transcript.json");
+            if let Some(idx) = updated.find(&needle) {
+                let end = idx + needle.len();
+                let start = updated[..idx]
+                    .rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                updated.replace_range(start..end, &to_tpath_s);
+            }
+        }
+        updated = updated.replace(
+            &format!("You are agent \"{from_name}\"."),
+            &format!("You are agent \"{to_name}\"."),
+        );
+        msg["content"] = json!(updated);
+    }
 }
 
 /// Make every tool result follow the assistant call that asked for it, and every call have a result.
@@ -1561,6 +1754,9 @@ struct Agent {
     empties: u64,
     ctx: u64,
     cost: f64,
+    parent_chat: Option<String>,
+    by_model: BTreeMap<String, ModelStats>,
+    model_switches: Vec<Value>,
     start: Instant,
     bg: u64,
     quiet: bool,
@@ -1626,12 +1822,35 @@ impl Agent {
         write_atomic(&tpath, &s);
         self.last_written = s;
         drop(_lock);
-        let meta = json!({
+        let by_model_json: serde_json::Map<String, Value> = self
+            .by_model
+            .iter()
+            .map(|(m, st)| {
+                (
+                    m.clone(),
+                    json!({
+                        "turns": st.turns,
+                        "tok_in": st.tok_in,
+                        "tok_cached": st.tok_cached,
+                        "tok_out": st.tok_out,
+                        "cost_usd": st.cost_usd
+                    }),
+                )
+            })
+            .collect();
+        let mut meta = json!({
             "status": status, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
             "tok_cached": self.tok_cached, "ctx": self.ctx, "cost_usd": self.cost,
             "elapsed_s": self.start.elapsed().as_secs(), "model": self.cfg["model"],
-            "pid": process::id(), "updated_ms": now_ms() as u64
+            "pid": process::id(), "updated_ms": now_ms() as u64,
+            "by_model": Value::Object(by_model_json)
         });
+        if let Some(ref p) = self.parent_chat {
+            meta["parent_chat"] = json!(p);
+        }
+        if !self.model_switches.is_empty() {
+            meta["model_switches"] = json!(self.model_switches);
+        }
         write_atomic(&self.dir.join("meta.json"), &meta.to_string());
     }
 
@@ -2203,8 +2422,27 @@ impl Agent {
         Err(last)
     }
 
+    fn record_model_switch(&mut self, from: &str, to: &str, source: &str) {
+        if from.is_empty() || from == to {
+            return;
+        }
+        let rec = json!({
+            "t": now_ms() as u64,
+            "turn": self.turn,
+            "from": from,
+            "to": to,
+            "source": source,
+            "tok_in": self.tok_in,
+            "tok_cached": self.tok_cached,
+            "tok_out": self.tok_out,
+            "cost_usd": self.cost
+        });
+        self.model_switches.push(rec.clone());
+        self.event("model_switch", rec);
+    }
+
     fn call_model(&mut self) -> Result<(Value, bool), String> {
-        repair_pairs(&mut self.msgs);
+        canonicalize_transcript_msgs(&mut self.msgs);
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         if win > 0 && self.ctx * 4 > win * 3 {
             let n = elide_old(&mut self.msgs, 12);
@@ -2473,8 +2711,8 @@ impl Agent {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let pin = self.cfg["price_in_per_m"].as_f64().unwrap_or(0.0) / 1e6;
-        let pout = self.cfg["price_out_per_m"].as_f64().unwrap_or(0.0) / 1e6;
+        let start_turn = self.turn;
+        let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         self.save("running");
         loop {
             if self.handle_interrupt() {
@@ -2484,7 +2722,9 @@ impl Agent {
                 self.msgs.push(w);
             }
             self.drain_inbox();
-            let over = if max_turns > 0 && self.turn >= max_turns {
+            let over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
+                Some("step_turns")
+            } else if max_turns > 0 && self.turn >= max_turns {
                 Some("max_turns")
             } else if max_cost > 0.0 && self.cost >= max_cost {
                 Some("max_cost_usd")
@@ -2495,6 +2735,11 @@ impl Agent {
             };
             if let Some(why) = over {
                 self.event("stop", json!({"reason": why}));
+                if why == "step_turns" {
+                    self.save("idle");
+                    eprintln!("nib: paused at {why} {}", self.meter());
+                    return 0;
+                }
                 self.save(if self.interactive { "idle" } else { "limit" });
                 eprintln!("nib: stopped at {why} {}", self.meter());
                 return 2;
@@ -2518,11 +2763,19 @@ impl Agent {
             let u = &resp["usage"];
             let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
             let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            let cur_model = self.cfg["model"].as_str().unwrap_or("").to_string();
+            let turn_cost = compute_turn_cost(&self.cfg, &cur_model, u, pi, po);
             self.tok_in += pi;
             self.tok_out += po;
             self.tok_cached += pc;
             self.ctx = pi + po;
-            self.cost += pi as f64 * pin + po as f64 * pout;
+            self.cost += turn_cost;
+            let entry = self.by_model.entry(cur_model.clone()).or_default();
+            entry.turns += 1;
+            entry.tok_in += pi;
+            entry.tok_cached += pc;
+            entry.tok_out += po;
+            entry.cost_usd += turn_cost;
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
@@ -2547,7 +2800,7 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.msgs.push(am);
-            self.event("assistant", json!({"content": content, "calls": calls.len(), "in": pi, "cached": pc, "out": po}));
+            self.event("assistant", json!({"model": cur_model, "content": content, "calls": calls.len(), "in": pi, "cached": pc, "out": po, "cost_usd": turn_cost}));
             if calls.is_empty() && textual {
                 self.msgs.push(json!({"role": "user", "content":
                     "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the goal is reached."}));
@@ -4115,6 +4368,9 @@ fn open_ephemeral_agent(dir: PathBuf, cfg: Value) -> Agent {
         empties: 0,
         ctx: 0,
         cost: 0.0,
+        parent_chat: None,
+        by_model: BTreeMap::new(),
+        model_switches: vec![],
         start: Instant::now(),
         bg: 0,
         quiet,
@@ -4139,11 +4395,45 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
     };
     let mut msgs: Vec<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     let last_written = if msgs.is_empty() { String::new() } else { raw.unwrap_or_default() };
-    repair_pairs(&mut msgs);
+    canonicalize_transcript_msgs(&mut msgs);
     let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
+    let self_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let explicit_parent = cfg["parent_chat"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| env::var("NIB_PARENT_CHAT").ok().filter(|s| !s.trim().is_empty()));
+    let copied_from = if prev_meta.is_null() && !msgs.is_empty() && !self_name.is_empty() {
+        detect_copied_parent_chat(&msgs, &self_name)
+    } else {
+        None
+    };
+    if let Some(ref src) = copied_from {
+        rewrite_copied_agent_context(&mut msgs, src, &self_name, &tpath);
+    }
+    let parent_chat = explicit_parent
+        .or_else(|| prev_meta["parent_chat"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+        .or(copied_from.clone());
+    let mut by_model: BTreeMap<String, ModelStats> = BTreeMap::new();
+    if let Some(bm) = prev_meta["by_model"].as_object() {
+        for (m, v) in bm {
+            by_model.insert(
+                m.clone(),
+                ModelStats {
+                    turns: v["turns"].as_u64().unwrap_or(0),
+                    tok_in: v["tok_in"].as_u64().unwrap_or(0),
+                    tok_cached: v["tok_cached"].as_u64().unwrap_or(0),
+                    tok_out: v["tok_out"].as_u64().unwrap_or(0),
+                    cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
+                },
+            );
+        }
+    }
+    let model_switches = prev_meta["model_switches"].as_array().cloned().unwrap_or_default();
     let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
     let quiet = !interactive && env::var("NIB_QUIET").is_ok();
-    Agent {
+    let mut agent = Agent {
         dir,
         cfg,
         msgs,
@@ -4155,6 +4445,9 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
         empties: 0,
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
+        parent_chat,
+        by_model,
+        model_switches,
         start: Instant::now(),
         bg: 0,
         quiet,
@@ -4168,7 +4461,15 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
         repeats: 0,
         acp_sink: None,
         work_dir: None,
+    };
+    let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
+    let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
+    if let Some(ref src) = copied_from {
+        agent.event("copied_chat", json!({"parent_chat": src, "to_model": cur_model, "msgs": agent.msgs.len()}));
+    } else if !prev_model.is_empty() && !cur_model.is_empty() && prev_model != cur_model {
+        agent.record_model_switch(&prev_model, &cur_model, "resume");
     }
+    agent
 }
 
 fn run_goal_loop(agent: &mut Agent, root: &Path, name: &str, initial_prompt: Option<&str>) -> i32 {
@@ -4477,11 +4778,21 @@ fn resolve_goal_text(goal: &str, stdin: &mut dyn Read) -> Result<String, String>
 
 fn cmd_run(root: &Path, args: &[String]) -> i32 {
     let parsed = parse_run_args(args, true).unwrap_or_else(|e| die(&e));
-    let goal = parsed.goal.unwrap_or_else(|| die("run needs a goal"));
-    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let dir = agents_dir(root).join(&name);
+    let has_existing_transcript = !parsed.fresh
+        && fs::read_to_string(dir.join("transcript.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .is_some_and(|v| !v.is_empty());
+    let goal = match parsed.goal {
+        Some(g) => Some(g),
+        None if has_existing_transcript && !parsed.detach => None,
+        None => die("run needs a goal (or an existing transcript.json to continue)"),
+    };
+    validate_agent_name(&name).unwrap_or_else(|e| die(&e));
     if parsed.detach {
+        let goal_s = goal.unwrap_or_else(|| die("run needs a goal"));
         if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
             die(&format!("agent {name} is already running; use nib msg {name} <text>"));
         }
@@ -4489,13 +4800,13 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         if parsed.fresh {
             clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
         }
-        if goal == "-" || goal == "@-" {
+        if goal_s == "-" || goal_s == "@-" {
             die("cannot combine -d with stdin goal '-'");
         }
         let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
         let log = fs::File::create(dir.join("run.log")).unwrap_or_else(|e| die(&format!("{e}")));
         let mut c = Command::new(exe);
-        c.args(build_detached_run_args(&name, &parsed.over, &goal));
+        c.args(build_detached_run_args(&name, &parsed.over, &goal_s));
         c.env("NIB_ROOT", root).env("NIB_QUIET", "1").stdin(Stdio::null()).stderr(log.try_clone().unwrap()).stdout(log);
         #[cfg(unix)]
         unsafe {
@@ -4518,7 +4829,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         cfg["max_turns"] = json!(1);
     }
     let ephemeral = no_tools && !parsed.name_explicit;
-    let goal_text = resolve_goal_text(&goal, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e));
+    let goal_text = goal.map(|g| resolve_goal_text(&g, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e)));
     let tpath = dir.join("transcript.json");
     let mut a = if ephemeral {
         open_ephemeral_agent(dir, cfg)
@@ -4534,11 +4845,15 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         open_agent(dir, cfg, false, false)
     };
     if a.msgs.is_empty() {
-        a.msgs = build_initial_messages(root, &a.cfg, &name, &tpath, &goal_text);
+        let gtxt = goal_text.as_deref().unwrap_or_else(|| die("run needs a goal"));
+        a.msgs = build_initial_messages(root, &a.cfg, &name, &tpath, gtxt);
+        a.event("start", json!({"model": a.cfg["model"], "goal": truncate(gtxt, 2000)}));
+    } else if let Some(ref gtxt) = goal_text {
+        a.msgs.push(json!({"role": "user", "content": gtxt}));
+        a.event("start", json!({"model": a.cfg["model"], "goal": truncate(gtxt, 2000)}));
     } else {
-        a.msgs.push(json!({"role": "user", "content": goal_text}));
+        a.event("resume", json!({"model": a.cfg["model"], "msgs": a.msgs.len()}));
     }
-    a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&goal_text, 2000)}));
     a.run()
 }
 
@@ -4747,6 +5062,17 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                 agent.start.elapsed().as_secs(),
                 bytes
             );
+            if let Some(ref parent) = agent.parent_chat {
+                println!("parent_chat={parent}");
+            }
+            if agent.by_model.len() > 1 {
+                for (m, st) in &agent.by_model {
+                    println!(
+                        "  model={} turns={} in={} cached={} out={} cost=${:.6}",
+                        m, st.turns, st.tok_in, st.tok_cached, st.tok_out, st.cost_usd
+                    );
+                }
+            }
         }
         "/model" => {
             if rest.is_empty() {
@@ -4756,6 +5082,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                     println!("  [{}] {:<28} {}", idx + 1, m.id, m.label);
                 }
             } else {
+                let prev_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
                 let providers = detect_providers();
                 let models = ready_models(&providers);
                 let picked = if let Ok(n) = rest.parse::<usize>() {
@@ -4777,7 +5104,12 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                 };
                 if let Some(choice) = picked {
                     apply_model_choice(&mut agent.cfg, &choice);
-                    println!("model -> {}", agent.cfg["model"].as_str().unwrap_or(""));
+                    let new_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
+                    if prev_model != new_model {
+                        agent.record_model_switch(&prev_model, &new_model, "interactive");
+                        agent.save("idle");
+                    }
+                    println!("model -> {new_model}");
                 }
             }
         }
@@ -5143,12 +5475,41 @@ fn main() {
             let mut rest = args[1..].to_vec();
             if parse_run_args(&rest, true).is_ok_and(|p| p.goal.is_none()) {
                 if !io::stdin().is_terminal() {
-                    rest.push("-".to_string());
+                    let has_existing_transcript = parse_run_args(&rest, true).is_ok_and(|p| {
+                        !p.fresh
+                            && fs::read_to_string(agents_dir(&root).join(&p.name).join("transcript.json"))
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                                .is_some_and(|v| !v.is_empty())
+                    });
+                    let mut stdin_peek = String::new();
+                    if io::stdin().read_to_string(&mut stdin_peek).is_ok() && !stdin_peek.trim().is_empty() {
+                        let p = root.join(format!(".nib/.stdin-goal-{}.tmp", process::id()));
+                        let _ = fs::create_dir_all(root.join(".nib"));
+                        if fs::write(&p, &stdin_peek).is_ok() {
+                            rest.push(format!("@{}", p.display()));
+                        } else {
+                            rest.push("-".to_string());
+                        }
+                    } else if !has_existing_transcript {
+                        die("empty goal on stdin");
+                    }
                 } else {
-                    die("usage: nib -p [-m MODEL] [--fresh] <goal|@file|-> [key=value ...]");
+                    let has_existing_transcript = parse_run_args(&rest, true).is_ok_and(|p| {
+                        !p.fresh
+                            && fs::read_to_string(agents_dir(&root).join(&p.name).join("transcript.json"))
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                                .is_some_and(|v| !v.is_empty())
+                    });
+                    if !has_existing_transcript {
+                        die("usage: nib -p [-m MODEL] [--fresh] <goal|@file|-> [key=value ...]");
+                    }
                 }
             }
-            bin_dispatch(&root, "run", &rest).unwrap_or_else(|| cmd_run(&root, &rest))
+            let code = bin_dispatch(&root, "run", &rest).unwrap_or_else(|| cmd_run(&root, &rest));
+            let _ = fs::remove_file(root.join(format!(".nib/.stdin-goal-{}.tmp", process::id())));
+            code
         }
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
@@ -5270,6 +5631,9 @@ mod tests {
             empties: 0,
             ctx: 0,
             cost: 0.0,
+            parent_chat: None,
+            by_model: BTreeMap::new(),
+            model_switches: vec![],
             start: Instant::now(),
             bg: 0,
             quiet: true,
@@ -5869,6 +6233,9 @@ print(json.dumps(out))
             empties: 0,
             ctx: prev["ctx"].as_u64().unwrap_or(0),
             cost: prev["cost_usd"].as_f64().unwrap_or(0.0),
+            parent_chat: None,
+            by_model: BTreeMap::new(),
+            model_switches: vec![],
             start: Instant::now(),
             bg: 0,
             quiet: true,
@@ -7066,5 +7433,160 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
         let unknown_resp = rpc_lines.iter().find(|v| v["id"] == 6).unwrap();
         assert_eq!(unknown_resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_canonicalize_transcript_strips_provider_fields_and_sanitizes_tool_ids() {
+        let mut msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Checking files"}],
+                "reasoning_content": "private model thought",
+                "reasoning": "another provider field",
+                "tool_calls": [{
+                    "id": "call.ds:0/bad",
+                    "type": "function",
+                    "index": 0,
+                    "function": {"name": "bash", "arguments": {"command": "ls"}}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call.ds:0/bad",
+                "name": "bash",
+                "content": "file.py"
+            }),
+            json!({
+                "role": "assistant",
+                "content": "clean",
+                "tool_calls": []
+            }),
+        ];
+        canonicalize_transcript_msgs(&mut msgs);
+        assert_eq!(msgs.len(), 3);
+        let a0 = &msgs[0];
+        assert!(a0.get("reasoning_content").is_none());
+        assert!(a0.get("reasoning").is_none());
+        assert_eq!(a0["content"], "Checking files");
+        let mapped_id = a0["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(mapped_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_eq!(a0["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
+
+        let t1 = &msgs[1];
+        assert!(t1.get("name").is_none());
+        assert_eq!(t1["tool_call_id"], mapped_id);
+        assert_eq!(t1["content"], "file.py");
+
+        assert!(msgs[2].get("tool_calls").is_none());
+
+        // Cross-provider Anthropic payload must also preserve the mapped ID and zero private keys.
+        let ant = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &msgs, false, false);
+        assert_eq!(ant["messages"][0]["content"][1]["id"], mapped_id);
+        assert_eq!(ant["messages"][1]["content"][0]["tool_use_id"], mapped_id);
+    }
+
+    #[test]
+    fn test_copy_chat_json_parent_id_continue_and_per_model_cost() {
+        let tmp = TempDir::new("copy-chat-cost");
+        let root = &tmp.0;
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "", "reasoning_content": "ds thought",
+                    "tool_calls": [{"id": "ds:call.0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo step1 > out.txt\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "cost_usd": 0.0001}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "call_carb_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo step2 >> out.txt\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 2000, "completion_tokens": 300, "cost_usd": 0.0}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "ROUTED_DONE", "reasoning": "qwen thought"
+                }}],
+                "usage": {"prompt_tokens": 1500, "completion_tokens": 100}
+            })),
+        ]);
+
+        // Step 1: Chat `ds` on DeepSeek for 1 turn (step_turns=1).
+        let ds_dir = agents_dir(root).join("ds");
+        fs::create_dir_all(ds_dir.join("inbox")).unwrap();
+        fs::create_dir_all(ds_dir.join("out")).unwrap();
+        let mut ds_cfg = defaults();
+        ds_cfg["model"] = json!("deepseek-v4.1");
+        ds_cfg["api_base"] = json!(base.clone());
+        ds_cfg["api_format"] = json!("openai");
+        ds_cfg["step_turns"] = json!(1);
+        let mut ds_agent = open_agent(ds_dir.clone(), ds_cfg, false, false);
+        ds_agent.work_dir = Some(root.to_path_buf());
+        let ds_tpath = ds_dir.join("transcript.json");
+        ds_agent.msgs = build_initial_messages(root, &ds_agent.cfg, "ds", &ds_tpath, "write step1 & step2");
+        assert_eq!(ds_agent.run(), 0);
+        let ds_meta = read_meta(&ds_dir);
+        assert!((ds_meta["cost_usd"].as_f64().unwrap() - 0.0001).abs() < 1e-9);
+        assert_eq!(ds_meta["by_model"]["deepseek-v4.1"]["turns"], 1);
+
+        // Step 2: Copy `ds/transcript.json` -> `carb/transcript.json` and run 1 step on Carbon.
+        let carb_dir = agents_dir(root).join("carb");
+        fs::create_dir_all(carb_dir.join("inbox")).unwrap();
+        fs::create_dir_all(carb_dir.join("out")).unwrap();
+        fs::copy(ds_dir.join("transcript.json"), carb_dir.join("transcript.json")).unwrap();
+        let mut carb_cfg = defaults();
+        carb_cfg["model"] = json!("gemini-4-carbon");
+        carb_cfg["api_base"] = json!(base.clone());
+        carb_cfg["api_format"] = json!("openai");
+        carb_cfg["step_turns"] = json!(1);
+        let mut carb_agent = open_agent(carb_dir.clone(), carb_cfg, false, false);
+        carb_agent.work_dir = Some(root.to_path_buf());
+        assert_eq!(carb_agent.parent_chat.as_deref(), Some("ds"));
+        assert!(carb_agent.msgs[0]["content"].as_str().unwrap().contains(&carb_dir.join("transcript.json").to_string_lossy().into_owned()));
+        assert!(!carb_agent.msgs[0]["content"].as_str().unwrap().contains(&ds_dir.join("transcript.json").to_string_lossy().into_owned()));
+        assert_eq!(carb_agent.run(), 0);
+        let carb_meta = read_meta(&carb_dir);
+        assert_eq!(carb_meta["parent_chat"], "ds");
+        assert_eq!(carb_meta["by_model"]["gemini-4-carbon"]["turns"], 1);
+
+        // Step 3: Copy `carb/transcript.json` -> `qw/transcript.json` and finish on Qwen with model_prices fallback.
+        let qw_dir = agents_dir(root).join("qw");
+        fs::create_dir_all(qw_dir.join("inbox")).unwrap();
+        fs::create_dir_all(qw_dir.join("out")).unwrap();
+        fs::copy(carb_dir.join("transcript.json"), qw_dir.join("transcript.json")).unwrap();
+        let mut qw_cfg = defaults();
+        qw_cfg["model"] = json!("qwen3.5");
+        qw_cfg["api_base"] = json!(base);
+        qw_cfg["api_format"] = json!("openai");
+        qw_cfg["model_prices"] = json!({"qwen3.5": {"in": 1.0, "out": 2.0}});
+        let mut qw_agent = open_agent(qw_dir.clone(), qw_cfg, false, false);
+        qw_agent.work_dir = Some(root.to_path_buf());
+        assert_eq!(qw_agent.parent_chat.as_deref(), Some("carb"));
+        assert_eq!(qw_agent.run(), 0);
+        let out_txt = fs::read_to_string(root.join("out.txt")).unwrap();
+        assert!(out_txt.contains("step1") && out_txt.contains("step2"), "unexpected out.txt: {out_txt}");
+        let qw_meta = read_meta(&qw_dir);
+        assert_eq!(qw_meta["parent_chat"], "carb");
+        let expected_qw_cost = 1500.0 * 1.0 / 1e6 + 100.0 * 2.0 / 1e6;
+        assert!((qw_meta["cost_usd"].as_f64().unwrap() - expected_qw_cost).abs() < 1e-9);
+        assert_eq!(qw_meta["by_model"]["qwen3.5"]["turns"], 1);
+
+        // Verify sanitized tool call ID in outgoing requests across providers & final output on disk.
+        let (_u1, b1, _h1) = req_rx.recv().unwrap();
+        assert_eq!(b1["model"], "deepseek-v4.1");
+        let (_u2, b2, _h2) = req_rx.recv().unwrap();
+        assert_eq!(b2["model"], "gemini-4-carbon");
+        let ds_id_sent = b2["messages"][2]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(ds_id_sent.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_eq!(b2["messages"][3]["tool_call_id"], ds_id_sent);
+        let (_u3, b3, _h3) = req_rx.recv().unwrap();
+        assert_eq!(b3["model"], "qwen3.5");
+        handle.join().unwrap();
+
+        let total_routed_cost = ds_meta["cost_usd"].as_f64().unwrap()
+            + carb_meta["cost_usd"].as_f64().unwrap()
+            + qw_meta["cost_usd"].as_f64().unwrap();
+        assert!((total_routed_cost - (0.0001 + expected_qw_cost)).abs() < 1e-9);
     }
 }
