@@ -1,0 +1,1245 @@
+#!/usr/bin/env python3
+"""nib swarm plugin: cheap-model context curator and personalized "For You" feeds.
+
+Solves two multi-agent scaling walls without modifying the nib Rust kernel:
+  1. Board noise: instead of broadcasting every board post to every agent, an
+     asynchronous cheap-model (or adaptive heuristic) curator scores each post
+     against each agent's role, topics, and files, raising the relevance bar as
+     the swarm grows so each agent reads a compact personalized "For You" feed.
+  2. Context bloat: monitors `.nib/agents/<name>/transcript.json` and summarizes
+     stale middle turns with a cheap model while preserving the system/task
+     prefix, valid tool_call/tool pairs, and recent turns, saving immutable
+     pre-compaction snapshots before updating atomically via `nib _edit`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "curator_model": "",
+    "context_window": 128000,
+    "compact_trigger_ratio": 0.65,
+    "keep_recent_msgs": 6,
+    "base_threshold": 0.35,
+    "max_threshold": 0.78,
+    "notify_threshold": 0.72,
+    "feed_limit": 8,
+    "auto_archive_snapshots": True,
+}
+
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_.-]+)")
+WORD_RE = re.compile(r"[a-z0-9_./:-]{3,}")
+REF_RE = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+(?::\d+(?:-\d+)?)?")
+
+STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "your",
+    "have", "will", "not", "are", "was", "were", "can", "all", "any",
+    "use", "using", "agent", "worker", "task", "check", "file", "files",
+})
+
+ROLE_KIND_BONUS: dict[str, dict[str, float]] = {
+    "coordinator": {"finding": 0.25, "refutation": 0.25, "artifact": 0.22, "handoff": 0.24, "question": 0.18, "status": -0.05},
+    "hunter": {"refutation": 0.24, "handoff": 0.20, "question": 0.16, "finding": 0.12, "artifact": 0.10, "status": -0.25},
+    "refuter": {"finding": 0.28, "artifact": 0.22, "question": 0.14, "refutation": 0.05, "status": -0.28},
+    "patcher": {"finding": 0.26, "artifact": 0.22, "refutation": 0.16, "handoff": 0.18, "status": -0.25},
+    "verifier": {"finding": 0.24, "artifact": 0.26, "refutation": 0.18, "status": -0.25},
+    "worker": {"handoff": 0.20, "question": 0.16, "finding": 0.14, "refutation": 0.16, "status": -0.22},
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_root(explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    env_root = os.environ.get("NIB_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+    cwd = Path.cwd().resolve()
+    for d in (cwd, *cwd.parents):
+        if (d / ".nib").is_dir():
+            return d
+    return cwd
+
+
+def resolve_nib_bin() -> str:
+    env_bin = os.environ.get("NIB_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("nib")
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "nib"
+    if local_bin.is_file():
+        return str(local_bin)
+    return "nib"
+
+
+def swarm_dir(root: Path) -> Path:
+    return root / ".nib" / "swarm"
+
+
+@contextmanager
+def swarm_lock(root: Path):
+    sdir = swarm_dir(root)
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / ".lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def load_config(root: Path) -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    nib_cfg = read_json(root / ".nib" / "config.json", {})
+    if isinstance(nib_cfg, dict) and isinstance(nib_cfg.get("context_window"), int) and nib_cfg["context_window"] > 0:
+        cfg["context_window"] = nib_cfg["context_window"]
+    sw_cfg = read_json(swarm_dir(root) / "config.json", {})
+    if isinstance(sw_cfg, dict):
+        for k, v in sw_cfg.items():
+            if v is not None:
+                cfg[k] = v
+    return cfg
+
+
+def ensure_swarm_dirs(root: Path) -> Path:
+    sdir = swarm_dir(root)
+    for sub in ("profiles", "feeds", "snapshots"):
+        (sdir / sub).mkdir(parents=True, exist_ok=True)
+    cfg_path = sdir / "config.json"
+    if not cfg_path.is_file():
+        write_atomic(cfg_path, json.dumps(load_config(root), indent=2) + "\n")
+    board_path = sdir / "board.jsonl"
+    if not board_path.is_file():
+        board_path.write_text("", encoding="utf-8")
+    return sdir
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def append_jsonl(path: Path, item: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def extract_keywords(text: str) -> set[str]:
+    return {w for w in WORD_RE.findall((text or "").lower()) if w not in STOPWORDS}
+
+
+def extract_refs(text: str) -> list[str]:
+    seen: list[str] = []
+    for m in REF_RE.findall(text or ""):
+        if m not in seen:
+            seen.append(m)
+    return seen
+
+
+def split_csv_or_list(items: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in items or []:
+        for part in str(raw).split(","):
+            s = part.strip()
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def discover_agents(root: Path) -> dict[str, dict[str, Any]]:
+    """Return merged agent profiles from .nib/swarm/profiles and .nib/agents."""
+    sdir = swarm_dir(root)
+    profiles: dict[str, dict[str, Any]] = {}
+
+    prof_dir = sdir / "profiles"
+    if prof_dir.is_dir():
+        for p in sorted(prof_dir.glob("*.json")):
+            data = read_json(p, None)
+            if isinstance(data, dict):
+                name = str(data.get("name") or p.stem)
+                profiles[name] = data
+
+    agents_root = root / ".nib" / "agents"
+    if agents_root.is_dir():
+        for d in sorted(p for p in agents_root.iterdir() if p.is_dir()):
+            name = d.name
+            meta = read_json(d / "meta.json", {})
+            if not isinstance(meta, dict):
+                meta = {}
+            prof = dict(profiles.get(name, {"name": name, "role": "coordinator" if name == "main" else "worker"}))
+            prof.setdefault("topics", [])
+            prof.setdefault("files", [])
+            prof.setdefault("exclude_topics", [])
+            if meta.get("model") and not prof.get("model"):
+                prof["model"] = meta["model"]
+            if not prof["topics"]:
+                tpath = d / "transcript.json"
+                msgs = read_json(tpath, [])
+                if isinstance(msgs, list):
+                    user_texts = [
+                        str(m.get("content") or "")
+                        for m in msgs[:4]
+                        if isinstance(m, dict) and m.get("role") == "user"
+                    ]
+                    joined = " ".join(user_texts)
+                    if joined:
+                        prof["topics"] = sorted(extract_keywords(joined))[:16]
+                        if not prof["files"]:
+                            prof["files"] = extract_refs(joined)[:8]
+            profiles[name] = prof
+    return profiles
+
+
+def adaptive_threshold(n_agents: int, cfg: dict[str, Any]) -> float:
+    base = float(cfg.get("base_threshold", 0.35))
+    top = float(cfg.get("max_threshold", 0.78))
+    if n_agents <= 5:
+        return round(base, 4)
+    scale = min(1.0, math.log1p(n_agents - 5) / math.log1p(95))
+    return round(base + scale * (top - base), 4)
+
+
+def run_nib_say(root: Path, model: str, prompt: str, timeout_s: int = 45) -> str:
+    nib_bin = resolve_nib_bin()
+    say_bin = root / ".nib" / "bin" / "say"
+    env = dict(os.environ)
+    env["NIB_ROOT"] = str(root)
+    env["NIB_BIN"] = nib_bin
+    env["NIB_QUIET"] = "1"
+    if say_bin.is_file() and os.access(say_bin, os.X_OK):
+        cmd = [str(say_bin), "-q"]
+        if model:
+            cmd += ["-m", model]
+        cmd.append("-")
+    else:
+        cmd = [nib_bin, "_run", "--no-tools"]
+        if model:
+            cmd += ["-m", model]
+        cmd.append("-")
+    proc = subprocess.run(
+        cmd,
+        input=prompt,
+        capture_output=True,
+        text=True,
+        cwd=str(root),
+        env=env,
+        timeout=timeout_s,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"nib say rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}")
+    return (proc.stdout or "").strip()
+
+
+def extract_json_payload(raw: str) -> Any:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    for open_ch, close_ch in (("[", "]"), ("{", "}")):
+        i = text.find(open_ch)
+        j = text.rfind(close_ch)
+        if i != -1 and j > i:
+            try:
+                return json.loads(text[i : j + 1])
+            except Exception:
+                continue
+    raise ValueError(f"could not parse JSON from curator response: {text[:160]}")
+
+
+def heuristic_score_post(
+    post: dict[str, Any],
+    agent: str,
+    profile: dict[str, Any],
+    authored_ids: set[str],
+) -> tuple[float, str, bool]:
+    role = str(profile.get("role") or "worker").lower()
+    kind = str(post.get("kind") or "status").lower()
+    mentions = {str(m).lower() for m in (post.get("mentions") or [])}
+    is_direct_mention = agent.lower() in mentions or "all" in mentions
+    is_reply_to_me = bool(post.get("reply_to") and post.get("reply_to") in authored_ids)
+    is_urgent = bool(post.get("priority") == "urgent" or is_direct_mention or is_reply_to_me)
+
+    post_text = " ".join([
+        str(post.get("title") or ""),
+        str(post.get("body") or ""),
+        " ".join(str(t) for t in (post.get("tags") or [])),
+        " ".join(str(r) for r in (post.get("refs") or [])),
+    ])
+    post_kw = extract_keywords(post_text)
+    prof_topics = {t.lower() for t in (profile.get("topics") or []) if str(t).strip()}
+    prof_topics_kw = set()
+    for t in prof_topics:
+        prof_topics_kw.add(t)
+        prof_topics_kw.update(extract_keywords(t))
+
+    exclude_kw = {t.lower() for t in (profile.get("exclude_topics") or []) if str(t).strip()}
+    topic_hits = sorted(post_kw & prof_topics_kw)
+    for t in prof_topics:
+        if t in post_text.lower() and t not in topic_hits:
+            topic_hits.append(t)
+
+    post_refs = [str(r).lower() for r in (post.get("refs") or [])] + [r.lower() for r in extract_refs(post_text)]
+    prof_files = [str(f).lower().rstrip("*") for f in (profile.get("files") or []) if str(f).strip()]
+    file_hits: list[str] = []
+    for pf in prof_files:
+        for pr in post_refs:
+            if pf in pr or pr.split(":", 1)[0] in pf:
+                file_hits.append(pr)
+        if pf and pf in post_text.lower() and pf not in file_hits:
+            file_hits.append(pf)
+
+    base = 0.22
+    role_adj = ROLE_KIND_BONUS.get(role, ROLE_KIND_BONUS["worker"]).get(kind, 0.0)
+    topic_score = min(0.42, 0.16 * len(topic_hits))
+    file_score = min(0.35, 0.25 if file_hits else 0.0)
+    exclude_pen = 0.25 if (exclude_kw & post_kw) else 0.0
+
+    score = base + role_adj + topic_score + file_score - exclude_pen
+    if is_urgent:
+        score = max(score, 0.95)
+    score = round(max(0.0, min(1.0, score)), 4)
+
+    reasons: list[str] = []
+    if is_direct_mention:
+        reasons.append(f"mentions @{agent}")
+    if is_reply_to_me:
+        reasons.append("reply to your post")
+    if file_hits:
+        reasons.append(f"file match ({file_hits[0]})")
+    if topic_hits:
+        reasons.append(f"topics ({', '.join(topic_hits[:3])})")
+    if role_adj >= 0.20:
+        reasons.append(f"{role} <- {kind}")
+    elif not reasons:
+        reasons.append(f"low overlap ({kind})")
+    return score, "; ".join(reasons), is_urgent
+
+
+def llm_score_posts(
+    root: Path,
+    model: str,
+    agent: str,
+    profile: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> dict[str, tuple[float, str]] | None:
+    if not candidates:
+        return {}
+    compact_posts = []
+    for p in candidates[-30:]:
+        compact_posts.append({
+            "id": p.get("id"),
+            "author": p.get("author"),
+            "kind": p.get("kind"),
+            "title": p.get("title"),
+            "body": str(p.get("body") or "")[:240],
+            "refs": p.get("refs", [])[:4],
+            "tags": p.get("tags", [])[:6],
+            "mentions": p.get("mentions", []),
+        })
+    prompt = (
+        "You are an asynchronous context-feed classifier for a multi-agent swarm.\n"
+        "Score each board post from 0.0 to 1.0 for how actionable and relevant it is to the target agent.\n"
+        "High (>=0.75): refutes/confirms their slice, shares an entry point or blocker affecting their files, or answers their question.\n"
+        "Low (<=0.30): unrelated component status chatter.\n"
+        "Output ONLY a JSON array of objects: [{\"id\":\"...\",\"score\":0.0,\"reason\":\"short phrase\"}].\n\n"
+        f"Target agent: {json.dumps({'name': agent, 'role': profile.get('role'), 'topics': profile.get('topics', []), 'files': profile.get('files', [])})}\n"
+        f"Posts: {json.dumps(compact_posts)}\n"
+    )
+    try:
+        raw = run_nib_say(root, model, prompt, timeout_s=45)
+        parsed = extract_json_payload(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            parsed = parsed["items"]
+        if not isinstance(parsed, list):
+            return None
+        scores: dict[str, tuple[float, str]] = {}
+        for row in parsed:
+            if not isinstance(row, dict):
+                continue
+            pid = str(row.get("id") or "").strip()
+            if not pid:
+                continue
+            try:
+                sc = float(row.get("score", 0.0))
+            except (TypeError, ValueError):
+                continue
+            sc = round(max(0.0, min(1.0, sc)), 4)
+            reason = str(row.get("reason") or "curator").strip()[:100]
+            scores[pid] = (sc, reason)
+        return scores if scores else None
+    except Exception:
+        return None
+
+
+def score_agent_feed(
+    root: Path,
+    cfg: dict[str, Any],
+    profiles: dict[str, dict[str, Any]],
+    board: list[dict[str, Any]],
+    agent: str,
+    model_override: str = "",
+    heuristic_only: bool = False,
+    limit: int | None = None,
+    notify: bool = False,
+) -> dict[str, Any]:
+    sdir = swarm_dir(root)
+    profile = profiles.get(agent, {"name": agent, "role": "worker", "topics": [], "files": []})
+    n_agents = max(1, len(profiles))
+    threshold = adaptive_threshold(n_agents, cfg)
+    max_items = limit if limit is not None else int(cfg.get("feed_limit", 8))
+    curator_model = "" if heuristic_only else (model_override or str(cfg.get("curator_model") or "")).strip()
+
+    authored_ids = {str(p.get("id")) for p in board if p.get("author") == agent}
+    candidates = [p for p in board if p.get("author") != agent]
+
+    llm_scores: dict[str, tuple[float, str]] | None = None
+    scorer_used = "heuristic"
+    if curator_model and candidates:
+        llm_scores = llm_score_posts(root, curator_model, agent, profile, candidates)
+        if llm_scores is not None:
+            scorer_used = f"llm:{curator_model}"
+        else:
+            scorer_used = "heuristic_fallback"
+
+    scored: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    for p in candidates:
+        pid = str(p.get("id") or "")
+        h_score, h_reason, urgent = heuristic_score_post(p, agent, profile, authored_ids)
+        if llm_scores and pid in llm_scores:
+            l_score, l_reason = llm_scores[pid]
+            final_score = max(l_score, 0.95) if urgent else l_score
+            reason = f"{l_reason} ({h_reason})" if urgent else l_reason
+        else:
+            final_score = h_score
+            reason = h_reason
+
+        entry = {
+            "id": pid,
+            "seq": p.get("seq"),
+            "ts_utc": p.get("ts_utc"),
+            "author": p.get("author"),
+            "kind": p.get("kind"),
+            "title": p.get("title"),
+            "body": p.get("body"),
+            "refs": p.get("refs", []),
+            "mentions": p.get("mentions", []),
+            "score": round(final_score, 4),
+            "threshold": threshold,
+            "urgent": urgent,
+            "reason": reason,
+            "scorer": scorer_used,
+        }
+        scored.append(entry)
+        if urgent or final_score >= threshold:
+            kept.append(entry)
+
+    kept.sort(key=lambda x: (1 if x["urgent"] else 0, x["score"], int(x.get("seq") or 0)), reverse=True)
+    selected = kept[:max_items]
+    dropped = max(0, len(candidates) - len(kept))
+    drop_rate = round((dropped / len(candidates)), 4) if candidates else 0.0
+
+    feeds_dir = sdir / "feeds"
+    feeds_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic(
+        feeds_dir / f"{agent}.jsonl",
+        "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in selected),
+    )
+
+    lines = [
+        f"# For You Feed: {agent}",
+        f"- updated: {utc_now()} | swarm_agents={n_agents} | threshold={threshold:.2f} | scorer={scorer_used}",
+        f"- evaluated={len(candidates)} kept={len(kept)} dropped={dropped} ({drop_rate * 100:.1f}% filtered)",
+        "",
+    ]
+    if not selected:
+        lines.append("_No high-signal cross-agent updates above threshold._")
+    for item in selected:
+        tag = "URGENT " if item["urgent"] else ""
+        refs = f" | refs: {', '.join(item['refs'][:4])}" if item["refs"] else ""
+        lines.append(
+            f"- [{tag}{item['score']:.2f}] **{item['id']}** ({item['kind']} by @{item['author']}): "
+            f"{item['title']} -- {item['body']}{refs} *(why: {item['reason']})*"
+        )
+    feed_md_path = feeds_dir / f"{agent}.md"
+    write_atomic(feed_md_path, "\n".join(lines) + "\n")
+
+    state_path = feeds_dir / f"{agent}.state.json"
+    state = read_json(state_path, {"notified_ids": []})
+    notified_ids = set(state.get("notified_ids") or [])
+    notify_min = float(cfg.get("notify_threshold", 0.72))
+
+    newly_notified: list[str] = []
+    agent_dir = root / ".nib" / "agents" / agent
+    if notify and agent_dir.is_dir():
+        to_nudge = [
+            x for x in selected
+            if x["id"] not in notified_ids and (x["urgent"] or x["score"] >= notify_min)
+        ]
+        if to_nudge:
+            summary_bits = "; ".join(f"{x['id']}({x['kind']}:{x['title'][:50]})" for x in to_nudge[:3])
+            rel_feed = os.path.relpath(feed_md_path, root)
+            msg = f"[swarm For You] {len(to_nudge)} relevant update(s): {summary_bits}. Read {rel_feed} before next edit."
+            deliver_nib_msg(root, agent, msg, sender="swarm-curator")
+            for x in to_nudge:
+                notified_ids.add(x["id"])
+                newly_notified.append(x["id"])
+
+    write_atomic(
+        state_path,
+        json.dumps({"notified_ids": sorted(notified_ids), "updated_utc": utc_now()}, indent=2) + "\n",
+    )
+
+    metric = {
+        "ts_utc": utc_now(),
+        "event": "score",
+        "agent": agent,
+        "n_agents": n_agents,
+        "evaluated": len(candidates),
+        "kept": len(kept),
+        "dropped": dropped,
+        "drop_rate": drop_rate,
+        "threshold": threshold,
+        "scorer": scorer_used,
+        "notified": len(newly_notified),
+    }
+    append_jsonl(sdir / "metrics.jsonl", metric)
+    return {**metric, "feed_md": str(feed_md_path), "items": selected}
+
+
+def deliver_nib_msg(root: Path, agent: str, text: str, sender: str = "swarm-curator") -> None:
+    inbox = root / ".nib" / "agents" / agent / "inbox"
+    if not inbox.parent.is_dir():
+        return
+    inbox.mkdir(parents=True, exist_ok=True)
+    stem = f"{time.time_ns()}-{os.getpid()}"
+    payload = f"[message from {sender}] {text}"
+    tmp = inbox / f"{stem}.tmp"
+    msg = inbox / f"{stem}.msg"
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, msg)
+
+
+def is_tool_result_msg(msg: Any) -> bool:
+    return isinstance(msg, dict) and msg.get("role") == "tool"
+
+
+def has_tool_calls(msg: Any) -> bool:
+    return isinstance(msg, dict) and msg.get("role") == "assistant" and bool(msg.get("tool_calls"))
+
+
+def repair_tool_pairs(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mirror nib's invariant: no orphan tool results and no unmatched tool_calls."""
+    cleaned: list[dict[str, Any]] = []
+    pending_ids: set[str] = set()
+    for m in msgs:
+        role = m.get("role")
+        if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
+            if pending_ids:
+                for pid in sorted(pending_ids):
+                    cleaned.append({"role": "tool", "tool_call_id": pid, "content": "[missing tool output]"})
+                pending_ids.clear()
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict) and tc.get("id"):
+                    pending_ids.add(str(tc["id"]))
+            cleaned.append(m)
+        elif role == "tool":
+            tcid = str(m.get("tool_call_id") or "")
+            if tcid and tcid in pending_ids:
+                pending_ids.remove(tcid)
+                cleaned.append(m)
+        else:
+            if pending_ids:
+                for pid in sorted(pending_ids):
+                    cleaned.append({"role": "tool", "tool_call_id": pid, "content": "[missing tool output]"})
+                pending_ids.clear()
+            cleaned.append(m)
+    if pending_ids:
+        for pid in sorted(pending_ids):
+            cleaned.append({"role": "tool", "tool_call_id": pid, "content": "[missing tool output]"})
+    return cleaned
+
+
+def choose_prefix_and_tail(msgs: list[dict[str, Any]], keep_recent: int) -> tuple[int, int]:
+    """Choose [0:prefix_end] and [tail_start:] boundaries without splitting tool pairs."""
+    n = len(msgs)
+    prefix_end = 0
+    while prefix_end < n and msgs[prefix_end].get("role") == "system":
+        prefix_end += 1
+    if prefix_end < n and msgs[prefix_end].get("role") == "user":
+        prefix_end += 1
+
+    tail_start = max(prefix_end, n - max(2, keep_recent))
+    # Never start the preserved tail on a tool result or inside an incomplete assistant->tool span.
+    while tail_start > prefix_end and is_tool_result_msg(msgs[tail_start]):
+        tail_start -= 1
+    if tail_start > prefix_end and has_tool_calls(msgs[tail_start - 1]):
+        tail_start -= 1
+    while tail_start > prefix_end and is_tool_result_msg(msgs[tail_start]):
+        tail_start -= 1
+    return prefix_end, tail_start
+
+
+def format_turn_digest(idx: int, msg: dict[str, Any]) -> str:
+    role = str(msg.get("role") or "unknown")
+    content = str(msg.get("content") or "").strip()
+    if len(content) > 320:
+        content = content[:260] + " ... " + content[-50:]
+    if role == "assistant" and isinstance(msg.get("tool_calls"), list):
+        cmds = []
+        for tc in msg["tool_calls"]:
+            fn = (tc or {}).get("function") or {}
+            args_s = str(fn.get("arguments") or "")
+            if len(args_s) > 120:
+                args_s = args_s[:120] + "..."
+            cmds.append(f"{fn.get('name', 'tool')}({args_s})")
+        return f"[{idx}] assistant tool_calls={'; '.join(cmds)} | note={content}"
+    return f"[{idx}] {role}: {content}"
+
+
+def heuristic_curate_summary(middle: list[dict[str, Any]], start_idx: int) -> str:
+    refs: list[str] = []
+    cmds: list[str] = []
+    highlights: list[str] = []
+    for offset, m in enumerate(middle):
+        idx = start_idx + offset
+        text = str(m.get("content") or "")
+        for r in extract_refs(text):
+            if r not in refs:
+                refs.append(r)
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                args_s = str(((tc or {}).get("function") or {}).get("arguments") or "")
+                try:
+                    cmd = json.loads(args_s).get("command")
+                    if cmd:
+                        cmds.append(str(cmd).replace("\n", " ")[:100])
+                except Exception:
+                    pass
+        if m.get("role") in ("assistant", "user") and text.strip():
+            line = text.strip().replace("\n", " ")[:180]
+            highlights.append(f"- [{idx}] {m.get('role')}: {line}")
+
+    parts = [f"[swarm-curator summary of turns {start_idx}..{start_idx + len(middle) - 1}]"]
+    if refs:
+        parts.append("Files/Refs: " + ", ".join(refs[:15]))
+    if cmds:
+        parts.append("Commands Run: " + " | ".join(cmds[-8:]))
+    if highlights:
+        parts.append("Key Notes:\n" + "\n".join(highlights[:10]))
+    return "\n".join(parts)
+
+
+def curate_agent_transcript(
+    root: Path,
+    cfg: dict[str, Any],
+    agent: str,
+    model_override: str = "",
+    keep_recent: int | None = None,
+    trigger_ratio: float | None = None,
+    force: bool = False,
+    heuristic_only: bool = False,
+) -> dict[str, Any]:
+    sdir = swarm_dir(root)
+    agent_dir = root / ".nib" / "agents" / agent
+    tpath = agent_dir / "transcript.json"
+    if not tpath.is_file():
+        return {"agent": agent, "action": "skip", "reason": "no_transcript"}
+
+    raw_text = tpath.read_text(encoding="utf-8")
+    msgs = read_json(tpath, None)
+    if not isinstance(msgs, list) or not msgs:
+        return {"agent": agent, "action": "skip", "reason": "invalid_or_empty"}
+
+    meta = read_json(agent_dir / "meta.json", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    ctx_window = int(cfg.get("context_window", 128000))
+    ratio = float(trigger_ratio if trigger_ratio is not None else cfg.get("compact_trigger_ratio", 0.65))
+    keep = int(keep_recent if keep_recent is not None else cfg.get("keep_recent_msgs", 6))
+    cur_ctx = int(meta.get("ctx") or 0)
+    est_tokens = max(cur_ctx, len(raw_text) // 4)
+    needs_compact = force or (est_tokens >= int(ctx_window * ratio))
+
+    prefix_end, tail_start = choose_prefix_and_tail(msgs, keep)
+    if not needs_compact:
+        return {
+            "agent": agent,
+            "action": "skip",
+            "reason": "below_threshold",
+            "est_tokens": est_tokens,
+            "trigger_tokens": int(ctx_window * ratio),
+        }
+    if tail_start - prefix_end < 2:
+        return {
+            "agent": agent,
+            "action": "skip",
+            "reason": "too_few_middle_turns",
+            "msgs": len(msgs),
+        }
+
+    middle = msgs[prefix_end:tail_start]
+    curator_model = "" if heuristic_only else (model_override or str(cfg.get("curator_model") or "")).strip()
+    curator_used = "heuristic"
+    summary_text = ""
+
+    if curator_model:
+        digest = "\n".join(format_turn_digest(prefix_end + i, m) for i, m in enumerate(middle))
+        if len(digest) > 16000:
+            digest = digest[:12000] + "\n...\n" + digest[-3500:]
+        prompt = (
+            "You are a cheap context-curator compressing middle turns of an active coding/security agent.\n"
+            "Write a concise factual summary (<=260 words) with exact file paths, line numbers, symbols, commands tested, "
+            "confirmed findings/errors, and dead ends already ruled out so the frontier agent does not repeat work.\n"
+            "Plain text/markdown bullets only.\n\n"
+            f"Agent: {agent}\nMiddle turns {prefix_end}..{tail_start - 1}:\n{digest}\n"
+        )
+        try:
+            summary_text = run_nib_say(root, curator_model, prompt, timeout_s=45)
+            if summary_text:
+                summary_text = f"[swarm-curator ({curator_model}) summary of turns {prefix_end}..{tail_start - 1}]\n{summary_text}"
+                curator_used = f"llm:{curator_model}"
+        except Exception:
+            curator_used = "heuristic_fallback"
+
+    if not summary_text:
+        summary_text = heuristic_curate_summary(middle, prefix_end)
+
+    snap_dir = sdir / "snapshots" / agent
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    raw_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
+    snap_path = snap_dir / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{raw_sha}.json"
+    if cfg.get("auto_archive_snapshots", True):
+        write_atomic(snap_path, raw_text)
+
+    new_msgs = list(msgs[:prefix_end])
+    new_msgs.append({"role": "user", "content": summary_text})
+    new_msgs.extend(msgs[tail_start:])
+    new_msgs = repair_tool_pairs(new_msgs)
+
+    new_json = json.dumps(new_msgs, indent=2, ensure_ascii=False)
+    nib_bin = resolve_nib_bin()
+    env = dict(os.environ)
+    env["NIB_ROOT"] = str(root)
+    proc = subprocess.run(
+        [nib_bin, "_edit", agent, "-"],
+        input=new_json,
+        capture_output=True,
+        text=True,
+        cwd=str(root),
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"nib _edit {agent} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+
+    after_bytes = tpath.stat().st_size if tpath.is_file() else len(new_json.encode("utf-8"))
+    before_bytes = len(raw_text.encode("utf-8"))
+    saved_bytes = max(0, before_bytes - after_bytes)
+    metric = {
+        "ts_utc": utc_now(),
+        "event": "curate",
+        "agent": agent,
+        "action": "compacted",
+        "before_msgs": len(msgs),
+        "after_msgs": len(new_msgs),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "saved_bytes": saved_bytes,
+        "curator": curator_used,
+        "snapshot": str(snap_path) if cfg.get("auto_archive_snapshots", True) else None,
+    }
+    append_jsonl(sdir / "metrics.jsonl", metric)
+    return metric
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        cfg = load_config(root)
+        if args.curator is not None:
+            cfg["curator_model"] = args.curator.strip()
+        if args.context_window is not None:
+            cfg["context_window"] = args.context_window
+        if args.trigger_ratio is not None:
+            cfg["compact_trigger_ratio"] = args.trigger_ratio
+        if args.keep is not None:
+            cfg["keep_recent_msgs"] = args.keep
+        write_atomic(sdir / "config.json", json.dumps(cfg, indent=2) + "\n")
+    print(f"swarm initialized at {sdir} (curator={cfg['curator_model'] or 'heuristic'})")
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        prof = {
+            "name": args.name,
+            "role": args.role,
+            "model": args.model or "",
+            "topics": split_csv_or_list(args.topics),
+            "files": split_csv_or_list(args.files),
+            "exclude_topics": split_csv_or_list(args.exclude),
+            "updated_utc": utc_now(),
+        }
+        write_atomic(sdir / "profiles" / f"{args.name}.json", json.dumps(prof, indent=2) + "\n")
+    print(f"registered {args.name} (role={prof['role']}, topics={len(prof['topics'])}, files={len(prof['files'])})")
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    goal = args.goal
+    if goal == "-":
+        goal = sys.stdin.read()
+    goal = goal.strip()
+    if not goal:
+        print("swarm spawn: empty prompt", file=sys.stderr)
+        return 2
+
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        cfg = load_config(root)
+        topics = split_csv_or_list(args.topics) or sorted(extract_keywords(goal))[:12]
+        files = split_csv_or_list(args.files) or extract_refs(goal)[:8]
+        prof = {
+            "name": args.name,
+            "role": args.role,
+            "model": args.model or "",
+            "topics": topics,
+            "files": files,
+            "exclude_topics": split_csv_or_list(args.exclude),
+            "updated_utc": utc_now(),
+        }
+        write_atomic(sdir / "profiles" / f"{args.name}.json", json.dumps(prof, indent=2) + "\n")
+        board = read_jsonl(sdir / "board.jsonl")
+        profiles = discover_agents(root)
+        feed_res = score_agent_feed(root, cfg, profiles, board, args.name, heuristic_only=True)
+
+    feed_rel = os.path.relpath(feed_res["feed_md"], root)
+    full_goal = goal
+    if feed_res["kept"] > 0:
+        full_goal = f"{goal}\n\nCheck your personalized swarm For-You feed at {feed_rel} ({feed_res['kept']} relevant posts)."
+
+    nib_bin = resolve_nib_bin()
+    run_bin = root / ".nib" / "bin" / "run"
+    cmd = [str(run_bin)] if (run_bin.is_file() and os.access(run_bin, os.X_OK)) else [nib_bin, "_run"]
+    if not args.foreground:
+        cmd.append("-d")
+    cmd += ["-n", args.name]
+    if args.model:
+        cmd += ["-m", args.model]
+    cmd.append(full_goal)
+    env = dict(os.environ)
+    env["NIB_ROOT"] = str(root)
+    env["NIB_BIN"] = nib_bin
+    proc = subprocess.run(cmd, cwd=str(root), env=env, check=False)
+    return proc.returncode
+
+
+def cmd_post(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    body = sys.stdin.read() if args.body == "-" else (args.body or "")
+    body = body.strip()
+    title = (args.title or body.splitlines()[0][:90] if body else "").strip()
+    if not title:
+        print("swarm post: --title or body is required", file=sys.stderr)
+        return 2
+
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        board_path = sdir / "board.jsonl"
+        board = read_jsonl(board_path)
+        seq = (max((int(x.get("seq") or 0) for x in board), default=0)) + 1
+        mentions = split_csv_or_list(args.mention)
+        for m in MENTION_RE.findall(f"{title}\n{body}"):
+            if m not in mentions:
+                mentions.append(m)
+        refs = split_csv_or_list(args.ref)
+        for r in extract_refs(f"{title}\n{body}"):
+            if r not in refs:
+                refs.append(r)
+        tags = split_csv_or_list(args.tag)
+        post = {
+            "id": f"msg_{seq:06d}",
+            "seq": seq,
+            "ts_utc": utc_now(),
+            "author": args.author or os.environ.get("NIB_AGENT") or "main",
+            "kind": args.kind,
+            "title": title,
+            "body": body,
+            "refs": refs,
+            "tags": tags,
+            "mentions": mentions,
+            "reply_to": args.reply_to,
+            "priority": args.priority,
+        }
+        append_jsonl(board_path, post)
+    if args.json:
+        print(json.dumps(post, indent=2))
+    else:
+        print(f"posted {post['id']} ({post['kind']} by @{post['author']}): {post['title']}")
+    return 0
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        cfg = load_config(root)
+        board = read_jsonl(sdir / "board.jsonl")
+        profiles = discover_agents(root)
+        targets = sorted(profiles.keys()) if args.all else [args.agent]
+        if not targets or any(not t for t in targets):
+            print("swarm score: pass --agent NAME or --all", file=sys.stderr)
+            return 2
+        results = [
+            score_agent_feed(
+                root,
+                cfg,
+                profiles,
+                board,
+                t,
+                model_override=args.model or "",
+                heuristic_only=args.heuristic_only,
+                limit=args.limit,
+                notify=args.notify,
+            )
+            for t in targets
+        ]
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            print(
+                f"{r['agent']}: kept {r['kept']}/{r['evaluated']} "
+                f"(filtered={r['drop_rate'] * 100:.1f}%, threshold={r['threshold']:.2f}, "
+                f"scorer={r['scorer']}, nudged={r['notified']})"
+            )
+    return 0
+
+
+def cmd_feed(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    agent = args.agent or os.environ.get("NIB_AGENT") or "main"
+    sdir = swarm_dir(root)
+    feed_md = sdir / "feeds" / f"{agent}.md"
+    if args.refresh or not feed_md.is_file():
+        with swarm_lock(root):
+            ensure_swarm_dirs(root)
+            cfg = load_config(root)
+            board = read_jsonl(sdir / "board.jsonl")
+            profiles = discover_agents(root)
+            score_agent_feed(root, cfg, profiles, board, agent, heuristic_only=args.heuristic_only, limit=args.limit)
+    if args.json:
+        rows = read_jsonl(sdir / "feeds" / f"{agent}.jsonl")
+        print(json.dumps(rows, indent=2))
+    else:
+        print(feed_md.read_text(encoding="utf-8").rstrip())
+    return 0
+
+
+def cmd_curate(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    with swarm_lock(root):
+        ensure_swarm_dirs(root)
+        cfg = load_config(root)
+        profiles = discover_agents(root)
+        targets = sorted(profiles.keys()) if args.all else [args.agent]
+        if not targets or any(not t for t in targets):
+            print("swarm curate: pass --agent NAME or --all", file=sys.stderr)
+            return 2
+        results = [
+            curate_agent_transcript(
+                root,
+                cfg,
+                t,
+                model_override=args.model or "",
+                keep_recent=args.keep,
+                trigger_ratio=args.trigger_ratio,
+                force=args.force,
+                heuristic_only=args.heuristic_only,
+            )
+            for t in targets
+        ]
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            if r.get("action") == "compacted":
+                print(
+                    f"{r['agent']}: compacted {r['before_msgs']}->{r['after_msgs']} msgs "
+                    f"(saved {r['saved_bytes']} B via {r['curator']})"
+                )
+            else:
+                print(f"{r['agent']}: {r.get('action')} ({r.get('reason')})")
+    return 0
+
+
+def run_watch_cycle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    with swarm_lock(root):
+        sdir = ensure_swarm_dirs(root)
+        cfg = load_config(root)
+        board = read_jsonl(sdir / "board.jsonl")
+        profiles = discover_agents(root)
+        scored = [
+            score_agent_feed(
+                root,
+                cfg,
+                profiles,
+                board,
+                name,
+                model_override=args.model or "",
+                heuristic_only=args.heuristic_only,
+                notify=args.notify,
+            )
+            for name in sorted(profiles.keys())
+        ]
+        curated = [
+            curate_agent_transcript(
+                root,
+                cfg,
+                name,
+                model_override=args.model or "",
+                heuristic_only=args.heuristic_only,
+            )
+            for name in sorted(profiles.keys())
+        ]
+    return {"ts_utc": utc_now(), "agents": len(profiles), "board_posts": len(board), "scored": scored, "curated": curated}
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    while True:
+        res = run_watch_cycle(root, args)
+        compacted = sum(1 for c in res["curated"] if c.get("action") == "compacted")
+        nudged = sum(int(s.get("notified") or 0) for s in res["scored"])
+        kept_tot = sum(int(s.get("kept") or 0) for s in res["scored"])
+        eval_tot = sum(int(s.get("evaluated") or 0) for s in res["scored"])
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"[{res['ts_utc']}] agents={res['agents']} posts={res['board_posts']} "
+                f"kept={kept_tot}/{eval_tot} nudged={nudged} compacted={compacted}"
+            )
+        if args.once:
+            break
+        time.sleep(max(1.0, float(args.interval)))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    sdir = swarm_dir(root)
+    cfg = load_config(root)
+    board = read_jsonl(sdir / "board.jsonl")
+    profiles = discover_agents(root)
+    metrics = read_jsonl(sdir / "metrics.jsonl")
+    thresh = adaptive_threshold(max(1, len(profiles)), cfg)
+    saved_total = sum(int(m.get("saved_bytes") or 0) for m in metrics if m.get("event") == "curate")
+    compacts = sum(1 for m in metrics if m.get("event") == "curate" and m.get("action") == "compacted")
+
+    agent_rows = []
+    for name in sorted(profiles.keys()):
+        prof = profiles[name]
+        meta = read_json(root / ".nib" / "agents" / name / "meta.json", {})
+        feed_items = read_jsonl(sdir / "feeds" / f"{name}.jsonl")
+        snaps = list((sdir / "snapshots" / name).glob("*.json")) if (sdir / "snapshots" / name).is_dir() else []
+        agent_rows.append({
+            "name": name,
+            "role": prof.get("role", "worker"),
+            "status": meta.get("status", "registered") if isinstance(meta, dict) else "registered",
+            "ctx": int(meta.get("ctx") or 0) if isinstance(meta, dict) else 0,
+            "feed_items": len(feed_items),
+            "urgent_items": sum(1 for x in feed_items if x.get("urgent")),
+            "snapshots": len(snaps),
+        })
+
+    summary = {
+        "root": str(root),
+        "curator_model": cfg.get("curator_model") or "heuristic",
+        "agents": len(profiles),
+        "board_posts": len(board),
+        "adaptive_threshold": thresh,
+        "compactions": compacts,
+        "saved_bytes": saved_total,
+        "rows": agent_rows,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    print(
+        f"swarm status | agents={summary['agents']} | posts={summary['board_posts']} | "
+        f"threshold={thresh:.2f} | curator={summary['curator_model']} | "
+        f"compactions={compacts} (saved {saved_total} B)"
+    )
+    if agent_rows:
+        print("NAME             ROLE          STATUS       CTX      FEED  URGENT  SNAPS")
+        for r in agent_rows:
+            print(
+                f"{r['name']:<16} {str(r['role']):<13} {str(r['status']):<12} "
+                f"{r['ctx']:>7}  {r['feed_items']:>4}  {r['urgent_items']:>6}  {r['snapshots']:>5}"
+            )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="swarm", description="nib swarm curator and For-You feed plugin")
+    p.add_argument("--root", help="Workspace root containing .nib/")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize .nib/swarm state and config")
+    p_init.add_argument("-m", "--curator", help="Cheap curator model ID (blank for heuristic)")
+    p_init.add_argument("--context-window", type=int)
+    p_init.add_argument("--trigger-ratio", type=float)
+    p_init.add_argument("--keep", type=int)
+    p_init.set_defaults(func=cmd_init)
+
+    p_reg = sub.add_parser("register", help="Register or update an agent profile")
+    p_reg.add_argument("name")
+    p_reg.add_argument("--role", default="worker", choices=sorted(ROLE_KIND_BONUS.keys()))
+    p_reg.add_argument("-m", "--model", default="")
+    p_reg.add_argument("--topics", action="append")
+    p_reg.add_argument("--files", action="append")
+    p_reg.add_argument("--exclude", action="append")
+    p_reg.set_defaults(func=cmd_register)
+
+    p_sp = sub.add_parser("spawn", help="Register profile, build For-You feed, and start nib run")
+    p_sp.add_argument("-n", "--name", required=True)
+    p_sp.add_argument("--role", default="worker", choices=sorted(ROLE_KIND_BONUS.keys()))
+    p_sp.add_argument("-m", "--model", default="")
+    p_sp.add_argument("--topics", action="append")
+    p_sp.add_argument("--files", action="append")
+    p_sp.add_argument("--exclude", action="append")
+    p_sp.add_argument("--foreground", action="store_true")
+    p_sp.add_argument("goal")
+    p_sp.set_defaults(func=cmd_spawn)
+
+    p_post = sub.add_parser("post", help="Append a post to the shared swarm board")
+    p_post.add_argument("--author")
+    p_post.add_argument("--kind", default="status", choices=["finding", "refutation", "question", "status", "artifact", "handoff"])
+    p_post.add_argument("--title")
+    p_post.add_argument("--ref", action="append")
+    p_post.add_argument("--tag", action="append")
+    p_post.add_argument("--mention", action="append")
+    p_post.add_argument("--reply-to")
+    p_post.add_argument("--priority", default="normal", choices=["normal", "urgent"])
+    p_post.add_argument("--json", action="store_true")
+    p_post.add_argument("body", nargs="?", default="")
+    p_post.set_defaults(func=cmd_post)
+
+    p_score = sub.add_parser("score", help="Score board posts into personalized For-You feeds")
+    p_score.add_argument("--agent")
+    p_score.add_argument("--all", action="store_true")
+    p_score.add_argument("-m", "--model")
+    p_score.add_argument("--limit", type=int)
+    p_score.add_argument("--notify", action="store_true")
+    p_score.add_argument("--heuristic-only", action="store_true")
+    p_score.add_argument("--json", action="store_true")
+    p_score.set_defaults(func=cmd_score)
+
+    p_feed = sub.add_parser("feed", help="Read an agent's personalized For-You feed")
+    p_feed.add_argument("--agent")
+    p_feed.add_argument("--refresh", action="store_true")
+    p_feed.add_argument("--limit", type=int)
+    p_feed.add_argument("--heuristic-only", action="store_true")
+    p_feed.add_argument("--json", action="store_true")
+    p_feed.set_defaults(func=cmd_feed)
+
+    p_cur = sub.add_parser("curate", help="Compact bloated agent transcripts via cheap curator")
+    p_cur.add_argument("--agent")
+    p_cur.add_argument("--all", action="store_true")
+    p_cur.add_argument("-m", "--model")
+    p_cur.add_argument("--keep", type=int)
+    p_cur.add_argument("--trigger-ratio", type=float)
+    p_cur.add_argument("--force", action="store_true")
+    p_cur.add_argument("--heuristic-only", action="store_true")
+    p_cur.add_argument("--json", action="store_true")
+    p_cur.set_defaults(func=cmd_curate)
+
+    p_w = sub.add_parser("watch", help="Run periodic score + curate cycle")
+    p_w.add_argument("-i", "--interval", type=float, default=15.0)
+    p_w.add_argument("--once", action="store_true")
+    p_w.add_argument("-m", "--model")
+    p_w.add_argument("--notify", action="store_true")
+    p_w.add_argument("--heuristic-only", action="store_true")
+    p_w.add_argument("--json", action="store_true")
+    p_w.set_defaults(func=cmd_watch)
+
+    p_st = sub.add_parser("status", help="Show swarm board, feeds, and compaction telemetry")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

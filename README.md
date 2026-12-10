@@ -23,6 +23,7 @@
   <a href="https://getnib.github.io/nib/walkthrough.html">Rust Walkthrough</a> ·
   <a href="#install">Install</a> ·
   <a href="#interactive-cli">Interactive CLI</a> ·
+  <a href="plugins/swarm/README.md">Swarm Plugin</a> ·
   <a href="plugins/bug-bounty/README.md">Bug Bounty Plugin</a> ·
   <a href="#the-editable-scaffold">Editable Scaffold</a> ·
   <a href="#drop-in-nibbin-recipes">Recipes</a>
@@ -342,6 +343,13 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
 | `skills` | `""` (`"off"` disables) | Auto-list `.nib/skills/*/SKILL.md` &amp; `~/.config/nib/skills/*/SKILL.md` |
+
+## Plugins
+
+Install full skill + orchestration bundles into `.nib/` (or globally with `--global`):
+
+- [`plugins/swarm/`](plugins/swarm/README.md): cheap-model async context curator + personalized "For You" feeds (`.nib/bin/swarm`) that adaptively filter board chatter as swarms scale to 100+ agents and compact bloated worker transcripts atomically via `nib _edit`
+- [`plugins/bug-bounty/`](plugins/bug-bounty/README.md): swarm-driven security auditing and proof-gated bug bounty skills (`./plugins/swarm/install.sh --with-bug-bounty` composes both)
 
 ## Drop-In `.nib/bin/` Recipes
 

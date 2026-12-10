@@ -12,6 +12,12 @@ Into the current project's `.nib/skills/` (installs the 10 bug-bounty/verificati
 ./plugins/bug-bounty/install.sh
 ```
 
+Or install together with the [`plugins/swarm/`](../swarm/README.md) cheap-model context curator and personalized For-You feed plugin (`17` skills + `.nib/bin/swarm`):
+
+```sh
+./plugins/swarm/install.sh --with-bug-bounty
+```
+
 Or globally for all `nib` runs on your machine (`~/.config/nib/skills/`):
 
 ```sh
@@ -32,7 +38,7 @@ nib skills
 | --- | --- | --- |
 | [`scope-and-pin`](skills/scope-and-pin/SKILL.md) | Setup | Verify authorized scope, official release commit pin, defaults, and private output dirs |
 | [`map-attack-surface`](skills/map-attack-surface/SKILL.md) | Recon | Enumerate entry points, trust boundaries, auth checks, and dangerous sinks into `.nib/surface.md` |
-| [`hunt-with-swarm`](skills/hunt-with-swarm/SKILL.md) | Coordinator | Dispatch parallel `nib run -d` workers across distinct source questions and track refutations |
+| [`hunt-with-swarm`](skills/hunt-with-swarm/SKILL.md) | Coordinator | Dispatch parallel `nib run -d` or `.nib/bin/swarm` workers with For-You feeds, refutations, and context curation |
 | [`investigate-source-slice`](skills/investigate-source-slice/SKILL.md) | Worker | Trace one `input -> caller -> guard -> effect -> impact` chain with exact file:line citations |
 | [`adversarial-challenge`](skills/adversarial-challenge/SKILL.md) | Refuter | Attack reachability, preconditions, config defaults, and existing mitigations before writing a PoC |
 | [`write-bounty-report`](skills/write-bounty-report/SKILL.md) | Reporter | Write a clean advisory only after every proof, caller, history, and log gate passes |
