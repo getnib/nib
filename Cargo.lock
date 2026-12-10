@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "nibsh"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
  "serde_json",

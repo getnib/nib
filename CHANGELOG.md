@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## v0.2.8
+
+- **Model-neutral transcript routing & per-model cost logging:**
+  - Added canonical edge sanitization (`canonicalize_transcript`, OpenAI/Anthropic provider-field stripping, deterministic tool-call ID normalization, and Windows separator awareness) so copied `.nib/agents/<name>/transcript.json` histories resume seamlessly across different models and providers without new subcommands.
+  - Added automatic `parent_chat` lineage tracking in `meta.json` when resuming a transcript copied from another agent folder, plus dynamic per-model token and USD cost breakdowns (`by_model`, `usage.cost_usd` accumulation across model switches).
+  - Added interactive CLI parity tests covering in-session `/model` switching, copy-chat cost rollups, `/msg`, `/goal`, `/clear`, and `/ls`/`/skills`.
+- **Tool-boundary & CI reliability:**
+  - Isolated `agy/*` subscription CLI subprocess calls via an ephemeral toolless relay agent and `--settings` deny rules so host-native tools cannot bypass `nib`'s single `bash` tool boundary.
+  - Aligned GitHub Actions macOS CI (`macos-15-intel`) with the release workflow and refreshed `v0.2.8` footprint metrics (`5,607` core LOC / `7,805` total LOC, `2.69 MB`, `2.43 ms`, `39/39` tests).
+
 ## v0.2.7
 
 - **Built-in CLI subscriptions, `nib setup`, &amp; `nib models`:**

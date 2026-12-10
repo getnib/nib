@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nib: The Bitter Lesson, actually minimal.</title>
-  <meta name="description" content="1 Rust file (5,201 core LOC), 3 crates, 2.63 MB binary, 2.24 ms startup, 1 bash tool, built-in Claude/Antigravity/Codex subscription routing, nib acp for bb/Conductor/Zed, editable transcript.json, and self-modifying swarms.">
+  <meta name="description" content="1 Rust file (5,607 core LOC), 3 crates, 2.69 MB binary, 2.43 ms startup, 1 bash tool, built-in Claude/Antigravity/Codex subscription routing, nib acp for bb/Conductor/Zed, editable transcript.json, and self-modifying swarms.">
   <meta property="og:title" content="nib: The Bitter Lesson, actually minimal.">
-  <meta property="og:description" content="1 Rust file · 3 crates · 2.63 MB binary · 2.24 ms startup · Built-in subscription detection · Agent Client Protocol (nib acp) · Linux/macOS/Windows.">
+  <meta property="og:description" content="1 Rust file · 3 crates · 2.69 MB binary · 2.43 ms startup · Built-in subscription detection · Agent Client Protocol (nib acp) · Linux/macOS/Windows.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://getnib.github.io/nib/">
   <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
@@ -331,7 +331,7 @@
       </nav>
     </header>
 
-    <div class="nib-pill mono">1 Rust file · 5,201 core LOC · 3 crates · 2.63 MB · 2.24 ms boot</div>
+    <div class="nib-pill mono">1 Rust file · 5,607 core LOC · 3 crates · 2.69 MB · 2.43 ms boot</div>
     <h1>The Bitter Lesson,<br><span class="accent">actually minimal.</span></h1>
     <p class="lead">
       One Rust file. One <code>bash</code> tool. An editable <code>transcript.json</code> on disk.
@@ -355,14 +355,14 @@
     </div>
 
     <div class="stats">
-      <div class="stat glass-card"><div class="stat-num mono">5,201</div><div class="stat-lbl">core Rust LOC (7,017 w/ tests)</div></div>
-      <div class="stat glass-card"><div class="stat-num mono">2.63 MB</div><div class="stat-lbl">LTO stripped binary</div></div>
-      <div class="stat glass-card"><div class="stat-num mono">2.24 ms</div><div class="stat-lbl">median cold start (2.80 MB RSS)</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">5,607</div><div class="stat-lbl">core Rust LOC (7,805 w/ tests)</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">2.69 MB</div><div class="stat-lbl">LTO stripped binary</div></div>
+      <div class="stat glass-card"><div class="stat-num mono">2.43 ms</div><div class="stat-lbl">median cold start (2.72 MB RSS)</div></div>
       <div class="stat glass-card"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
     </div>
 
     <div class="media-frame glass-card-elevated">
-      <img src="./anim_live_cli.gif" alt="nib interactive CLI: 2.02 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms">
+      <img src="./anim_live_cli.gif" alt="nib interactive CLI: 2.43 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms">
     </div>
 
     <h2 id="subscriptions">Get Started: Subscriptions &amp; Providers</h2>
@@ -455,19 +455,19 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
           <tr>
             <th>Check ($0 Local Verification)</th>
             <th>Command</th>
-            <th>Measured Result (<code>v0.2.7</code>)</th>
+            <th>Measured Result (<code>v0.2.8</code>)</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td><strong>Footprint &amp; cold start</strong></td>
             <td class="mono">./bench/footprint.sh</td>
-            <td><code>5,201</code> core LOC · <code>2.63 MB</code> binary · <code>2.24 ms</code> cold start · <code>2.80 MB</code> RSS</td>
+            <td><code>5,607</code> core LOC · <code>2.69 MB</code> binary · <code>2.43 ms</code> cold start · <code>2.72 MB</code> RSS</td>
           </tr>
           <tr>
             <td><strong>Runtime comparison</strong></td>
             <td class="mono">./bench/compare.sh python3 node</td>
-            <td><code>nib 4.18 ms</code> vs <code>python3 46.49 ms</code> vs <code>node 65.85 ms</code></td>
+            <td><code>nib 2.44 ms</code> vs <code>python3 52.76 ms</code> vs <code>node 83.24 ms</code></td>
           </tr>
           <tr>
             <td><strong>Self-compacting trace</strong></td>
@@ -482,7 +482,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
           <tr>
             <td><strong>Rust tests &amp; Clippy</strong></td>
             <td class="mono">cargo clippy &amp;&amp; cargo test --locked</td>
-            <td><code>0</code> warnings · <code>35/35</code> tests pass (incl. subscription CLI + ACP round-trip)</td>
+            <td><code>0</code> warnings · <code>39/39</code> tests pass (incl. subscription CLI + ACP round-trip)</td>
           </tr>
         </tbody>
       </table>
