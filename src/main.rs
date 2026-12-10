@@ -837,7 +837,7 @@ fn canonicalize_transcript_msgs(msgs: &mut Vec<Value>) {
 fn detect_copied_parent_chat(msgs: &[Value], self_name: &str) -> Option<String> {
     for msg in msgs.iter().take(2) {
         let Some(txt) = msg["content"].as_str() else { continue };
-        for marker in ["/.nib/agents/", "\\.nib\\agents\\", "/.nib\\agents\\", "\\.nib/agents/"] {
+        for marker in ["/.nib/agents/", "\\.nib\\agents\\", "/.nib\\agents\\", "\\.nib/agents\\", "\\.nib/agents/", "\\.nib\\agents/"] {
             if let Some(pos) = txt.find(marker) {
                 let rest = &txt[pos + marker.len()..];
                 let src: String = rest.chars().take_while(|c| *c != '/' && *c != '\\' && !c.is_whitespace()).collect();
@@ -862,7 +862,9 @@ fn rewrite_copied_agent_context(msgs: &mut [Value], from_name: &str, to_name: &s
             format!(".nib/agents/{from_name}/transcript.json"),
             format!(".nib\\agents\\{from_name}\\transcript.json"),
             format!(".nib/agents\\{from_name}\\transcript.json"),
+            format!(".nib\\agents/{from_name}\\transcript.json"),
             format!(".nib\\agents/{from_name}/transcript.json"),
+            format!(".nib/agents/{from_name}\\transcript.json"),
         ] {
             if let Some(idx) = updated.find(&needle) {
                 let end = idx + needle.len();
