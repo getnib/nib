@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -284,6 +284,14 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
 ];
 
 const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+
+static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay with zero built-in workspace, file, or shell tools. Never invoke any native workspace, file, shell, or web tools. Follow the caller's prompt and JSON output schema strictly.\n";
+
+const AGY_PLAIN_AGENT_MD: &str = "---\nname: nib-plain\ndescription: Stateless non-agentic model relay with zero built-in tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\nYou are a stateless non-agentic model relay with zero built-in tools. Respond directly to the user prompt.\n";
+
+const AGY_DENY_SETTINGS_JSON: &str = r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SubBackend {
@@ -1983,6 +1991,14 @@ impl Agent {
                 }
             }
         }
+        struct TempDirCleanup(Option<PathBuf>);
+        impl Drop for TempDirCleanup {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
         let _cleanup = if let Some(ref p) = schema_path {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -1991,6 +2007,21 @@ impl Agent {
             TempSchemaCleanup(self.ephemeral.then(|| p.clone()))
         } else {
             TempSchemaCleanup(None)
+        };
+        let (agy_dir, agy_settings_path, _agy_cleanup) = if backend == SubBackend::Agy {
+            let seq = AGY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("nib-agy-{}-{}-{seq}", process::id(), now_ms()));
+            let agents_dir = dir.join(".agents").join("agents");
+            fs::create_dir_all(&agents_dir).map_err(|e| format!("create agy agents dir: {e}"))?;
+            fs::write(agents_dir.join("nib-bridge.md"), AGY_BRIDGE_AGENT_MD)
+                .map_err(|e| format!("write nib-bridge.md: {e}"))?;
+            fs::write(agents_dir.join("nib-plain.md"), AGY_PLAIN_AGENT_MD)
+                .map_err(|e| format!("write nib-plain.md: {e}"))?;
+            let sp = dir.join("settings.json");
+            fs::write(&sp, AGY_DENY_SETTINGS_JSON).map_err(|e| format!("write agy settings: {e}"))?;
+            (Some(dir.clone()), Some(sp), TempDirCleanup(Some(dir)))
+        } else {
+            (None, None, TempDirCleanup(None))
         };
 
         let (bin, extra_args): (String, Vec<String>) = if let Some(argv) = cmd_override.filter(|a| !a.is_empty()) {
@@ -2068,6 +2099,14 @@ impl Agent {
                 SubBackend::Agy => {
                     for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
                         c.env_remove(k);
+                    }
+                    if let Some(ref ad) = agy_dir {
+                        c.current_dir(ad);
+                    }
+                    let agent_name = if no_tools { "nib-plain" } else { "nib-bridge" };
+                    c.args(["--agent", agent_name]);
+                    if let Some(ref sp) = agy_settings_path {
+                        c.arg("--settings").arg(sp);
                     }
                     let resolved = normalize_agy_model(sub_model, &effort);
                     c.args([
@@ -6780,6 +6819,20 @@ if has_stream:
 with open({:?}, "a") as f:
     f.write(json.dumps({{"bin": "agy", "argv": sys.argv[1:], "gemini_key": os.environ.get("GEMINI_API_KEY"), "anthropic_key": os.environ.get("ANTHROPIC_API_KEY")}}) + "\n")
 has_schema = "--json-schema" in sys.argv
+if has_stream:
+    assert "--agent" in sys.argv and "--settings" in sys.argv, sys.argv
+    agent_val = sys.argv[sys.argv.index("--agent") + 1]
+    assert agent_val == ("nib-bridge" if has_schema else "nib-plain"), (agent_val, has_schema)
+    settings_val = sys.argv[sys.argv.index("--settings") + 1]
+    with open(settings_val, "r") as sf:
+        sc = json.load(sf)
+    assert sc["toolPermission"] == "strict", sc
+    assert sc["allowNonWorkspaceAccess"] is False, sc
+    assert sc["permissions"]["deny"] == ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"], sc
+    with open(os.path.join(".agents", "agents", "nib-bridge.md"), "r") as bf:
+        assert "  - finish" in bf.read()
+    with open(os.path.join(".agents", "agents", "nib-plain.md"), "r") as pf:
+        assert "tools: []" in pf.read()
 if has_stream and has_schema:
     sp = sys.argv[sys.argv.index("--json-schema") + 1]
     assert os.path.isfile(sp), sp
