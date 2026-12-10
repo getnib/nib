@@ -626,6 +626,14 @@ fn elide_old(msgs: &mut [Value], keep: usize) -> usize {
     let end = msgs.len().saturating_sub(keep);
     let mut n = 0;
     for m in msgs.iter_mut().take(end).skip(2) {
+        if m["role"].as_str() == Some("assistant") {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("reasoning_content");
+                obj.remove("reasoning");
+                obj.remove("reasoning_details");
+            }
+            continue;
+        }
         if m["role"].as_str() != Some("tool") {
             continue;
         }
@@ -766,8 +774,102 @@ fn value_content_to_string(v: &Value) -> String {
     }
 }
 
+fn api_base_host(api_base: &str) -> String {
+    let s = api_base.trim();
+    let after_scheme = s.split_once("://").map(|(_, rest)| rest).unwrap_or(s);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(bracketed) = host_port.strip_prefix('[').and_then(|r| r.split(']').next()) {
+        bracketed.to_ascii_lowercase()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_ascii_lowercase()
+    }
+}
+
+fn host_matches_any(host: &str, domains: &[&str]) -> bool {
+    !host.is_empty() && domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Return `(send_reasoning, fill_empty_on_tool_calls)` for the configured OpenAI-compatible target.
+fn reasoning_history_policy(cfg: &Value) -> (bool, bool) {
+    let host = api_base_host(cfg["api_base"].as_str().unwrap_or(""));
+    let raw_model = cfg["model"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let slug = raw_model
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+
+    let interleaved_host = host_matches_any(
+        &host,
+        &[
+            "deepseek.com",
+            "moonshot.ai",
+            "moonshot.cn",
+            "kimi.ai",
+            "kimi.com",
+            "bigmodel.cn",
+            "z.ai",
+            "minimax.io",
+            "minimax.cn",
+            "minimaxi.com",
+            "aliyuncs.com",
+            "qwencloud.com",
+        ],
+    );
+    let interleaved_slug = slug.starts_with("deepseek-reasoner")
+        || slug.strip_prefix("deepseek-r").is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        || slug.starts_with("deepseek-v3.2")
+        || slug.strip_prefix("deepseek-v").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'4'..=b'9')))
+        || slug.starts_with("deepseek-flash")
+        || slug.strip_prefix("kimi-k").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'2'..=b'9')))
+        || slug.strip_prefix("glm-4.").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'5'..=b'9')))
+        || slug.strip_prefix("glm-").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'5'..=b'9')))
+        || slug.strip_prefix("minimax-m").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'2'..=b'9')))
+        || slug.strip_prefix("qwen").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'3'..=b'9')))
+        || slug.starts_with("qwq");
+
+    let fill_empty = host_matches_any(
+        &host,
+        &[
+            "deepseek.com",
+            "moonshot.ai",
+            "moonshot.cn",
+            "kimi.ai",
+            "kimi.com",
+            "bigmodel.cn",
+            "z.ai",
+        ],
+    ) || slug.starts_with("deepseek-reasoner")
+        || slug.strip_prefix("deepseek-r").is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        || slug.starts_with("deepseek-v3.2")
+        || slug.strip_prefix("deepseek-v").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'4'..=b'9')))
+        || slug.starts_with("deepseek-flash")
+        || slug.strip_prefix("kimi-k").is_some_and(|r| matches!(r.as_bytes().first(), Some(b'2'..=b'9')))
+        || slug.starts_with("glm-");
+
+    let default_send = interleaved_host || interleaved_slug || host_matches_any(&host, &["openrouter.ai"]);
+    match &cfg["send_reasoning"] {
+        Value::Bool(true) => (true, fill_empty),
+        Value::Bool(false) => (false, false),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "always" => (true, fill_empty),
+            "off" | "false" | "never" => (false, false),
+            _ => (default_send, fill_empty),
+        },
+        _ => (default_send, fill_empty),
+    }
+}
+
 /// Strip provider-specific fields and ensure tool call IDs are valid across all model APIs.
 fn canonicalize_transcript_msgs(msgs: &mut Vec<Value>) {
+    canonicalize_transcript_msgs_with(msgs, false);
+}
+
+/// Normalize transcript messages and optionally retain assistant `reasoning_content` for interleaved-reasoning models.
+fn canonicalize_transcript_msgs_with(msgs: &mut Vec<Value>, keep_reasoning: bool) {
     let mut id_map: HashMap<String, String> = HashMap::new();
     let mut seq = 0usize;
     let mut out = Vec::with_capacity(msgs.len());
@@ -794,6 +896,15 @@ fn canonicalize_transcript_msgs(msgs: &mut Vec<Value>) {
             }
             "assistant" => {
                 let mut msg = json!({"role": "assistant", "content": content});
+                if keep_reasoning {
+                    let rc = m["reasoning_content"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| m["reasoning"].as_str().filter(|s| !s.is_empty()));
+                    if let Some(r) = rc {
+                        msg["reasoning_content"] = json!(r);
+                    }
+                }
                 if let Some(arr) = m["tool_calls"].as_array() {
                     let mut clean_tcs = Vec::new();
                     for tc in arr {
@@ -1091,6 +1202,15 @@ fn parse_retry_after(val: Option<&str>) -> Option<u64> {
     val.and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.clamp(1, 300))
 }
 
+fn is_transient_rate_limit(low: &str) -> bool {
+    low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("too many requests")
+        || low.contains("overloaded")
+        || low.contains("resource_exhausted")
+}
+
 fn validate_model_resp(v: Value) -> Result<Value, String> {
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
@@ -1181,6 +1301,7 @@ fn parse_openai_sse<R: BufRead>(
     mut on_thinking: impl FnMut(&str),
 ) -> Result<(Value, bool), String> {
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut finish = String::new();
     let mut usage = Value::Null;
     let mut calls: Vec<(Option<String>, String, String)> = vec![];
@@ -1236,6 +1357,7 @@ fn parse_openai_sse<R: BufRead>(
                 .filter(|s| !s.is_empty())
             {
                 on_thinking(r);
+                reasoning.push_str(r);
             }
             if let Some(t) = d["content"].as_str().filter(|s| !s.is_empty()) {
                 on_text(t);
@@ -1275,6 +1397,9 @@ fn parse_openai_sse<R: BufRead>(
         .collect();
     let has_calls = !tool_calls.is_empty();
     let mut msg = json!({"role": "assistant", "content": content});
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = json!(reasoning);
+    }
     if has_calls {
         msg["tool_calls"] = json!(tool_calls);
     }
@@ -2060,9 +2185,45 @@ impl Agent {
     }
 
     fn openai_req_body(&self) -> Value {
+        let (send_reasoning, fill_empty) = reasoning_history_policy(&self.cfg);
+        let messages: Vec<Value> = self
+            .msgs
+            .iter()
+            .map(|m| {
+                if m["role"].as_str() != Some("assistant") {
+                    return m.clone();
+                }
+                let mut out = m.clone();
+                if let Some(obj) = out.as_object_mut() {
+                    if !send_reasoning {
+                        obj.remove("reasoning_content");
+                        obj.remove("reasoning");
+                        obj.remove("reasoning_details");
+                    } else {
+                        if !obj.get("reasoning_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                            if let Some(r) = obj
+                                .get("reasoning")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                            {
+                                obj.insert("reasoning_content".into(), json!(r));
+                            }
+                        }
+                        obj.remove("reasoning");
+                        obj.remove("reasoning_details");
+                        let has_calls = obj.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+                        if fill_empty && has_calls && !obj.get("reasoning_content").is_some_and(Value::is_string) {
+                            obj.insert("reasoning_content".into(), json!(""));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
         let mut body = json!({
             "model": self.cfg["model"],
-            "messages": self.msgs,
+            "messages": messages,
             "max_tokens": self.cfg["max_output_tokens"]
         });
         if self.cfg["no_tools"].as_bool() != Some(true) {
@@ -2265,14 +2426,25 @@ impl Agent {
         let is_batch = false;
 
         let mut last = String::new();
-        for attempt in 0..3u64 {
+        let mut limited = false;
+        let mut attempt = 0u64;
+        loop {
             if self.cancelled() {
                 return Err("interrupted by user".into());
             }
+            let max_attempts = if limited { 5 } else { 3 };
+            if attempt >= max_attempts {
+                break;
+            }
             if attempt > 0 {
+                let delay_s = if limited {
+                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
+                } else {
+                    2u64.pow(attempt as u32)
+                };
                 let cancel_flag = self.cancel.clone();
                 let use_global = self.use_global_cancel;
-                if !sleep_interruptible(Duration::from_millis(2u64.pow(attempt as u32) * self.retry_base_ms), &|| {
+                if !sleep_interruptible(Duration::from_millis(delay_s * self.retry_base_ms), &|| {
                     cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
                 }) {
                     return Err("interrupted by user".into());
@@ -2381,6 +2553,7 @@ impl Agent {
             match self.run_command_with_timeout(&mut c, stdin_text.as_bytes(), timeout) {
                 Err(e) if e == "interrupted by user" => return Err(e),
                 Err(e) => {
+                    limited = false;
                     if let Some(rest) = e.strip_prefix("spawn_err:") {
                         let (not_found, msg) = rest.split_once(':').unwrap_or(("false", rest));
                         if not_found == "true" {
@@ -2397,6 +2570,7 @@ impl Agent {
                     }
                 }
                 Ok(CmdOut { code: Some(0), stdout: out_bytes, .. }) => {
+                    limited = false;
                     let out_s = String::from_utf8_lossy(&out_bytes);
                     match parse_subscription_output(backend, &out_s, no_tools) {
                         Ok(v) => return Ok((v, false)),
@@ -2421,9 +2595,11 @@ impl Agent {
                         self.event("model_error", json!({"attempt": attempt, "error": last}));
                         return Err(last);
                     }
+                    limited = is_transient_rate_limit(&low);
                 }
             }
             self.event("model_error", json!({"attempt": attempt, "error": last}));
+            attempt += 1;
         }
         Err(last)
     }
@@ -2432,6 +2608,7 @@ impl Agent {
         if from.is_empty() || from == to {
             return;
         }
+        canonicalize_transcript_msgs(&mut self.msgs);
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -2448,7 +2625,11 @@ impl Agent {
     }
 
     fn call_model(&mut self) -> Result<(Value, bool), String> {
-        canonicalize_transcript_msgs(&mut self.msgs);
+        let cur_model = self.cfg["model"].as_str().unwrap_or("");
+        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
+        let is_sub = parse_subscription_model(cur_model).is_some();
+        let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
+        canonicalize_transcript_msgs_with(&mut self.msgs, !is_anthropic && !is_sub && want_reasoning);
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         if win > 0 && self.ctx * 4 > win * 3 {
             let n = elide_old(&mut self.msgs, 12);
@@ -2801,6 +2982,13 @@ impl Agent {
                 }
             }
             let mut am = json!({"role": "assistant", "content": content});
+            if let Some(r) = m["reasoning_content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| m["reasoning"].as_str().filter(|s| !s.is_empty()))
+            {
+                am["reasoning_content"] = json!(r);
+            }
             if !calls.is_empty() {
                 am["tool_calls"] = json!(calls);
             }
@@ -4401,7 +4589,6 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
     };
     let mut msgs: Vec<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     let last_written = if msgs.is_empty() { String::new() } else { raw.unwrap_or_default() };
-    canonicalize_transcript_msgs(&mut msgs);
     let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
     let self_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     let explicit_parent = cfg["parent_chat"]
@@ -4415,6 +4602,11 @@ fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bo
     } else {
         None
     };
+    let cur_model_s = cfg["model"].as_str().unwrap_or("");
+    let is_anthropic = cfg["api_format"].as_str() == Some("anthropic");
+    let is_sub = parse_subscription_model(cur_model_s).is_some();
+    let (want_reasoning, _) = reasoning_history_policy(&cfg);
+    canonicalize_transcript_msgs_with(&mut msgs, copied_from.is_none() && !is_anthropic && !is_sub && want_reasoning);
     if let Some(ref src) = copied_from {
         rewrite_copied_agent_context(&mut msgs, src, &self_name, &tpath);
     }
@@ -7801,5 +7993,179 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         assert!(read_goal(&main_dir).is_none());
         assert!(agent.msgs.is_empty());
         assert_eq!(agent.ctx, 0);
+    }
+
+    #[test]
+    fn test_interleaved_reasoning_preserved_for_deepseek_and_stripped_otherwise() {
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "vendor/deepseek-ai/DeepSeek-V4.1-Flash-1017", "api_base": "http://127.0.0.1:4000/v1"})),
+            (true, true)
+        );
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "deepseek-v4.1-flash-1017", "api_base": "https://api.deepseek.com/v1"})),
+            (true, true)
+        );
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "z-ai/glm-5.3", "api_base": "http://127.0.0.1:4000/v1"})),
+            (true, true)
+        );
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "qwen/qwen3.6-35b-a3b", "api_base": "http://127.0.0.1:4000/v1"})),
+            (true, false)
+        );
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "gpt-5", "api_base": "https://api.openai.com/v1"})),
+            (false, false)
+        );
+        assert_eq!(
+            reasoning_history_policy(&json!({"model": "deepseek-v4.1-flash-1017", "send_reasoning": false})),
+            (false, false)
+        );
+
+        let tmp = TempDir::new("reasoning-roundtrip");
+        let root = &tmp.0;
+        let ds_dir = agents_dir(root).join("ds_sse");
+        fs::create_dir_all(ds_dir.join("inbox")).unwrap();
+        fs::create_dir_all(ds_dir.join("out")).unwrap();
+
+        let (sse_base, sse_rx, sse_handle) = spawn_mock_sse(vec![
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"check \"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"files\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ds.0/call\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo r_ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":6}}\n\n",
+                "data: [DONE]\n\n"
+            ).to_string(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"verified\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SSE_REASONING_DONE\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            ).to_string(),
+        ]);
+
+        let mut ds_cfg = defaults();
+        ds_cfg["model"] = json!("deepseek-v4.1-flash-1017");
+        ds_cfg["api_base"] = json!(sse_base);
+        ds_cfg["api_format"] = json!("openai");
+        ds_cfg["stream"] = json!(true);
+        let mut ds_agent = open_agent(ds_dir.clone(), ds_cfg.clone(), false, false);
+        ds_agent.work_dir = Some(root.to_path_buf());
+        let ds_tpath = ds_dir.join("transcript.json");
+        ds_agent.msgs = build_initial_messages(root, &ds_agent.cfg, "ds_sse", &ds_tpath, "check reasoning retention");
+        assert_eq!(ds_agent.run(), 0);
+        let _r1 = sse_rx.recv().unwrap();
+        let r2 = sse_rx.recv().unwrap();
+        sse_handle.join().unwrap();
+        assert_eq!(r2["messages"][2]["reasoning_content"], "check files");
+        assert_eq!(ds_agent.msgs[2]["reasoning_content"], "check files");
+        assert_eq!(ds_agent.msgs[4]["reasoning_content"], "verified");
+
+        // Re-opening same DeepSeek agent preserves reasoning_content; cross-chat copy strips it, and fill_empty supplies "".
+        let resumed = open_agent(ds_dir.clone(), ds_cfg.clone(), false, false);
+        assert_eq!(resumed.msgs[2]["reasoning_content"], "check files");
+
+        let copy_dir = agents_dir(root).join("ds_copy");
+        fs::create_dir_all(copy_dir.join("inbox")).unwrap();
+        fs::create_dir_all(copy_dir.join("out")).unwrap();
+        fs::copy(ds_dir.join("transcript.json"), copy_dir.join("transcript.json")).unwrap();
+        let copied = open_agent(copy_dir, ds_cfg.clone(), false, false);
+        assert!(copied.msgs[2].get("reasoning_content").is_none());
+        let copied_req = copied.openai_req_body();
+        assert_eq!(copied_req["messages"][2]["reasoning_content"], "");
+
+        // elide_old clears older assistant reasoning_content without changing elided tool count; fill_empty restores "" on send.
+        let big = "y".repeat(900);
+        let mut elide_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "old thought", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo 0\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": big}),
+            json!({"role": "assistant", "content": "recent"}),
+        ];
+        assert_eq!(elide_old(&mut elide_msgs, 1), 1);
+        assert!(elide_msgs[2].get("reasoning_content").is_none());
+        let mut elide_ag = test_agent(ds_dir.clone(), ds_cfg, elide_msgs);
+        assert_eq!(elide_ag.openai_req_body()["messages"][2]["reasoning_content"], "");
+
+        // Switching to a non-reasoning model strips reasoning_content from transcript and request body.
+        elide_ag.msgs[2]["reasoning_content"] = json!("before switch");
+        elide_ag.record_model_switch("deepseek-v4.1-flash-1017", "gpt-5", "interactive");
+        assert!(elide_ag.msgs[2].get("reasoning_content").is_none());
+
+        // Non-reasoning model (gpt-5) strips stray/returned reasoning across turns.
+        let gpt_dir = agents_dir(root).join("gpt5");
+        fs::create_dir_all(gpt_dir.join("inbox")).unwrap();
+        fs::create_dir_all(gpt_dir.join("out")).unwrap();
+        let (http_base, http_rx, http_handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "", "reasoning_content": "should strip",
+                    "tool_calls": [{"id": "call_g1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo g\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "GPT_DONE"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4}
+            })),
+        ]);
+        let mut gpt_cfg = defaults();
+        gpt_cfg["model"] = json!("gpt-5");
+        gpt_cfg["api_base"] = json!(http_base);
+        gpt_cfg["api_format"] = json!("openai");
+        let mut gpt_ag = test_agent(
+            gpt_dir,
+            gpt_cfg,
+            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
+        );
+        gpt_ag.work_dir = Some(root.to_path_buf());
+        assert_eq!(gpt_ag.run(), 0);
+        let (_u1, _b1, _h1) = http_rx.recv().unwrap();
+        let (_u2, b2, _h2) = http_rx.recv().unwrap();
+        http_handle.join().unwrap();
+        assert!(b2["messages"][2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn test_subscription_cli_retries_transient_429_and_succeeds() {
+        let py = test_python();
+        let tmp = TempDir::new("sub-429-retry");
+        let dir = tmp.0.join("agent");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let count_file = tmp.0.join("count.txt");
+        let mock_cli = tmp.0.join("mock_claude_429.py");
+        fs::write(
+            &mock_cli,
+            format!(
+                r#"import json, sys
+from pathlib import Path
+sys.stdin.read()
+cf = Path({:?})
+n = int(cf.read_text()) + 1 if cf.exists() else 1
+cf.write_text(str(n))
+if n <= 3:
+    sys.stderr.write("API Error: 429 rate_limit exceeded\n")
+    sys.exit(1)
+print(json.dumps({{"result": "429 recovered ok", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
+"#,
+                count_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+        let mut ag = test_agent(
+            dir.clone(),
+            json!({"request_timeout_s": 5, "no_tools": true}),
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        ag.retry_base_ms = 1;
+        let cmd = [py.to_string(), mock_cli.to_string_lossy().into_owned()];
+        let (resp, streamed) = ag.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cmd)).unwrap();
+        assert!(!streamed);
+        assert_eq!(resp["choices"][0]["message"]["content"], "429 recovered ok");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "4");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert_eq!(evs.lines().filter(|l| l.contains("\"kind\":\"model_error\"")).count(), 3);
     }
 }
