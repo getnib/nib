@@ -238,6 +238,22 @@ class SwarmPluginTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_learnable_swarm_policy_json_overrides_thresholds_and_prompts(self) -> None:
+        self.run_swarm("init")
+        self.run_swarm("register", "hunter-auth", "--role", "hunter", "--topics", "auth", "--files", "src/auth/")
+        self.run_swarm("register", "refuter-1", "--role", "refuter", "--topics", "auth", "--files", "src/auth/")
+        self.run_swarm("post", "--author", "hunter-auth", "--kind", "finding", "--title", "Token bug", "--ref", "src/auth/jwt.rs:10", "bypass")
+        (self.ws / ".nib" / "swarm" / "policy.json").write_text(json.dumps({
+            "base_threshold": 0.99,
+            "score_prompt": "LEARNED_POLICY_OVERRIDE",
+            "policy_sha256": "deadbeef1234",
+        }))
+        res = self.run_swarm("score", "--agent", "refuter-1", "--heuristic-only", "--json")
+        data = json.loads(res.stdout)[0]
+        self.assertEqual(data["threshold"], 0.99)
+        self.assertEqual(data["kept"], 0)
+        self.assertEqual(data["dropped"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
