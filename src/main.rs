@@ -7595,4 +7595,211 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             + qw_meta["cost_usd"].as_f64().unwrap();
         assert!((total_routed_cost - (0.0001 + expected_qw_cost)).abs() < 1e-9);
     }
+
+    fn spawn_mock_sse(sse_responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<Value>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            for sse in sse_responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let req_json: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let _ = tx.send(req_json);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}/v1"), rx, handle)
+    }
+
+    #[test]
+    fn test_interactive_model_switch_per_model_cost_and_copy_chat() {
+        let tmp = TempDir::new("repl-switch-copy");
+        let root = &tmp.0;
+        let main_dir = agents_dir(root).join("main");
+        fs::create_dir_all(main_dir.join("inbox")).unwrap();
+        fs::create_dir_all(main_dir.join("out")).unwrap();
+        fs::write(
+            root.join("copy_chat.py"),
+            "import os, shutil\nos.makedirs('.nib/agents/child', exist_ok=True)\nshutil.copy2('.nib/agents/main/transcript.json', '.nib/agents/child/transcript.json')\n",
+        )
+        .unwrap();
+
+        let (base, req_rx, handle) = spawn_mock_sse(vec![
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Reply from model-a.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cost_usd\":0.0001}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_string(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Reply from model-b.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":30,\"cost_usd\":0.0003}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_string(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Reply from child model-c.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":25,\"cost_usd\":0.00005}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_string(),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("model-a");
+        cfg["api_base"] = json!(base.clone());
+        cfg["api_format"] = json!("openai");
+        let mut main_agent = open_agent(main_dir.clone(), cfg, true, false);
+        main_agent.work_dir = Some(root.to_path_buf());
+        main_agent.retry_base_ms = 1;
+
+        let script = format!(
+            "hello model-a\n/model model-b\nhello model-b\n/cost\n!{} copy_chat.py\n/exit\n",
+            test_python()
+        );
+        let mut cursor = io::Cursor::new(script.as_bytes());
+        assert_eq!(run_interactive_loop(&mut main_agent, root, "main", None, &mut cursor), 0);
+
+        let main_meta = read_meta(&main_dir);
+        assert_eq!(main_meta["model"], "model-b");
+        assert!((main_meta["cost_usd"].as_f64().unwrap() - 0.0004).abs() < 1e-9);
+        assert!((main_meta["by_model"]["model-a"]["cost_usd"].as_f64().unwrap() - 0.0001).abs() < 1e-9);
+        assert!((main_meta["by_model"]["model-b"]["cost_usd"].as_f64().unwrap() - 0.0003).abs() < 1e-9);
+        let switches = main_meta["model_switches"].as_array().unwrap();
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0]["from"], "model-a");
+        assert_eq!(switches[0]["to"], "model-b");
+        assert_eq!(switches[0]["source"], "interactive");
+        let evs = fs::read_to_string(main_dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"model_switch\""));
+
+        let child_dir = agents_dir(root).join("child");
+        fs::create_dir_all(child_dir.join("inbox")).unwrap();
+        fs::create_dir_all(child_dir.join("out")).unwrap();
+        let mut child_cfg = defaults();
+        child_cfg["model"] = json!("model-c");
+        child_cfg["api_base"] = json!(base);
+        child_cfg["api_format"] = json!("openai");
+        let mut child_agent = open_agent(child_dir.clone(), child_cfg, true, false);
+        child_agent.work_dir = Some(root.to_path_buf());
+        child_agent.retry_base_ms = 1;
+        assert_eq!(child_agent.parent_chat.as_deref(), Some("main"));
+        assert!(child_agent.msgs[0]["content"].as_str().unwrap().contains(&child_dir.join("transcript.json").to_string_lossy().into_owned()));
+        assert!(child_agent.msgs[1]["content"].as_str().unwrap().contains("You are agent \"child\""));
+
+        let mut child_cursor = io::Cursor::new(b"continue as child\n/exit\n".as_slice());
+        assert_eq!(run_interactive_loop(&mut child_agent, root, "child", None, &mut child_cursor), 0);
+        handle.join().unwrap();
+
+        let r1 = req_rx.recv().unwrap();
+        let r2 = req_rx.recv().unwrap();
+        let r3 = req_rx.recv().unwrap();
+        assert_eq!(r1["model"], "model-a");
+        assert_eq!(r2["model"], "model-b");
+        assert_eq!(r3["model"], "model-c");
+
+        let child_meta = read_meta(&child_dir);
+        assert_eq!(child_meta["parent_chat"], "main");
+        assert!((child_meta["cost_usd"].as_f64().unwrap() - 0.00005).abs() < 1e-9);
+        assert_eq!(child_meta["by_model"]["model-c"]["turns"], 1);
+    }
+
+    #[test]
+    fn test_interactive_slash_msg_goal_compact_clear_and_ls_skills() {
+        let tmp = TempDir::new("repl-parity");
+        let root = &tmp.0;
+        let main_dir = agents_dir(root).join("main");
+        let worker_dir = agents_dir(root).join("worker");
+        fs::create_dir_all(main_dir.join("inbox")).unwrap();
+        fs::create_dir_all(main_dir.join("out")).unwrap();
+        fs::create_dir_all(worker_dir.join("inbox")).unwrap();
+        fs::create_dir_all(worker_dir.join("out")).unwrap();
+        fs::create_dir_all(root.join(".nib/skills/demo")).unwrap();
+        fs::write(root.join(".nib/skills/demo/SKILL.md"), "---\nname: demo\ndescription: Demo skill.\n---\nBody\n").unwrap();
+
+        let (base, req_rx, handle) = spawn_mock_sse(vec![
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"All checks passed. {GOAL_COMPLETE_MARKER}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":60,\"completion_tokens\":10,\"cost_usd\":0.00002}}}}\n\ndata: [DONE]\n\n"
+            ),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("parity-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let big_out = "O".repeat(800);
+        let initial_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "initial task"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo big\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big_out}),
+            json!({"role": "assistant", "content": "done step 1"}),
+            json!({"role": "user", "content": "step 2"}),
+            json!({"role": "assistant", "content": "done step 2"}),
+        ];
+        let mut agent = test_agent(main_dir.clone(), cfg, initial_msgs);
+        agent.interactive = true;
+        agent.work_dir = Some(root.to_path_buf());
+        agent.retry_base_ms = 1;
+        agent.ctx = 1234;
+
+        let script = "/skills\n/ls\n/diff\n/msg worker hello from repl\n/compact 2\n/goal status\n/goal Finish check\n/exit\n";
+        let mut cursor = io::Cursor::new(script.as_bytes());
+        assert_eq!(run_interactive_loop(&mut agent, root, "main", None, &mut cursor), 0);
+        let req = req_rx.recv().unwrap();
+        handle.join().unwrap();
+
+        // Compact truncated stale tool output before sending to model and logged compacted event
+        assert!(req["messages"][3]["content"].as_str().unwrap().contains("older output cut to save context"));
+        let evs = fs::read_to_string(main_dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"compacted\""));
+        assert!(evs.contains("\"elided\":1"));
+        assert!(evs.contains("\"kind\":\"goal_complete\""));
+
+        // /msg delivered inbox file to sibling worker
+        let inbox_files: Vec<_> = fs::read_dir(worker_dir.join("inbox")).unwrap().filter_map(Result::ok).collect();
+        assert_eq!(inbox_files.len(), 1);
+        let msg_txt = fs::read_to_string(inbox_files[0].path()).unwrap();
+        assert!(msg_txt.contains("hello from repl"));
+
+        // /goal completed, now verify /goal pause and /goal clear lifecycle via handle_slash
+        assert_eq!(read_goal(&main_dir).unwrap()["status"], "complete");
+        assert!(matches!(handle_slash(&mut agent, root, "main", "/goal clear"), SlashAction::Continue));
+        assert!(read_goal(&main_dir).is_none());
+
+        write_goal(&main_dir, &new_goal_record("Pause lifecycle", None));
+        assert!(matches!(handle_slash(&mut agent, root, "main", "/goal pause"), SlashAction::Continue));
+        assert_eq!(read_goal(&main_dir).unwrap()["status"], "paused");
+
+        // /clear resets transcript to empty array, ctx, and active goal
+        assert!(main_dir.join("transcript.json").is_file());
+        assert!(matches!(handle_slash(&mut agent, root, "main", "/clear"), SlashAction::Continue));
+        let cleared_msgs: Vec<Value> = serde_json::from_str(&fs::read_to_string(main_dir.join("transcript.json")).unwrap()).unwrap();
+        assert!(cleared_msgs.is_empty());
+        assert!(read_goal(&main_dir).is_none());
+        assert!(agent.msgs.is_empty());
+        assert_eq!(agent.ctx, 0);
+    }
 }
