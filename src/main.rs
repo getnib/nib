@@ -2062,6 +2062,35 @@ impl Agent {
         )
     }
 
+    /// Read an image through the same shell as bash (it may be a container) and return (mime, base64, note).
+    fn load_image(&mut self, args: &Value) -> Result<(String, String, String), String> {
+        let Some(path) = args["path"].as_str().filter(|p| !p.is_empty()) else {
+            return Err("error: view_image needs a string 'path'".into());
+        };
+        let lower = path.to_ascii_lowercase();
+        let mime = match lower.rsplit('.').next().unwrap_or("") {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return Err("error: view_image supports png, jpg, gif and webp files".into()),
+        };
+        let q = path.replace('\'', "'\\''");
+        let cmd = format!(
+            "f='{q}'; [ -f \"$f\" ] || {{ echo \"error: no such file: $f\"; exit 3; }}; n=$(wc -c < \"$f\"); [ \"$n\" -le 5000000 ] || {{ echo \"error: image too large ($n bytes, max 5000000)\"; exit 4; }}; base64 < \"$f\" | tr -d '\\n'"
+        );
+        let saved = self.cfg["output_max_chars"].clone();
+        self.cfg["output_max_chars"] = json!(8_000_000u64);
+        let out = self.bash(&json!({"command": cmd}));
+        self.cfg["output_max_chars"] = saved;
+        let b64 = out.trim();
+        if b64.is_empty() || b64.starts_with("error:") || b64.contains("[exit ") || b64.contains("[full output") {
+            return Err(if b64.is_empty() { "error: could not read image".into() } else { truncate(b64, 300) });
+        }
+        let note = format!("image attached: {path} ({} bytes base64); it is in the next message", b64.len());
+        Ok((mime.to_string(), b64.to_string(), note))
+    }
+
     fn bash(&mut self, args: &Value) -> String {
         let Some(cmd) = args["command"].as_str() else {
             return "error: bash needs a string 'command'".into();
@@ -2235,6 +2264,12 @@ impl Agent {
                     "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
                     "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
                 }, "required": ["command"]}
+            }}, {"type": "function", "function": {
+                "name": "view_image",
+                "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
+                "parameters": {"type": "object", "properties": {
+                    "path": {"type": "string"}
+                }, "required": ["path"]}
             }}]);
         }
         if let Some(eff) = self.cfg["reasoning_effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3047,6 +3082,7 @@ impl Agent {
             self.save("running");
             let n = calls.len();
             let mut results = Vec::with_capacity(n);
+            let mut pending_images: Vec<(String, String)> = Vec::new();
             for (i, call) in calls.iter().enumerate() {
                 let f = &call["function"];
                 let call_id = call["id"].as_str().unwrap_or("call_0").to_string();
@@ -3055,8 +3091,16 @@ impl Agent {
                     v => v.clone(),
                 };
                 let t0 = Instant::now();
-                let mut out = if f["name"].as_str() != Some("bash") {
-                    format!("error: unknown tool {}; the only tool is bash", f["name"])
+                let mut out = if f["name"].as_str() == Some("view_image") {
+                    match self.load_image(&args) {
+                        Ok((mime, b64, note)) => {
+                            pending_images.push((mime, b64));
+                            note
+                        }
+                        Err(e) => e,
+                    }
+                } else if f["name"].as_str() != Some("bash") {
+                    format!("error: unknown tool {}; tools are bash and view_image", f["name"])
                 } else if args.is_null() {
                     "error: arguments were not valid JSON".to_string()
                 } else {
@@ -3116,6 +3160,14 @@ impl Agent {
             }
             for (id, out) in results {
                 self.msgs.push(json!({"role": "tool", "tool_call_id": id, "content": out}));
+            }
+            if !pending_images.is_empty() {
+                // tool messages carry text only, so images ride in a user message right after them
+                let mut parts = vec![json!({"type": "text", "text": "[nib] image(s) from view_image:"})];
+                for (mime, b64) in pending_images {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}));
+                }
+                self.msgs.push(json!({"role": "user", "content": parts}));
             }
             if let Some(w) = edit_warn {
                 self.msgs.push(w);
