@@ -1041,8 +1041,25 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
                 }
             }
             "user" => {
-                let text = m["content"].as_str().unwrap_or("");
-                push_anthropic_user_block(&mut converted, json!({"type": "text", "text": text}));
+                if let Some(parts) = m["content"].as_array() {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("image_url") => {
+                                let url = part["image_url"]["url"].as_str().unwrap_or("");
+                                if let Some((head, data)) = url.strip_prefix("data:").and_then(|r| r.split_once(";base64,")) {
+                                    push_anthropic_user_block(&mut converted, json!({"type": "image", "source": {"type": "base64", "media_type": head, "data": data}}));
+                                }
+                            }
+                            _ => {
+                                let text = part["text"].as_str().unwrap_or("");
+                                push_anthropic_user_block(&mut converted, json!({"type": "text", "text": text}));
+                            }
+                        }
+                    }
+                } else {
+                    let text = m["content"].as_str().unwrap_or("");
+                    push_anthropic_user_block(&mut converted, json!({"type": "text", "text": text}));
+                }
             }
             "tool" => {
                 let id = m["tool_call_id"].as_str().unwrap_or("");
@@ -1095,7 +1112,7 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
         "messages": converted
     });
     if !no_tools {
-        let mut tool = json!({
+        let tool = json!({
             "name": "bash",
             "description": "Run a bash command. Returns stdout and stderr.",
             "input_schema": {
@@ -1108,10 +1125,15 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
                 "required": ["command"]
             }
         });
+        let mut img_tool = json!({
+            "name": "view_image",
+            "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+        });
         if prompt_cache {
-            tool["cache_control"] = json!({"type": "ephemeral"});
+            img_tool["cache_control"] = json!({"type": "ephemeral"});
         }
-        body["tools"] = json!([tool]);
+        body["tools"] = json!([tool, img_tool]);
     }
     if !systems.is_empty() {
         let joined = systems.join("\n\n");
@@ -6056,6 +6078,23 @@ mod tests {
     }
 
     #[test]
+    fn test_anthropic_view_image_tool_and_image_parts() {
+        let msgs = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "view_image", "arguments": "{\"path\":\"/a.png\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "ok"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "img"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+        ];
+        let req = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &msgs, false, false);
+        assert_eq!(req["tools"][1]["name"], "view_image");
+        let last = req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"][0]["type"], "tool_result");
+        assert_eq!(last["content"][2]["type"], "image");
+        assert_eq!(last["content"][2]["source"]["media_type"], "image/png");
+        assert_eq!(last["content"][2]["source"]["data"], "AAAA");
+    }
+
+    #[test]
     fn test_anthropic_translation() {
         let msgs = vec![
             json!({"role": "system", "content": "sys prompt"}),
@@ -6081,7 +6120,7 @@ mod tests {
         let req_cached = openai_to_anthropic_req("claude-sonnet-5-5", 2048, &msgs, true, false);
         assert_eq!(req_cached["system"][0]["text"], "sys prompt");
         assert_eq!(req_cached["system"][0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(req_cached["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(req_cached["tools"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(req_cached["messages"][2]["content"][1]["cache_control"]["type"], "ephemeral");
 
         let resp = json!({
