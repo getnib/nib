@@ -137,7 +137,7 @@ The core is deliberately small. `nib` ships only primitives; given a task, the a
 | **Inbox** | `nib msg <name\|all> <text>` drops an atomic `.msg` file that the agent reads before its next model call |
 | **Shared state** | every agent's `meta.json` meter and `transcript.json` are plain files; `nib ls` shows all of them |
 
-No plugins, recipes or bundled skills ship in this repo. Domain skill packs live elsewhere, for example [getnib/security-skills](https://github.com/getnib/security-skills).
+No plugins, recipes or bundled skills ship in this repo. Domain skill packs live elsewhere, for example [getnib/plugins](https://github.com/getnib/plugins) (`bug-bounty`).
 
 ## Why `nib`?
 
