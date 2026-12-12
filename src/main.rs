@@ -646,6 +646,17 @@ fn elide_old(msgs: &mut [Value], keep: usize) -> usize {
     n
 }
 
+fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Option<Duration> {
+    if max_minutes <= 0.0 {
+        return Some(Duration::from_secs_f64(base_s));
+    }
+    let remaining = max_minutes * 60.0 - elapsed_s;
+    if remaining < 1.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(base_s.min(remaining)))
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -2766,9 +2777,6 @@ impl Agent {
             format!("{}/chat/completions", base.trim_end_matches('/'))
         };
         let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default();
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600)))
-            .build();
         let mut last = String::new();
         // A rate limit (429) clears on the provider's clock, not ours: wait far longer
         // for it (Retry-After or 30s doubling to 5 min, 10 tries) than for a transient error.
@@ -2825,6 +2833,15 @@ impl Agent {
                     body["stream_options"] = json!({"include_usage": true});
                 }
             }
+            // Budget-aware timeout: never let one request run past max_minutes.
+            let req_timeout = match self.request_timeout_for_budget() {
+                Some(t) => t,
+                None => {
+                    last = "max_minutes budget exhausted during model request".to_string();
+                    break;
+                }
+            };
+            let agent = ureq::AgentBuilder::new().timeout(req_timeout).build();
             let mut req = agent.post(&url);
             if is_anthropic {
                 req = req.set("anthropic-version", "2023-06-01");
@@ -2949,6 +2966,12 @@ impl Agent {
             println!("\n[interrupted]");
         }
         true
+    }
+
+    fn request_timeout_for_budget(&self) -> Option<Duration> {
+        let base = self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1) as f64;
+        let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
+        budget_request_timeout(base, max_min, self.start.elapsed().as_secs_f64())
     }
 
     fn run(&mut self) -> i32 {
@@ -6075,6 +6098,18 @@ mod tests {
         assert_eq!(cfg_zai["api_format"], "openai");
         assert_eq!(cfg_zai["reasoning_effort"], "high");
         assert_eq!(cfg_zai["model_cmd"], json!(["/usr/local/bin/adapter"]));
+    }
+
+    #[test]
+    fn test_budget_request_timeout_caps_to_remaining_minutes() {
+        // no budget: base timeout unchanged
+        assert_eq!(budget_request_timeout(300.0, 0.0, 999.0), Some(Duration::from_secs(300)));
+        // plenty left: base timeout
+        assert_eq!(budget_request_timeout(300.0, 8.0, 10.0), Some(Duration::from_secs(300)));
+        // 60s left of an 8 min budget: capped to remaining
+        assert_eq!(budget_request_timeout(300.0, 8.0, 420.0), Some(Duration::from_secs(60)));
+        // exhausted: no request
+        assert_eq!(budget_request_timeout(300.0, 8.0, 479.5), None);
     }
 
     #[test]
