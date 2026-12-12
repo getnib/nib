@@ -326,7 +326,7 @@
         <a href="#benchmarks">Benchmarks</a>
         <a href="./trace.html">Trace Viewer</a>
         <a href="./walkthrough.html">Walkthrough</a>
-        <a href="https://github.com/getnib/nib/tree/main/recipes">Recipes</a>
+        
         <a class="btn" href="https://github.com/getnib/nib">GitHub</a>
       </nav>
     </header>
@@ -439,7 +439,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
       </div>
       <div class="card glass-card">
         <h3>Conductor &amp; CLI Worktrees</h3>
-        <p>Run <code>nib acp</code> or <code>nib -p</code> per branch workspace, or isolate swarms directly with <code>recipes/git-worktree/</code>:</p>
+        <p>Run <code>nib acp</code> or <code>nib -p</code> per branch workspace:</p>
         <pre class="code mono">nib run -d -n worker -m codex/gpt-6.2-sol "run cargo test"</pre>
       </div>
     </div>
@@ -468,16 +468,6 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
             <td><strong>Runtime comparison</strong></td>
             <td class="mono">./bench/compare.sh python3 node</td>
             <td><code>nib 2.44 ms</code> vs <code>python3 52.76 ms</code> vs <code>node 83.24 ms</code></td>
-          </tr>
-          <tr>
-            <td><strong>Self-compacting trace</strong></td>
-            <td class="mono">python3 examples/recorded-trace/reproduce.py</td>
-            <td>Turn 4 payload cut <code>-90.0%</code> (<code>25,509 -&gt; 2,556 B</code>); <code>5/5</code> unit tests pass</td>
-          </tr>
-          <tr>
-            <td><strong>Detached swarm hook</strong></td>
-            <td class="mono">python3 examples/swarm-demo/reproduce.py</td>
-            <td>Live <code>.nib/bin/run</code> rewrite + <code>alpha</code>/<code>beta</code> detached spawn &amp; atomic inbox</td>
           </tr>
           <tr>
             <td><strong>Rust tests &amp; Clippy</strong></td>

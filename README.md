@@ -23,17 +23,14 @@
   <a href="https://getnib.github.io/nib/walkthrough.html">Rust Walkthrough</a> ·
   <a href="#install">Install</a> ·
   <a href="#interactive-cli">Interactive CLI</a> ·
-  <a href="plugins/swarm/README.md">Swarm Plugin</a> ·
-  <a href="plugins/bug-bounty/README.md">Bug Bounty Plugin</a> ·
-  <a href="#the-editable-scaffold">Editable Scaffold</a> ·
-  <a href="#drop-in-nibbin-recipes">Recipes</a>
+  <a href="#the-editable-scaffold">Editable Scaffold</a>
 </p>
 
 ---
 
 **The Bitter Lesson for AI agents, kept minimal.**
 
-`nib` ships the entire harness in **1 Rust file** (`5,607` lines of core implementation, `7,805` lines total with `39` unit & integration tests, `3` direct crates, `2.69 MB` stripped binary, `2.43 ms` median cold start). It gives the model **one `bash` tool**, an **editable `transcript.json`** on disk, a live **cost and context meter**, built-in **subscription auto-detection** (`nib setup`), **`nib acp`** stdio support for modern agent IDEs, standalone **`/goal`** continuation loops, and **self-editable `.nib/bin/` swarms**.
+`nib` ships the entire harness in **1 Rust file** (`5,607` lines of core implementation, `7,805` lines total with `39` unit & integration tests, `3` direct crates, `2.69 MB` stripped binary, `2.43 ms` median cold start). It gives the model **one `bash` tool**, an **editable `transcript.json`** on disk, a live **cost and context meter**, built-in **subscription auto-detection** (`nib setup`), **`nib acp`** stdio support for modern agent IDEs, standalone **`/goal`** continuation loops, and **process primitives** (`run -d`, `msg`, `ls`) that agents use to build whatever coordination a task needs.
 
 <p align="center">
   <img src="assets/anim_live_cli.gif" alt="nib v0.2.8 interactive CLI: 2.43 ms boot, SSE streaming with one bash tool, Ctrl-C interrupt, !shell escape, /goal continuation, and multi-agent swarms" width="880">
@@ -88,7 +85,7 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
   subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.dumps(out)],check=True)'
   ```
 
-- **Conductor (`conductor.build`):** Add a custom CLI or ACP agent pointing at `nib acp` (or `nib -p` / `nib -i` inside isolated worktree runs alongside [`recipes/git-worktree/`](recipes/git-worktree/README.md)).
+- **Conductor (`conductor.build`):** Add a custom CLI or ACP agent pointing at `nib acp`.
 - **Zed &amp; JetBrains (ACP):** Add `nib` under `agent_servers` in your editor settings:
 
   ```json
@@ -102,7 +99,7 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
   }
   ```
 
-- **OpenClaw &amp; CLI worktree workflows:** Use `nib setup` to reuse existing CLI logins, compose per-worker git branches with `recipes/git-worktree/`, or drive autonomous passes with `nib goal`.
+- **OpenClaw &amp; CLI worktree workflows:** Use `nib setup` to reuse existing CLI logins and let agents create per-worker git worktrees themselves.
 
 ---
 
@@ -114,14 +111,12 @@ When multiple API keys are exported at once, `nib` automatically routes each mod
 
 ### Verified `nib` Runtime &amp; Compaction Suite (`v0.2.8`, `$0` Mock)
 
-Every runtime, startup, compaction, swarm, and CI check below runs locally in seconds with **zero API key**:
+Every runtime, startup, compaction, and CI check below runs locally in seconds with **zero API key**:
 
 | Check | Command | Verified Result |
 | --- | --- | --- |
 | **Footprint &amp; cold start** | `./bench/footprint.sh` | `5,607` core LOC (`7,805` total w/ tests) · `3` crates · `2.69 MB` binary · `2.43 ms` cold start · `2.72 MB` RSS |
 | **Runtime startup comparison** | `./bench/compare.sh python3 node` | `nib` `2.44 ms` (`2.62 MB` RSS) vs `/bin/sh` `2.09 ms` (`1.64 MB`), `python3` `52.76 ms` (`9.91 MB`), `node` `83.24 ms` (`42.71 MB`) |
-| **Self-compacting `transcript.json`** | `NIB_BIN="$PWD/target/release/nib" python3 examples/recorded-trace/reproduce.py` | Synchronous `transcript_edited` (`7 -> 3` msgs) cuts Turn 4 HTTP payload `-90.0%` (`25,509 -> 2,556 B`); `5/5` tests pass |
-| **Detached swarm + `.nib/bin/run` hook** | `NIB_BIN="$PWD/target/release/nib" python3 examples/swarm-demo/reproduce.py` | Coordinator rewrites `.nib/bin/run` live, spawns `alpha` + `beta`, delivers atomic `.msg` (`main:4 / alpha:3 / beta:2`) |
 | **Compaction suite (3 tasks, mock)** | `python3 bench/compaction.py` | `3/3` pass across all modes; `auto-elide-75pct` cuts tokens `-19.2%` (`157,914 -> 127,641`), `model-edited` cuts `-71.6%` (`44,777`) |
 | **Rust test suite &amp; Clippy** | `cargo clippy --all-targets --locked -- -D warnings && cargo test --locked` | `0` warnings · `39/39` tests pass (incl. subscription key-stripping &amp; ACP JSON-RPC round-trip) |
 
@@ -129,7 +124,7 @@ Every runtime, startup, compaction, swarm, and CI check below runs locally in se
 
 ## Core Primitives
 
-The core is deliberately small. Everything else is a plugin or a skill.
+The core is deliberately small. `nib` ships only primitives; given a task, the agent builds everything else it needs (swarms, boards, sandboxes, worktrees) with `bash`.
 
 | Primitive | What it is |
 | --- | --- |
@@ -138,8 +133,11 @@ The core is deliberately small. Everything else is a plugin or a skill.
 | **Meter** | `[turn N \| ctx X/Y \| tok in/out \| $cost \| Ns]` after every tool turn |
 | **Subscriptions** | `claude/*`, `codex/*`, `agy/*` through your signed-in CLI, plus API keys and local models |
 | **ACP** | `nib acp` for IDEs and agent hosts |
+| **Processes** | `nib run -d` starts a named agent, `nib stop` ends it |
+| **Inbox** | `nib msg <name\|all> <text>` drops an atomic `.msg` file that the agent reads before its next model call |
+| **Shared state** | every agent's `meta.json` meter and `transcript.json` are plain files; `nib ls` shows all of them |
 
-Not core: swarms ([`plugins/swarm`](plugins/swarm/README.md)), bug bounty ([`plugins/bug-bounty`](plugins/bug-bounty/README.md)), and any `SKILL.md` you add.
+No plugins, recipes or bundled skills ship in this repo. Domain skill packs live elsewhere, for example [getnib/security-skills](https://github.com/getnib/security-skills).
 
 ## Why `nib`?
 
@@ -152,7 +150,7 @@ Not core: swarms ([`plugins/swarm`](plugins/swarm/README.md)), bug bounty ([`plu
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | 10-30 rigid built-in tools |
 | **Subscription + IDE support** | **`claude/*`, `agy/*`, `codex/*` + `nib acp`** | Single vendor CLI or separate plugins |
 | **Context compaction** | **Model edits `transcript.json` + `nib edit` + 75% auto-elide** | Fixed-threshold auto-summarizer |
-| **Multi-agent swarms** | **Plugin** ([`plugins/swarm`](plugins/swarm/README.md)); core keeps only `run -d` / `msg` / `ls` | Hardcoded orchestrator |
+| **Multi-agent swarms** | **Built by the agent** from `run -d` / `msg` / `ls` | Hardcoded orchestrator |
 
 <sub>Metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
 
@@ -170,11 +168,7 @@ description: Before reporting any bug, write a test that fails because of it.
 ---
 ```
 
-`nib skills` lists discovered skills. `skills=off` disables discovery. Starter verification skills live in [`skills/`](skills/), and the swarm hunting + proof-gated disclosure pack lives in [`plugins/bug-bounty/`](plugins/bug-bounty/README.md):
-
-```sh
-./plugins/bug-bounty/install.sh
-```
+`nib skills` lists discovered skills. `skills=off` disables discovery. `nib` bundles none; copy any skill folder into `.nib/skills/`.
 
 ---
 
@@ -245,7 +239,7 @@ export NIB_API_BASE=http://localhost:11434/v1
 nib -m qwen3:8b "refactor parser.rs and run cargo test"
 ```
 
-See [examples/providers/](examples/providers/README.md) for OpenRouter, DeepSeek, Gemini API, Z.ai GLM (`glm-5.4`), and explicit pricing configuration.
+OpenRouter, DeepSeek, Gemini API and Z.ai GLM (`glm-5.4`) work through their API key variables; see [CLI Reference](#cli-reference).
 
 ---
 
@@ -274,7 +268,7 @@ git diff | nib -p -m claude-sonnet-5-5 -  # headless one-shot reading goal from 
 - **Its own context as a file:** The conversation lives at `.nib/agents/<name>/transcript.json`. Before every turn, `nib` reconciles concurrent peer edits under `transcript.lock`, and `nib edit <NAME> ...` gives peers atomic read/modify/write updates without races.
 - **A meter:** After every tool turn, `nib` appends `[turn N | ctx X/Y | tok in/out | $cost | Ns]`.
 - **Resilience without prompt bloat:** Exponential backoff on `HTTP 429`, empty-reply retries, and continuation nudges when reasoning models hit `max_output_tokens` mid-thought.
-- **Process primitives (swarms live in a plugin):** Any agent can spawn a distinct-model worker (`nib run -d -n worker -m gpt-6.2-sol "<goal>"`), send messages (`nib msg worker "<text>"`), emit clean updates (`nib say` / `--no-tools`), inspect `nib ls` / `nib tail worker`, or edit peer state with `nib edit`.
+- **Process primitives:** Any agent can spawn a distinct-model worker (`nib run -d -n worker -m gpt-6.2-sol "<goal>"`), send messages (`nib msg worker "<text>"`), emit clean updates (`nib say` / `--no-tools`), inspect `nib ls` / `nib tail worker`, or edit peer state with `nib edit`.
 
 <p align="center">
   <img src="assets/architecture.png" alt="nib architecture: compiled Rust kernel and self-editable .nib/bin shell scaffold" width="880">
@@ -358,39 +352,11 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
 | `skills` | `""` (`"off"` disables) | Auto-list `.nib/skills/*/SKILL.md` &amp; `~/.config/nib/skills/*/SKILL.md` |
 
-## Plugins
-
-Install full skill + orchestration bundles into `.nib/` (or globally with `--global`):
-
-- [`plugins/swarm/`](plugins/swarm/README.md): cheap-model async context curator + personalized "For You" feeds (`.nib/bin/swarm`) that adaptively filter board chatter as swarms scale to 100+ agents and compact bloated worker transcripts atomically via `nib _edit`
-- [`plugins/bug-bounty/`](plugins/bug-bounty/README.md): swarm-driven security auditing and proof-gated bug bounty skills (`./plugins/swarm/install.sh --with-bug-bounty` composes both)
-
-## Drop-In `.nib/bin/` Recipes
-
-Copy any recipe into `.nib/bin/` and make it executable with zero Rust recompilation:
-
-- [`recipes/git-worktree/`](recipes/git-worktree/README.md): isolate each named worker into its own git worktree &amp; branch on spawn
-- [`recipes/docker-per-agent/`](recipes/docker-per-agent/README.md): wrap every spawned worker's `bash` tool inside a dedicated Docker container
-- [`recipes/swarm-board/`](recipes/swarm-board/README.md): replace `nib ls` with a status board showing each worker's goal, turn, tokens, cost, and PID
-- [`recipes/watch/`](recipes/watch/README.md): live terminal swarm monitor tracking PIDs, turns, context %, USD spend, and latest event
-- [`recipes/say/`](recipes/say/README.md): plain-text `nib say` reporter using `--no-tools` without disturbing agent transcripts
-- [`recipes/autoresearch-loop/`](recipes/autoresearch-loop/README.md): keep/discard iterative research loop driven directly by `nib run`
-- [`recipes/cli-adapter/`](recipes/cli-adapter/README.md): pipe model calls via `model_cmd` stdin/stdout to any custom endpoint or local CLI
-
-Browse all patterns in [`recipes/README.md`](recipes/README.md).
-
 ## Examples
 
 - [Inside `nib`: 1-File Rust Walkthrough](https://getnib.github.io/nib/walkthrough.html): zero-SDK Anthropic/OpenAI translation, process-group timeouts, lock-safe `transcript.json`, and `.nib/bin/` dispatch
-- [Reproducible self-compacting trace](examples/recorded-trace/README.md) ([interactive viewer](https://getnib.github.io/nib/trace.html)): deterministic test-harness trace cutting Turn 4 HTTP payload by 91.0% (`25,230 -> 2,277` bytes on `v0.2.1`; `-90.0%` on `v0.2.8`) via synchronous `transcript_edited`
-- [Reproducible multi-agent swarm demo](examples/swarm-demo/README.md): zero-API-key harness proving live `.nib/bin/run` rewriting, detached workers (`nib run -d`), and atomic `nib msg` delivery
-- [Self-compacting transcript](examples/self-compacting/README.md): let the model prune its own `transcript.json`
-- [Multi-agent swarm](examples/multi-agent-swarm/README.md): detached peers, atomic inbox messaging, shared transcripts
-- [Editable `.nib/bin/run` scaffold](examples/editable-scaffold/README.md): inject spawn logging &amp; caps without touching Rust
-- [Docker sandbox](examples/docker-sandbox/README.md): run commands inside an isolated container via `"shell"`
-- [Providers](examples/providers/README.md): Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, Z.ai GLM, Ollama
 
-> **Security note:** `nib` runs the model's `bash` commands directly with your permissions and does not prompt before executing. Use [`examples/docker-sandbox/`](examples/docker-sandbox/README.md) or a VM when working on untrusted code. See [SECURITY.md](SECURITY.md).
+> **Security note:** `nib` runs the model's `bash` commands directly with your permissions and does not prompt before executing. Set `"shell"` in `.nib/config.json` to run commands in a container, or use a VM, when working on untrusted code. See [SECURITY.md](SECURITY.md).
 
 ## Credit
 
