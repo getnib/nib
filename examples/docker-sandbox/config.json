@@ -1,7 +1,0 @@
-{
-  "model": "gpt-6.2-astra",
-  "shell": ["docker", "exec", "-i", "nib-sandbox", "bash", "-c"],
-  "max_turns": 60,
-  "max_cost_usd": 2.5,
-  "timeout_s": 120
-}
