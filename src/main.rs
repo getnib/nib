@@ -213,6 +213,42 @@ fn default_shell() -> Vec<String> {
     }
 }
 
+// `.nib/AGENTS.md`: the intro nib writes into a project for the agents it runs.
+const NIB_AGENTS_MD: &str = r#"# nib
+
+You are running in `nib`, a harness with ten primitives and nothing on top. This file is nib's intro. Put your own rules in `AGENTS.md` or in `.nib/agents/<name>/AGENTS.md`.
+
+## Primitives
+
+- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash.
+- **Ping**: `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step. A stopped agent wakes and continues from its transcript.
+- **Registry**: `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is `running`, `stopped` (finished its turn or was killed; wakes on ping) or `errored`, with a reason. `jq -c . .nib/agents.jsonl` lists the agents. A `running` line with a dead pid means the agent died; treat it as `errored`.
+- **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit. Read it before you start or stop an agent.
+- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one chat-completions message per line. `nib` reads it again before every model step, so you, another agent or a person can edit it. One editor at a time: `flock .nib/agents/<name>/transcript.lock <command>`, and write with a temp file followed by a rename. `nib` never holds the lock during a model call, so a reply in flight is appended after your edit. To reach an agent now, ping it.
+- **AGENTS.md**: rules load from the Agents Standard tiers, then this file, then `.nib/agents/<name>/AGENTS.md`. They reload every step.
+- **Skills**: folders with a `SKILL.md`. Names and descriptions are in your system message; read the body when a task needs it.
+- **MCP**: servers from `.mcp.json` and `mcp-settings.json`. Their tools sit next to `bash`.
+- **Bash tool and model config**: `bash(command, timeout_s?, background?)` is the only built-in tool. `-m` picks the model.
+- **ACP**: `nib --acp` lets an editor or an orchestrator drive the agent.
+
+## Concepts
+
+Concepts are files and conventions. None of them is a command.
+
+- **Goal**: when a task states a goal, keep it prioritized in your own transcript, for example as the first user message, and restate it when you compact.
+- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected for you, so check yours when you wake, and ping an agent when it must look now.
+- **Idle is stopped**: exit when your turn is done. You cost nothing while stopped, and a ping wakes you with your transcript intact. Do not wait in a loop.
+- **Stop**: kill the pid from the registry.
+- **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake.
+- **Fork and rewind**: copy files. `cp transcript.jsonl` keeps a point to return to, and `cp -r` of the agent folder forks it.
+- **Roles**: an agent's rules live in `.nib/agents/<name>/AGENTS.md`, and team rules in the project `AGENTS.md`. Write a new agent's `AGENTS.md` before you spawn it.
+- **Swarms**: start agents with `nib ... &`, read the registry and their meters, and ping them.
+- **Budgets**: watch the meters of the agents you started, and stop them by pid.
+- **Plugins**: a folder of skills, an `AGENTS.md` and an `mcp.json`.
+
+`.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
+"#;
+
 const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
@@ -3418,6 +3454,14 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
     s
 }
 
+fn write_nib_agents_md(root: &Path) {
+    let p = root.join(".nib/AGENTS.md");
+    if p.exists() {
+        return; // never clobber a project's edits
+    }
+    let _ = fs::write(p, NIB_AGENTS_MD);
+}
+
 fn write_scaffold(root: &Path) {
     let bin = root.join(".nib/bin");
     if fs::create_dir_all(&bin).is_err() {
@@ -3480,6 +3524,7 @@ fn cmd_init(root: &Path) {
         let _ = fs::write(&c, serde_json::to_string_pretty(&defaults()).unwrap());
     }
     write_scaffold(root);
+    write_nib_agents_md(root);
     println!("{}", d.display());
 }
 
@@ -6215,6 +6260,20 @@ mod tests {
         fs::write(&run_path, "#!/bin/sh\n# custom\n").unwrap();
         cmd_init(&tmp.0);
         assert_eq!(fs::read_to_string(&run_path).unwrap(), "#!/bin/sh\n# custom\n");
+    }
+
+    #[test]
+    fn test_write_nib_agents_md_no_clobber() {
+        let tmp = TempDir::new("nib-agents-md");
+        cmd_init(&tmp.0);
+        let p = tmp.0.join(".nib/AGENTS.md");
+        assert_eq!(fs::read_to_string(&p).unwrap(), NIB_AGENTS_MD);
+        assert!(NIB_AGENTS_MD.contains("## Primitives"));
+        assert!(NIB_AGENTS_MD.contains("## Concepts"));
+
+        fs::write(&p, "# my rules\n").unwrap();
+        cmd_init(&tmp.0);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
     }
 
     #[test]
