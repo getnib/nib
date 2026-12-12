@@ -1,5 +1,6 @@
-# nib runtime state is not versioned; the editable scaffold is.
+# nib runtime state is not versioned; the generated AGENTS.md is.
 agents/
+agents.jsonl
 config.json
 prompt.md
 *.log

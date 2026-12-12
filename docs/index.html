@@ -4,14 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nib: The Bitter Lesson, actually minimal.</title>
-  <meta name="description" content="1 Rust file (5,607 core LOC), 3 crates, 2.69 MB binary, 2.43 ms startup, 1 bash tool, built-in Claude/Antigravity/Codex subscription routing, nib acp for bb/Conductor/Zed, editable transcript.json, and self-modifying swarms.">
+  <meta name="description" content="A coding agent harness with ten primitives: one binary, one bash tool, and every piece of state in a plain file. Runs on Claude Code, Codex and Antigravity subscriptions or API keys.">
   <meta property="og:title" content="nib: The Bitter Lesson, actually minimal.">
-  <meta property="og:description" content="1 Rust file · 3 crates · 2.69 MB binary · 2.43 ms startup · Built-in subscription detection · Agent Client Protocol (nib acp) · Linux/macOS/Windows.">
+  <meta property="og:description" content="Ten primitives, one bash tool, and every piece of state in a plain file. Runs on Claude Code, Codex and Antigravity subscriptions or API keys.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://getnib.github.io/nib/">
-  <meta property="og:image" content="https://getnib.github.io/nib/og-card.png">
-  <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:creator" content="@0xcindersec">
+  <meta name="twitter:card" content="summary">
   <style>
     :root {
       --nib-bg-start: #05070B;
@@ -312,7 +310,6 @@
     footer a { color: var(--nib-text-sec); text-decoration: none; }
     footer a:hover { color: var(--nib-text-pri); }
   </style>
-</head>
 <body>
   <div class="wrap">
     <header>
@@ -321,22 +318,21 @@
         nib
       </a>
       <nav class="nav">
+        <a href="#primitives">Primitives</a>
+        <a href="#concepts">Concepts</a>
+        <a href="#agents-standard">Agents Standard</a>
         <a href="#subscriptions">Subscriptions</a>
         <a href="#frameworks">IDE &amp; ACP</a>
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="./trace.html">Trace Viewer</a>
-        <a href="./walkthrough.html">Walkthrough</a>
-        
+        <a href="#faq">FAQ</a>
         <a class="btn" href="https://github.com/getnib/nib">GitHub</a>
       </nav>
     </header>
 
-    <div class="nib-pill mono">1 Rust file · 5,607 core LOC · 3 crates · 2.69 MB · 2.43 ms boot</div>
+    <div class="nib-pill mono">One binary · ten primitives · every piece of state in a plain file</div>
     <h1>The Bitter Lesson,<br><span class="accent">actually minimal.</span></h1>
     <p class="lead">
-      One Rust file. One <code>bash</code> tool. An editable <code>transcript.json</code> on disk.
-      Now with zero-friction <code>nib setup</code> subscription auto-detection (<code>claude/*</code>, <code>agy/*</code>, <code>codex/*</code>),
-      <code>nib acp</code> stdio support for <strong>bb</strong>, <strong>Conductor</strong>, and <strong>Zed</strong>, plus self-editable <code>.nib/bin/</code> swarms.
+      <code>nib</code> is a coding agent harness with ten primitives and nothing on top: one <code>bash</code> tool,
+      and every piece of state in a plain file that any agent can read and edit.
     </p>
 
     <div class="install-box glass-well">
@@ -349,181 +345,258 @@
     </div>
     <div style="display:flex; gap:10px; flex-wrap:wrap; margin:16px 0 8px;">
       <a class="btn" href="https://github.com/getnib/nib">View on GitHub</a>
-      <a class="btn-ghost" href="./trace.html">Interactive Trace (-91% bytes)</a>
-      <a class="btn-ghost" href="./walkthrough.html">Rust Walkthrough (1 file)</a>
       <a class="btn-ghost mono" href="https://github.com/getnib/homebrew-tap">brew install getnib/tap/nib</a>
+      <a class="btn-ghost" href="https://github.com/getnib/nib#install">All install methods</a>
     </div>
 
-    <div class="stats">
-      <div class="stat glass-card"><div class="stat-num mono">5,607</div><div class="stat-lbl">core Rust LOC (7,805 w/ tests)</div></div>
-      <div class="stat glass-card"><div class="stat-num mono">2.69 MB</div><div class="stat-lbl">LTO stripped binary</div></div>
-      <div class="stat glass-card"><div class="stat-num mono">2.43 ms</div><div class="stat-lbl">median cold start (2.72 MB RSS)</div></div>
-      <div class="stat glass-card"><div class="stat-num mono">3 crates</div><div class="stat-lbl">serde_json · ureq · libc</div></div>
-    </div>
-
-    <div class="media-frame glass-card-elevated">
-      <img src="./anim_live_cli.gif" alt="nib interactive CLI: 2.43 ms boot, SSE streaming with one bash tool, clean Ctrl-C interrupt, !shell escape, /goal continuation, and built-in multi-agent swarms">
-    </div>
-
-    <h2 id="subscriptions">Get Started: Subscriptions &amp; Providers</h2>
+    <h2 id="thesis">Thesis</h2>
     <p class="sublead">
-      Run <code>nib setup</code> (or start <code>nib</code> on an unconfigured box) to detect logged-in CLIs and API keys in two keystrokes. Subscription routes automatically strip paid API keys so you never hit surprise API charges.
+      A smart agent can figure out everything from the goal alone, so the harness must not limit it.
+      Every rule, skill and workflow a harness hardcodes is one more place where it can tell a capable model no.
+    </p>
+    <p class="sublead">
+      <code>nib</code> ships only what an agent cannot supply for itself: a process that runs the model loop,
+      a way to reach another agent, and a record of who is running. The rest, such as inboxes, roles, swarms,
+      compaction and history, is a convention over files that any agent can read and change.
+    </p>
+    <p class="sublead">
+      Keep skills and MCP servers minimal. Every one you add narrows what the agent will try.
     </p>
 
-    <div class="media-frame glass-card">
-      <img src="./anim_setup.gif" alt="nib setup: auto-detect signed-in Claude Code, Antigravity, OpenAI Codex subscriptions, API keys, and local Ollama in two keystrokes">
+    <h2 id="quick-start">Quick start</h2>
+    <div class="glass-card" style="padding:16px 18px; margin:16px 0 26px;">
+<pre class="code mono" style="margin:0;">
+# A subscription you are already signed in to
+nib -m claude/claude-opus-5-5 "find why the tests fail and fix them"
+
+# Start an agent in the background, then ping it
+nib -n worker "write tests for parser.rs" &amp;
+nib -n worker "also cover the empty file"
+
+# Who is running
+jq -c . .nib/agents.jsonl
+</pre>
     </div>
 
+    <h2 id="primitives">Primitives</h2>
+    <p class="sublead">Ten primitives, and nothing built on top of them.</p>
     <div class="table-wrap glass-card">
       <table>
         <thead>
-          <tr>
-            <th>Backend</th>
-            <th>Model Syntax / Env</th>
-            <th>Frontier Dec 2026 Models &amp; Behavior</th>
-          </tr>
+          <tr><th>#</th><th>Primitive</th><th>What it does</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td><strong>Claude Code</strong></td>
-            <td class="mono">claude/*</td>
-            <td>Uses signed-in <code>claude</code> CLI, strips <code>ANTHROPIC_API_KEY</code>/<code>ANTHROPIC_AUTH_TOKEN</code>. Ex: <code>claude/claude-opus-5-5</code>, <code>claude/claude-sonnet-5-5</code>.</td>
-          </tr>
-          <tr>
-            <td><strong>Antigravity</strong></td>
-            <td class="mono">agy/*</td>
-            <td>Uses signed-in <code>agy</code> CLI via stream-json, strips paid keys. Ex: <code>agy/gemini-4-carbon</code>, <code>agy/gemini-4-neon</code>, <code>agy/claude-opus-5-5</code>.</td>
-          </tr>
-          <tr>
-            <td><strong>OpenAI Codex</strong></td>
-            <td class="mono">codex/*</td>
-            <td>Uses signed-in <code>codex</code> CLI, strips <code>OPENAI_API_KEY</code>. Ex: <code>codex/gpt-6.2-astra</code>, <code>codex/gpt-6.2-sol</code>.</td>
-          </tr>
-          <tr>
-            <td><strong>Direct API Keys</strong></td>
-            <td class="mono">OPENROUTER / ANTHROPIC / OPENAI / GEMINI / DEEPSEEK / ZAI</td>
-            <td>Model-aware smart routing across native Anthropic <code>/v1/messages</code> and OpenAI endpoints (<code>claude-opus-5-5</code>, <code>gpt-6.2-astra</code>, <code>gemini-4-carbon</code>, <code>glm-5.4</code>).</td>
-          </tr>
-          <tr>
-            <td><strong>Local Models</strong></td>
-            <td class="mono">NIB_API_BASE=http://localhost:11434/v1</td>
-            <td>Auto-probes local Ollama, llama.cpp, or vLLM with zero API key.</td>
-          </tr>
+          <tr><td>1</td><td><strong>nib</strong></td><td>The agent itself. <code>nib -n &lt;name&gt; "task" &amp;</code> starts an agent in the background from bash.</td></tr>
+          <tr><td>2</td><td><strong>Ping</strong></td><td><code>nib -n &lt;existing-name&gt; "msg"</code>. A running agent gets the message before its next model step. A stopped agent resumes its transcript with the message as the new user turn.</td></tr>
+          <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is <code>running</code>, <code>stopped</code> or <code>errored</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
+          <tr><td>4</td><td><strong>Meter</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit.</td></tr>
+          <tr><td>5</td><td><strong>Editable transcript</strong></td><td><code>.nib/agents/&lt;name&gt;/transcript.jsonl</code>, one OpenAI chat-completions message per line. <code>nib</code> reads it again before every model step, so anyone can edit it. One editor at a time, under a lock.</td></tr>
+          <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first, and reload every step. Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
+          <tr><td>7</td><td><strong>Skills</strong></td><td>Every <code>SKILL.md</code> adds its name and description to the system message. The agent reads the body when a task needs it. <a href="https://agentskills.io">agentskills.io</a> format.</td></tr>
+          <tr><td>8</td><td><strong>MCP</strong></td><td><code>nib</code> connects to the servers in your MCP settings and offers their tools next to <code>bash</code>. <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>.</td></tr>
+          <tr><td>9</td><td><strong>Bash tool and model config</strong></td><td><code>bash(command, timeout_s?, background?)</code> is the only built-in tool. <code>-m</code> and the provider settings choose the model.</td></tr>
+          <tr><td>10</td><td><strong>ACP</strong></td><td><code>nib --acp</code> speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent. <a href="https://agentclientprotocol.com">agentclientprotocol.com</a>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="glass-card" style="padding:16px 18px; margin:16px 0 26px;">
+<pre class="code mono" style="margin:0;">
+.nib/
+  agents.jsonl              # registry, one line per agent
+  AGENTS.md                 # nib's short built-in intro
+  config.json               # settings
+  agents/&lt;name&gt;/
+    transcript.jsonl        # the conversation, one message per line
+    transcript.lock         # lock for transcript edits
+    meta.json               # the meter
+    AGENTS.md               # this agent's rules (optional)
+    inbox/                  # plain folder, yours to use
+    out/                    # full tool output
+</pre>
+    </div>
+    <p class="sublead"><code>.nib/</code> is a free folder. <code>nib</code> owns <code>agents/</code> and <code>agents.jsonl</code>; add anything else you need.</p>
+
+    <h2 id="concepts">Concepts</h2>
+    <p class="sublead">Concepts are files and conventions. None of them is a command.</p>
+    <div class="table-wrap glass-card">
+      <table>
+        <thead>
+          <tr><th>Concept</th><th>How it works</th><th>Uses</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Spawn</strong></td><td><code>nib -n &lt;name&gt; "task" &amp;</code> from bash. The registry records the new agent and who started it.</td><td>nib, registry</td></tr>
+          <tr><td><strong>Inbox</strong></td><td>A plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.</td><td><code>inbox/</code>, ping</td></tr>
+          <tr><td><strong>Idle is stopped</strong></td><td>An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.</td><td>ping</td></tr>
+          <tr><td><strong>Stop</strong></td><td>Kill the pid from the registry.</td><td>registry</td></tr>
+          <tr><td><strong>Compaction</strong></td><td>The agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file.</td><td>editable transcript, meter</td></tr>
+          <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
+          <tr><td><strong>Goal</strong></td><td>The agent keeps the goal in its own transcript and restates it when it compacts.</td><td>editable transcript</td></tr>
+          <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
+          <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
+          <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
+          <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
         </tbody>
       </table>
     </div>
 
-    <h2 id="frameworks">Works in bb, Conductor, Zed &amp; Agent Frameworks</h2>
+    <h2 id="agents-standard">Agents Standard</h2>
     <p class="sublead">
-      <code>nib acp</code> runs an Agent Client Protocol JSON-RPC stdio server with live <code>tool_call</code> and <code>agent_message_chunk</code> streaming.
+      <code>nib</code> reads the files other agents already use, following the <a href="https://agentsstandard.com">Agents Standard</a>.
+      The root is <code>$AGENTS_ROOT</code>, or the directory where you launched <code>nib</code>. <code>nib</code> never reads above the root.
     </p>
+    <div class="glass-card" style="padding:18px 44px; margin:16px 0 26px;">
+      <p style="margin:0 0 10px; font-size:15px; color:var(--nib-text-pri);">Rules load into the system message in this order, most general first. All of them are plain markdown.</p>
+      <ol style="margin:0; padding-left:22px; font-size:15px;">
+        <li><code>~/.agents/AGENTS.md</code></li>
+        <li><code>{root}/llms.txt</code></li>
+        <li><code>{root}/.agents/AGENTS.md</code></li>
+        <li><code>{root}/AGENTS.md</code></li>
+        <li><code>{cwd}/AGENTS.md</code></li>
+        <li><code>.nib/AGENTS.md</code>, the short intro to <code>nib</code> that it writes on first use</li>
+        <li><code>.nib/agents/&lt;name&gt;/AGENTS.md</code>, this agent's rules</li>
+      </ol>
+      <p style="margin:12px 0 0; font-size:14px; color:var(--nib-text-sec);">The hierarchy reloads every step, so an edit takes effect at the next one. <code>CLAUDE.md</code> stands in where there is no <code>AGENTS.md</code>.</p>
+    </div>
+    <div class="grid">
+      <div class="card glass-card">
+        <h3>Skills</h3>
+        <p>Folders with a <code>SKILL.md</code> that has <code>name</code> and <code>description</code> in its front matter, in <a href="https://agentskills.io">agentskills.io</a> format. <code>nib</code> looks in <code>~/.agents/skills/</code> and <code>{root}/.agents/skills/</code>, and also in <code>.nib/skills</code>, <code>.claude/skills</code> and <code>~/.nib/skills</code>.</p>
+      </div>
+      <div class="card glass-card">
+        <h3>MCP servers</h3>
+        <p>From <code>~/.agents/mcp-settings.json</code>, <code>{root}/.agents/mcp-settings.json</code> and <code>{root}/.mcp.json</code>, merged. Entries use <code>stdio</code> or <code>http</code>, and <code>${ENV_VAR}</code> is expanded.</p>
+      </div>
+      <div class="card glass-card">
+        <h3>Providers</h3>
+        <p>Models can also come from <code>~/.agents/providers.txt</code>: one provider per line, with its base URL and the environment variable that holds its key. <code>nib</code> keeps its own state in <code>.nib/</code>.</p>
+      </div>
+    </div>
+
+    <h2 id="files">Every piece of state is a plain file</h2>
+    <p class="sublead">Nothing is locked in a database. <code>cat</code>, <code>jq</code> and an editor are enough to see what an agent is doing and to change it.</p>
+    <div class="inspector glass-card">
+      <div>
+        <button class="tree-btn mono active" onclick="showFile('transcript', this)">agents/worker/transcript.jsonl</button>
+        <button class="tree-btn mono" onclick="showFile('registry', this)">agents.jsonl</button>
+        <button class="tree-btn mono" onclick="showFile('meter', this)">agents/worker/meta.json</button>
+        <button class="tree-btn mono" onclick="showFile('agents', this)">AGENTS.md</button>
+      </div>
+      <pre class="code mono" id="inspectorCode" style="margin:0; max-height:360px;"></pre>
+    </div>
+
+    <h2 id="subscriptions">Subscriptions and providers</h2>
+    <p class="sublead">
+      <code>nib</code> detects signed-in subscription CLIs and exported API keys, and routes each model name to its provider.
+      Pick a model with <code>-m</code> or the <code>model</code> setting.
+    </p>
+    <div class="table-wrap glass-card">
+      <table>
+        <thead>
+          <tr><th>Mode</th><th>Models</th><th>Auth</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Claude Code (Pro / Max)</strong></td><td class="mono">claude/*</td><td>Signed-in <code>claude</code> CLI. Strips <code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code> and <code>ANTHROPIC_BASE_URL</code>.</td></tr>
+          <tr><td><strong>Antigravity</strong></td><td class="mono">agy/*</td><td>Signed-in <code>agy</code> CLI. Strips <code>GEMINI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code> and <code>OPENROUTER_API_KEY</code>.</td></tr>
+          <tr><td><strong>OpenAI Codex (ChatGPT)</strong></td><td class="mono">codex/*</td><td>Signed-in <code>codex</code> CLI. Strips <code>OPENAI_API_KEY</code>, <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_BASE</code>.</td></tr>
+          <tr><td><strong>Direct API keys</strong></td><td class="mono">ANTHROPIC / OPENAI / GEMINI / OPENROUTER / DEEPSEEK / ZAI</td><td>Exported keys or <code>.nib/config.json</code>. Model-aware routing across native Anthropic and OpenAI endpoints.</td></tr>
+          <tr><td><strong>Local models</strong></td><td class="mono">NIB_API_BASE=http://localhost:11434/v1</td><td>None. Any OpenAI-compatible local server, such as Ollama, llama.cpp or vLLM.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="sublead">The full provider table and the settings are in the <a href="https://github.com/getnib/nib#subscriptions-and-providers">README</a>.</p>
+
+    <h2 id="frameworks">Editor and ACP</h2>
+    <p class="sublead"><code>nib --acp</code> speaks the Agent Client Protocol (JSON-RPC 2.0 over stdio), so an editor or orchestrator can run <code>nib</code>.</p>
     <div class="grid">
       <div class="card glass-card">
         <h3>bb (getbb.app)</h3>
-        <p>Merge <code>nib acp</code> into <code>provider-acp</code> without overwriting existing agents, reusing your <code>SKILL.md</code> folders:</p>
+        <p>Merge <code>nib</code> into <code>provider-acp</code> without overwriting existing agents:</p>
         <pre class="code mono">python3 -c 'import json,subprocess
 cfg=json.loads(subprocess.check_output(["bb","plugin","config","provider-acp","--json"],text=True))
 cur=json.loads(cfg.get("values",{}).get("customAgents") or "[]")
-entry={"id":"nib","displayName":"nib","command":"nib","args":["acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}
+entry={"id":"nib","displayName":"nib","command":"nib","args":["--acp"],"nativeSkillRoots":{"user":[".config/nib/skills"],"project":[".nib/skills"]}}
 out=[a for a in cur if isinstance(a,dict) and a.get("id")!="nib"]+[entry]
 subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.dumps(out)],check=True)'</pre>
       </div>
       <div class="card glass-card">
         <h3>Zed &amp; JetBrains (ACP)</h3>
-        <p>Point <code>agent_servers</code> at <code>nib acp</code> for native IDE thread control:</p>
+        <p>Add <code>nib</code> under <code>agent_servers</code> in your editor settings:</p>
         <pre class="code mono">{
   "agent_servers": {
-    "nib": { "command": "nib", "args": ["acp"] }
+    "nib": {
+      "command": "nib",
+      "args": ["--acp"]
+    }
   }
 }</pre>
       </div>
-      <div class="card glass-card">
-        <h3>Conductor &amp; CLI Worktrees</h3>
-        <p>Run <code>nib acp</code> or <code>nib -p</code> per branch workspace:</p>
-        <pre class="code mono">nib run -d -n worker -m codex/gpt-6.2-sol "run cargo test"</pre>
-      </div>
     </div>
 
-    <h2 id="benchmarks">Terminal-Bench 2 &amp; Verified Runtime Suite</h2>
-    <div class="media-frame glass-card">
-      <img src="./anim_tb2_race.gif" alt="Terminal-Bench 2 clean-paired dev pilot: nib (1 bash tool) vs Claude Code and Antigravity (-28% to -76% input tokens, -25% to -43% turns, Opus 9/10 vs 8/10)">
-    </div>
-
-    <div class="table-wrap glass-card">
-      <table>
-        <thead>
-          <tr>
-            <th>Check ($0 Local Verification)</th>
-            <th>Command</th>
-            <th>Measured Result (<code>v0.2.8</code>)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Footprint &amp; cold start</strong></td>
-            <td class="mono">./bench/footprint.sh</td>
-            <td><code>5,607</code> core LOC · <code>2.69 MB</code> binary · <code>2.43 ms</code> cold start · <code>2.72 MB</code> RSS</td>
-          </tr>
-          <tr>
-            <td><strong>Runtime comparison</strong></td>
-            <td class="mono">./bench/compare.sh python3 node</td>
-            <td><code>nib 2.44 ms</code> vs <code>python3 52.76 ms</code> vs <code>node 83.24 ms</code></td>
-          </tr>
-          <tr>
-            <td><strong>Rust tests &amp; Clippy</strong></td>
-            <td class="mono">cargo clippy &amp;&amp; cargo test --locked</td>
-            <td><code>0</code> warnings · <code>39/39</code> tests pass (incl. subscription CLI + ACP round-trip)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>Architecture &amp; Editable <code>.nib/</code> State</h2>
-    <div class="media-frame glass-card">
-      <img src="./architecture.png" alt="nib architecture: compiled Rust kernel and self-editable .nib/bin shell scaffold">
-    </div>
-
-    <div class="inspector glass-card">
-      <div>
-        <button class="tree-btn mono active" onclick="showFile('transcript', this)">.nib/agents/main/transcript.json</button>
-        <button class="tree-btn mono" onclick="showFile('run', this)">.nib/bin/run</button>
-        <button class="tree-btn mono" onclick="showFile('msg', this)">.nib/bin/msg</button>
-        <button class="tree-btn mono" onclick="showFile('config', this)">.nib/config.json</button>
-      </div>
-      <pre class="code mono" id="inspectorCode"></pre>
+    <h2 id="faq">FAQ</h2>
+    <div class="glass-card" style="padding:18px 44px; margin:16px 0 26px;">
+      <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>How does transcript editing work, and what about races?</strong></p>
+      <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">The transcript is a text file with one message per line, and <code>nib</code> reads it again before every model step. One editor holds the lock at a time (<code>flock .nib/agents/&lt;name&gt;/transcript.lock &lt;command&gt;</code>). <code>nib</code> takes the lock only to append a finished reply, never while the model is working, and writes atomically with a temp file and a rename. To interrupt an agent now, ping it.</p>
+      <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>What happens when an agent has nothing to do?</strong></p>
+      <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A <code>running</code> line with a dead pid means the agent died; treat it as <code>errored</code>.</p>
+      <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Why so few primitives?</strong></p>
+      <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">Because <code>bash</code> and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply.</p>
+      <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Can I use my subscriptions?</strong></p>
+      <p style="margin:0; font-size:15px; color:var(--nib-text-sec);">Yes. Claude Code, OpenAI Codex and Antigravity run through the CLI you are already signed in to. More questions are answered in the <a href="https://github.com/getnib/nib#faq">README</a>.</p>
     </div>
 
     <footer>
       <span>MIT License · Follows FreeHand (arXiv:2612.02442)</span>
-      <span><a href="https://github.com/getnib/nib">github.com/getnib/nib</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
+      <span><a href="https://github.com/getnib/nib">github.com/getnib/nib</a></span>
     </footer>
   </div>
 
   <script>
     const FILES = {
-      transcript: `[
-  {"role": "system", "content": "You are an agent running in nib..."},
-  {"role": "user", "content": "Goal: fix failing tests and prune noisy logs"},
-  {"role": "assistant", "content": "Trimmed 4 stale cargo outputs; running cargo test now."},
-  {"role": "tool", "tool_call_id": "call_7", "content": "test result: ok. 35 passed; 0 failed\\n[turn 4 | ctx 9.4k/200.0k | $0.0442 | 19s]"}
-]`,
-      run: `#!/bin/sh
-# nib scaffold: start an agent; -d detaches, -n NAME names it.
-# Edit this script freely; the compiled kernel stays at $NIB_BIN _run.
-exec "$NIB_BIN" _run "$@"`,
-      msg: `#!/bin/sh
-# Lock-free message delivery: write temp file, then atomic rename(2) to .msg
-set -e
-to=$1; shift
-from=\${NIB_AGENT:-user}
-d="$NIB_ROOT/.nib/agents/$to/inbox"
-stem="$(date +%s%N)-$$"
-printf '%s' "[message from $from] $*" > "$d/$stem.tmp" && mv "$d/$stem.tmp" "$d/$stem.msg"`,
-      config: `{
-  "model": "claude/claude-sonnet-5-5",
-  "max_turns": 200,
-  "max_cost_usd": 5.0
-}`
+      transcript: [
+        "{\"role\":\"system\",\"content\":\"You are an agent running in nib...\"}",
+        "{\"role\":\"user\",\"content\":\"Write tests for parser.rs.\"}",
+        "{\"role\":\"assistant\",\"content\":\"Running the tests first.\",\"tool_calls\":[{\"id\":\"call_7\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cargo test 2>&1 | tail -40\\\"}\"}}]}",
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_7\",\"content\":\"test result: FAILED. 3 passed; 2 failed\"}",
+      ].join("\n"),
+      registry: [
+        "{\"name\":\"worker\",\"pid\":41872,\"parent\":null,\"task\":\"Write tests for parser.rs\",\"status\":\"running\",\"started\":\"2026-12-12T21:50:03Z\",\"meter\":\".nib/agents/worker/meta.json\"}",
+        "{\"name\":\"reviewer\",\"pid\":41891,\"parent\":\"worker\",\"task\":\"Review the parser tests\",\"status\":\"stopped\",\"started\":\"2026-12-12T21:50:41Z\",\"meter\":\".nib/agents/reviewer/meta.json\"}",
+        "{\"name\":\"lint\",\"pid\":41904,\"parent\":\"worker\",\"task\":\"Fix clippy warnings\",\"status\":\"errored\",\"reason\":\"context_overflow\",\"started\":\"2026-12-12T21:51:10Z\",\"meter\":\".nib/agents/lint/meta.json\"}",
+      ].join("\n"),
+      meter: [
+        "{",
+        "  \"status\": \"running\",",
+        "  \"turn\": 4,",
+        "  \"tok_in\": 9412,",
+        "  \"tok_cached\": 6100,",
+        "  \"tok_out\": 1203,",
+        "  \"ctx\": 10615,",
+        "  \"context_window\": 200000,",
+        "  \"cost_usd\": 0.0442,",
+        "  \"elapsed_s\": 19,",
+        "  \"model\": \"claude/claude-sonnet-5-5\",",
+        "  \"pid\": 41872",
+        "}",
+      ].join("\n"),
+      agents: [
+        "# nib",
+        "",
+        "You are running in `nib`, a harness with ten primitives and nothing on top.",
+        "",
+        "## Primitives",
+        "",
+        "- **nib**: `nib -n <name> \"task\" &` starts an agent in the background from bash.",
+        "- **Ping**: `nib -n <existing-name> \"msg\"`. A stopped agent wakes and continues from its transcript.",
+        "- **Registry**: `.nib/agents.jsonl`. Status is `running`, `stopped` or `errored`, with a reason.",
+        "- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one message per line.",
+        "",
+        "## Concepts",
+        "",
+        "- **Goal**: keep the goal prioritized in your own transcript, for example as the first user message.",
+        "- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder. Nothing in it is injected for you.",
+        "- **Idle is stopped**: exit when your turn is done. A ping wakes you.",
+        "- **Compaction**: when the context nears its limit, take the lock and edit your own transcript.",
+      ].join("\n"),
     };
     function showFile(key, btn) {
       document.getElementById('inspectorCode').textContent = FILES[key];
