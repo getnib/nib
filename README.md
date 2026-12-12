@@ -127,6 +127,20 @@ Every runtime, startup, compaction, swarm, and CI check below runs locally in se
 
 ---
 
+## Core Primitives
+
+The core is deliberately small. Everything else is a plugin or a skill.
+
+| Primitive | What it is |
+| --- | --- |
+| **One `bash` tool** | `bash(command, timeout_s?, background?)`; the only tool the model gets |
+| **Editable transcript** | `.nib/agents/<name>/transcript.json`; the model and peers can edit their own context |
+| **Meter** | `[turn N \| ctx X/Y \| tok in/out \| $cost \| Ns]` after every tool turn |
+| **Subscriptions** | `claude/*`, `codex/*`, `agy/*` through your signed-in CLI, plus API keys and local models |
+| **ACP** | `nib acp` for IDEs and agent hosts |
+
+Not core: swarms ([`plugins/swarm`](plugins/swarm/README.md)), bug bounty ([`plugins/bug-bounty`](plugins/bug-bounty/README.md)), and any `SKILL.md` you add.
+
 ## Why `nib`?
 
 | | `nib` (`v0.2.8`) | Typical TS / Python Harnesses |
@@ -138,7 +152,7 @@ Every runtime, startup, compaction, swarm, and CI check below runs locally in se
 | **Tools given to model** | **`1`** (`bash` with timeout + `background`) | 10-30 rigid built-in tools |
 | **Subscription + IDE support** | **`claude/*`, `agy/*`, `codex/*` + `nib acp`** | Single vendor CLI or separate plugins |
 | **Context compaction** | **Model edits `transcript.json` + `nib edit` + 75% auto-elide** | Fixed-threshold auto-summarizer |
-| **Multi-agent swarms** | **Native + self-editable `.nib/bin/`** | Hardcoded orchestrator |
+| **Multi-agent swarms** | **Plugin** ([`plugins/swarm`](plugins/swarm/README.md)); core keeps only `run -d` / `msg` / `ls` | Hardcoded orchestrator |
 
 <sub>Metrics measured reproducibly on Linux x86_64 via [`./bench/footprint.sh`](bench/footprint.sh).</sub>
 
@@ -260,7 +274,7 @@ git diff | nib -p -m claude-sonnet-5-5 -  # headless one-shot reading goal from 
 - **Its own context as a file:** The conversation lives at `.nib/agents/<name>/transcript.json`. Before every turn, `nib` reconciles concurrent peer edits under `transcript.lock`, and `nib edit <NAME> ...` gives peers atomic read/modify/write updates without races.
 - **A meter:** After every tool turn, `nib` appends `[turn N | ctx X/Y | tok in/out | $cost | Ns]`.
 - **Resilience without prompt bloat:** Exponential backoff on `HTTP 429`, empty-reply retries, and continuation nudges when reasoning models hit `max_output_tokens` mid-thought.
-- **Native multi-agent coordination:** Any agent can spawn a distinct-model worker (`nib run -d -n worker -m gpt-6.2-sol "<goal>"`), send messages (`nib msg worker "<text>"`), emit clean updates (`nib say` / `--no-tools`), inspect `nib ls` / `nib tail worker`, or edit peer state with `nib edit`.
+- **Process primitives (swarms live in a plugin):** Any agent can spawn a distinct-model worker (`nib run -d -n worker -m gpt-6.2-sol "<goal>"`), send messages (`nib msg worker "<text>"`), emit clean updates (`nib say` / `--no-tools`), inspect `nib ls` / `nib tail worker`, or edit peer state with `nib edit`.
 
 <p align="center">
   <img src="assets/architecture.png" alt="nib architecture: compiled Rust kernel and self-editable .nib/bin shell scaffold" width="880">
