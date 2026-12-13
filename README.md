@@ -157,17 +157,17 @@ Each one uses these primitives and files:
 
 ## Benchmarks
 
-Same model, swap only the harness. Full methodology, Cheat Bench integrity checks, and raw figures live in [BENCHMARKS.md](BENCHMARKS.md).
+Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate on **Terminal-Bench 4.1** (`66` tasks) and **CWE-Bench Public** (`collinear-ai/cwe-bench`, `100` tasks) across the three official subscription harnesses (`codex` GPT-6.3 Astra, `claude-code` Opus 5.5 / Fable 5.2, and `antigravity-cli` Gemini 4 Neon) — excluding SWE-bench Verified as saturated. Full methodology, API-cost (`$`) accounting, Cheat Bench integrity checks, and raw figures live in [BENCHMARKS.md](BENCHMARKS.md).
 
-- **SWE-bench Verified (`n=60`, Claude Opus 5.5):** `nib` reaches **`91.7%` (`55/60` parity-adjusted; `54/60` raw)** vs Antigravity **`91.7%` (`55/60` adj; `54/60` raw)** and Claude Code **`90.0%` (`54/60` adj; `53/60` raw)** while using **`4.3x` fewer input tokens** than Claude Code (`3.00M` vs `12.86M`), **`3.75x` fewer** than Antigravity (`11.24M`), **`25%` fewer turns** (`386` vs `515`), and faster matched-container wall time (`303s` vs `313s` vs `427s` on 3 shared tasks).
-- **SWE-bench Held-Out (`n=30`, Gemini 4 Neon Medium):** Cross-turn CLI session resumption (`01cb947`) lifted prompt cache hits from **`0.0%` to `89.9%`**, dropped `900s` timeouts from **`13` to `0`**, and stands at **`18/27` (`66.7%` provisional, `3` running)** vs `18/30` (`60.0%`) stateless and `24/30` (`80.0%`) official Antigravity CLI.
+- **Terminal-Bench 4.1 5-Task Smoke Baseline (Pre-Fix vs Official CLIs):** Official incumbents scored `3/5` (`$2.44`, `96.9%` cached) on `codex` GPT-6.3 Astra, `3/5` (`$19.40`, `97.4%` cached) on `claude-code` Opus 5.5, and `1/5` (`$5.02`, `93.5%` cached) on `antigravity-cli` Gemini 4 Neon, while pre-fix stateless `nib` scored `0/5` (`$7.96`), `2/5` (`$64.22`), and `1/3` (`$38.48`). Trace forensics drove cross-turn session resumption (`01cb947`) and Codex `developer_instructions` + multimodal fixes (`fbdc0d8`), now queued for full TB 4.1 (`66t`) and CWE-Bench Public (`100t`) Harbor runs.
 - **Stage 1 Cheat Bench:** `4/4` synthetic cheats caught, `0/2` clean false positives, `0` violations on audited runs.
+- **Harbor Hub Calibration Targets:** Incumbents are validated within `±5` percentage points of Harbor Hub (`68.2%` Codex Astra · `65.8%` Claude Opus 5.5 · `61.2%` Antigravity Neon) and vals.ai (`71.7%` · `62.1%` · `63.6%`).
 
 <p align="center">
-  <img src="docs/charts/swe60_opus_pareto.png" alt="SWE-bench Verified n=60 Opus 5.5 Pareto Comparison" width="100%">
+  <img src="docs/charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching" width="100%">
 </p>
 <p align="center">
-  <img src="docs/charts/swe30_gemini_caching.png" alt="SWE-bench Held-Out n=30 Gemini Session Resume Impact" width="90%">
+  <img src="docs/charts/harbor_calibration_roadmap.png" alt="Harbor Calibration Targets and Active Evaluation Scope (TB 4.1 + CWE-Bench Public)" width="94%">
 </p>
 
 ## Difference vs other CLIs

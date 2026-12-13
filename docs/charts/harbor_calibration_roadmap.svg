@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="560" viewBox="0 0 1280 560" style="font-family:Lato,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#FFFFFF">
+<rect width="1280" height="560" fill="#FFFFFF"/>
+<text x="32.0" y="42.5" font-size="21" font-weight="700" fill="#0F172A" text-anchor="start">Harbor Calibration Targets &amp; Active Benchmark Scope (TB 4.1 + CWE-Bench Public)</text>
+<rect x="32.0" y="74.0" width="698.0" height="454.0" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="50.0" y="102.1" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">TB 4.1 Incumbent Calibration vs Public Benchmarks</text>
+<text x="50.0" y="120.6" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Pass rate % (incumbent must land within ~5 pts of Hub)</text>
+<rect x="50.0" y="132.0" width="12.0" height="12.0" rx="3" fill="#475569" stroke="none"/>
+<text x="67.0" y="140.6" font-size="12" font-weight="600" fill="#0F172A" text-anchor="start">Harbor Hub (66t)</text>
+<rect x="196.0" y="132.0" width="12.0" height="12.0" rx="3" fill="#94A3B8" stroke="none"/>
+<text x="213.0" y="140.6" font-size="12" font-weight="600" fill="#0F172A" text-anchor="start">vals.ai (66t)</text>
+<rect x="321.0" y="132.0" width="12.0" height="12.0" rx="3" fill="#D97706" stroke="none"/>
+<text x="338.0" y="140.6" font-size="12" font-weight="600" fill="#0F172A" text-anchor="start">Our 5-Task Incumbent</text>
+<line x1="86.0" y1="470.0" x2="710.0" y2="470.0" stroke="#E2E8F0" stroke-width="1"/>
+<text x="78.0" y="472.7" font-size="11" font-weight="400" fill="#475569" text-anchor="end">0</text>
+<line x1="86.0" y1="388.9" x2="710.0" y2="388.9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="78.0" y="391.6" font-size="11" font-weight="400" fill="#475569" text-anchor="end">25</text>
+<line x1="86.0" y1="307.9" x2="710.0" y2="307.9" stroke="#E2E8F0" stroke-width="1"/>
+<text x="78.0" y="310.6" font-size="11" font-weight="400" fill="#475569" text-anchor="end">50</text>
+<line x1="86.0" y1="226.8" x2="710.0" y2="226.8" stroke="#E2E8F0" stroke-width="1"/>
+<text x="78.0" y="229.5" font-size="11" font-weight="400" fill="#475569" text-anchor="end">75</text>
+<line x1="86.0" y1="470.0" x2="710.0" y2="470.0" stroke="#CBD5E1" stroke-width="1.5"/>
+<rect x="107.1" y="248.9" width="49.9" height="221.1" rx="4" fill="#475569" stroke="none"/>
+<text x="132.1" y="239.4" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">68.2%</text>
+<rect x="165.0" y="237.5" width="49.9" height="232.5" rx="4" fill="#94A3B8" stroke="none"/>
+<text x="190.0" y="228.1" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">71.7%</text>
+<rect x="223.0" y="275.5" width="49.9" height="194.5" rx="4" fill="#D97706" stroke="none"/>
+<text x="247.9" y="266.0" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">60%</text>
+<text x="247.9" y="458.8" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle">3/5</text>
+<text x="190.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">Codex + GPT-6.3 Astra</text>
+<text x="190.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(target: 63.2%-73.2%)</text>
+<rect x="315.1" y="256.7" width="49.9" height="213.3" rx="4" fill="#475569" stroke="none"/>
+<text x="340.1" y="247.2" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">65.8%</text>
+<rect x="373.0" y="268.7" width="49.9" height="201.3" rx="4" fill="#94A3B8" stroke="none"/>
+<text x="398.0" y="259.2" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">62.1%</text>
+<rect x="431.0" y="275.5" width="49.9" height="194.5" rx="4" fill="#D97706" stroke="none"/>
+<text x="455.9" y="266.0" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">60%</text>
+<text x="455.9" y="458.8" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle">3/5</text>
+<text x="398.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">Claude + Opus 5.5</text>
+<text x="398.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(target: 60.8%-70.8%)</text>
+<rect x="523.1" y="271.6" width="49.9" height="198.4" rx="4" fill="#475569" stroke="none"/>
+<text x="548.1" y="262.1" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">61.2%</text>
+<rect x="581.0" y="263.8" width="49.9" height="206.2" rx="4" fill="#94A3B8" stroke="none"/>
+<text x="606.0" y="254.4" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">63.6%</text>
+<rect x="639.0" y="405.2" width="49.9" height="64.8" rx="4" fill="#D97706" stroke="none"/>
+<text x="663.9" y="395.7" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">20%</text>
+<text x="663.9" y="458.8" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle">1/5</text>
+<text x="606.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">AGY + Gemini 4 Neon</text>
+<text x="606.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(target: 56.2%-66.2%)</text>
+<rect x="750.0" y="74.0" width="498.0" height="454.0" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="768.0" y="102.1" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">Active Pre-Registered Harbor Task Scope</text>
+<text x="768.0" y="120.6" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Tasks queued across all 3 frontier pairs</text>
+<rect x="768.0" y="132.0" width="12.0" height="12.0" rx="3" fill="#D97706" stroke="none"/>
+<text x="785.0" y="140.6" font-size="12" font-weight="600" fill="#0F172A" text-anchor="start">Active Harbor Suite</text>
+<rect x="935.0" y="132.0" width="12.0" height="12.0" rx="3" fill="#94A3B8" stroke="none"/>
+<text x="952.0" y="140.6" font-size="12" font-weight="600" fill="#0F172A" text-anchor="start">Excluded (Saturated)</text>
+<line x1="804.0" y1="470.0" x2="1228.0" y2="470.0" stroke="#E2E8F0" stroke-width="1"/>
+<text x="796.0" y="472.7" font-size="11" font-weight="400" fill="#475569" text-anchor="end">0</text>
+<line x1="804.0" y1="405.8" x2="1228.0" y2="405.8" stroke="#E2E8F0" stroke-width="1"/>
+<text x="796.0" y="408.5" font-size="11" font-weight="400" fill="#475569" text-anchor="end">25</text>
+<line x1="804.0" y1="341.7" x2="1228.0" y2="341.7" stroke="#E2E8F0" stroke-width="1"/>
+<text x="796.0" y="344.3" font-size="11" font-weight="400" fill="#475569" text-anchor="end">50</text>
+<line x1="804.0" y1="277.5" x2="1228.0" y2="277.5" stroke="#E2E8F0" stroke-width="1"/>
+<text x="796.0" y="280.2" font-size="11" font-weight="400" fill="#475569" text-anchor="end">75</text>
+<line x1="804.0" y1="213.3" x2="1228.0" y2="213.3" stroke="#E2E8F0" stroke-width="1"/>
+<text x="796.0" y="216.0" font-size="11" font-weight="400" fill="#475569" text-anchor="end">100</text>
+<line x1="804.0" y1="470.0" x2="1228.0" y2="470.0" stroke="#CBD5E1" stroke-width="1.5"/>
+<rect x="829.0" y="457.2" width="56.0" height="12.8" rx="4" fill="#D97706" stroke="none"/>
+<text x="857.0" y="447.7" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">5 tasks</text>
+<text x="857.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">TB 4.1 Smoke</text>
+<text x="857.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(Stage 1)</text>
+<rect x="935.0" y="300.6" width="56.0" height="169.4" rx="4" fill="#D97706" stroke="none"/>
+<text x="963.0" y="291.2" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">66 tasks</text>
+<text x="963.0" y="458.8" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle">CPU subset</text>
+<text x="963.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">TB 4.1 Full</text>
+<text x="963.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(Stage 2)</text>
+<rect x="1041.0" y="213.3" width="56.0" height="256.7" rx="4" fill="#D97706" stroke="none"/>
+<text x="1069.0" y="203.9" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">100 tasks</text>
+<text x="1069.0" y="458.8" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle">Harbor</text>
+<text x="1069.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">CWE-Bench Public</text>
+<text x="1069.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(Stage 3)</text>
+<text x="1175.0" y="460.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">0 tasks</text>
+<text x="1175.0" y="444.8" font-size="10" font-weight="600" fill="#475569" text-anchor="middle">saturated</text>
+<text x="1175.0" y="490.6" font-size="12" font-weight="700" fill="#0F172A" text-anchor="middle">SWE-bench</text>
+<text x="1175.0" y="505.6" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">(Excluded)</text>
+</svg>
