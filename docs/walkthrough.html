@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Inside nib: 1 Rust file, 3 crates | Architecture Walkthrough</title>
-  <meta name="description" content="Notes on nib: dual OpenAI/Anthropic wire + SSE streaming in ureq, subscription CLI routing (claude/agy/codex), Agent Client Protocol (nib acp), Unix process-group &amp; Windows Job Object timeouts, lock-safe transcript.json reloading, .nib/bin/ hooks, and standalone /goal.">
+  <meta name="description" content="Notes on nib: dual OpenAI/Anthropic wire + SSE streaming in ureq, subscription CLI routing (claude/agy/codex), Agent Client Protocol (nib acp), Unix process-group &amp; Windows Job Object timeouts, lock-safe transcript.json reloading, .nib/bin/ hooks, and interactive REPL slash commands.">
   <meta property="og:title" content="Inside nib: 1 Rust file, 3 crates">
   <meta property="og:description" content="1 Rust file (5,607 core LOC, 7,805 total), 3 direct crates (serde_json, ureq, libc), 2.69 MB stripped binary, 2.43 ms cold start, cross-platform Linux/macOS/Windows.">
   <meta property="og:type" content="article">
@@ -272,7 +272,7 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
       </section>
 
       <section>
-        <h2>6. Interactive SSE streaming, reasoning feedback, and <code>/goal</code> <span class="loc mono">src/main.rs:773-1032, 1430-1615, 2416-2497, 2863-2970</span></h2>
+        <h2>6. Interactive SSE streaming, reasoning feedback, and slash commands <span class="loc mono">src/main.rs</span></h2>
         <p>
           Running <code>nib</code> in a TTY (or <code>nib -i</code>) launches <code>run_interactive_loop</code> with
           live OpenAI &amp; Anthropic SSE streaming (<code>parse_openai_sse</code>, <code>parse_anthropic_sse</code>),
@@ -284,11 +284,10 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
           into <code>transcript.json</code>.
         </p>
         <p>
-          For unattended multi-pass objectives, <code>nib goal</code> (and REPL <code>/goal</code>) persists state in
-          <code>.nib/agents/&lt;name&gt;/goal.json</code> (<code>objective</code>, <code>status</code>,
-          <code>tokenBudget</code>, <code>tokensUsed</code>, <code>timeUsedSeconds</code>, <code>continuations</code>)
-          and re-enters <code>Agent::run</code> until the model emits <code>&lt;!-- GOAL_COMPLETE --&gt;</code>, hits
-          <code>--max-tokens</code>, or pauses cleanly on <code>Ctrl+C</code>.
+          There is intentionally no built-in <code>nib goal</code> loop or automated reminder cage in
+          <code>src/main.rs</code>. Goals are a convention over primitives: send a readable goal doc once as a user
+          message (and ping once when it changes), and let the agent edit <code>transcript.jsonl</code> under
+          <code>transcript.lock</code> to place and keep it wherever it wants across compactions.
         </p>
       </section>
 
