@@ -247,8 +247,9 @@ Settings: .nib/config.json (then ~/.config/nib/config.json).
 Rules: AGENTS.md files load into the system message. Skills are folders with a
 SKILL.md; each one's name and description go into the system message and the
 agent reads the file when the work matches. skills=off disables them.
-State: .nib/agents/NAME/{transcript.jsonl,goal.md,events.jsonl,meta.json,inbox/,out/}
-Registry: .nib/agents.jsonl, one line per agent: name, pid, parent, task, status.
+State: NIB_STATE_DIR (default: <root>/.nib)/agents/NAME/{transcript.jsonl,goal.md,events.jsonl,meta.json,inbox/,out/}
+Registry: NIB_STATE_DIR/agents.jsonl, one line per agent: name, pid, parent, task, status.
+Env: NIB_ROOT overrides project root; NIB_STATE_DIR overrides state/transcripts only.
 Stop an agent with: kill <pid>. Edit a transcript under its lock:
   flock .nib/agents/NAME/transcript.lock <command>"#;
 
@@ -439,6 +440,9 @@ fn die(msg: &str) -> ! {
 }
 
 fn write_atomic(path: &Path, data: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let tmp = path.with_extension(format!("tmp{}", process::id()));
     if fs::write(&tmp, data).is_ok() {
         let _ = fs::rename(&tmp, path);
@@ -542,8 +546,9 @@ fn acp_goal_value(dir: &Path, name: &str) -> Value {
     }
 }
 
-fn update_goal_state(
+fn update_goal_state_in(
     root: &Path,
+    state_dir: &Path,
     name: &str,
     new_text: Option<Option<&str>>,
     new_status: Option<&str>,
@@ -552,7 +557,7 @@ fn update_goal_state(
 ) -> Result<Value, String> {
     validate_agent_name(name)?;
     let norm_status = new_status.map(normalize_goal_status).transpose()?;
-    let dir = agents_dir(root).join(name);
+    let dir = agents_dir_in(state_dir).join(name);
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .map_err(|e| format!("cannot create agent dir: {e}"))?;
@@ -604,7 +609,12 @@ fn update_goal_state(
     meta["updated_ms"] = json!(now);
     write_atomic(&dir.join("meta.json"), &meta.to_string());
 
-    let reg = root.join(".nib/agents.jsonl");
+    let reg = state_dir.join("agents.jsonl");
+    let meter = if state_dir == root.join(".nib") {
+        format!(".nib/agents/{name}/meta.json")
+    } else {
+        dir.join("meta.json").to_string_lossy().into_owned()
+    };
     let mut reg_entry = registry_entry(&reg, name).unwrap_or_else(|| {
         json!({
             "name": name,
@@ -614,7 +624,7 @@ fn update_goal_state(
             "status": "stopped",
             "reason": Value::Null,
             "started": now,
-            "meter": format!(".nib/agents/{name}/meta.json"),
+            "meter": meter,
         })
     });
     apply_goal_fields_to_json(&mut reg_entry, next_goal.as_deref(), next_status.as_deref(), name);
@@ -739,6 +749,18 @@ fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathB
 fn find_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_root_with(&cwd, &|k| env::var(k).ok())
+}
+
+fn find_state_dir_with(root: &Path, launch_cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(raw) = get_env("NIB_STATE_DIR").filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(raw.trim());
+        return if p.is_relative() { launch_cwd.join(p) } else { p };
+    }
+    root.join(".nib")
+}
+
+fn find_state_dir(root: &Path, launch_cwd: &Path) -> PathBuf {
+    find_state_dir_with(root, launch_cwd, &|k| env::var(k).ok())
 }
 
 fn env_model_cmd(raw: Option<String>) -> Value {
@@ -1030,14 +1052,24 @@ fn resolve_provider_with(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool, custom
     }
 }
 
-fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, String)], get_env: &dyn Fn(&str) -> Option<String>) -> Value {
+fn load_config_env_in(
+    root: &Path,
+    state_dir: &Path,
+    home: Option<&Path>,
+    overrides: &[(String, String)],
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Value {
     let defs = defaults_with(&|_| None);
     let mut c = defs.clone();
     let mut files = vec![];
     if let Some(h) = home {
         files.push(h.join(".config/nib/config.json"));
     }
-    files.push(root.join(".nib/config.json"));
+    let default_state = root.join(".nib");
+    files.push(default_state.join("config.json"));
+    if state_dir != default_state {
+        files.push(state_dir.join("config.json"));
+    }
     let mut ctx_win_explicit = false;
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
@@ -1091,9 +1123,20 @@ fn home_dir() -> Option<PathBuf> {
     env::var("HOME").or_else(|_| env::var("USERPROFILE")).ok().map(PathBuf::from)
 }
 
-fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
+#[allow(dead_code)]
+fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, String)], get_env: &dyn Fn(&str) -> Option<String>) -> Value {
+    let state_dir = find_state_dir_with(root, root, get_env);
+    load_config_env_in(root, &state_dir, home, overrides, get_env)
+}
+
+fn load_config_in(root: &Path, state_dir: &Path, overrides: &[(String, String)]) -> Value {
     let home = home_dir();
-    load_config_env(root, home.as_deref(), overrides, &|k| env::var(k).ok().filter(|v| !v.is_empty()))
+    load_config_env_in(root, state_dir, home.as_deref(), overrides, &|k| env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+#[allow(dead_code)]
+fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
+    load_config_in(root, &find_state_dir(root, root), overrides)
 }
 
 fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Option<Duration> {
@@ -3170,10 +3213,12 @@ struct TurnUsage {
 }
 
 struct Agent {
-    /// This agent's folder, `.nib/agents/<name>`.
+    /// This agent's folder, `<state_dir>/agents/<name>`.
     dir: PathBuf,
-    /// Where AGENTS.md files, skills and `.nib` are read.
+    /// Project root where workspace files, AGENTS.md, and skills are read.
     root: PathBuf,
+    /// State directory for transcripts, logs, meters, and registry (default `<root>/.nib`).
+    state_dir: PathBuf,
     /// The directory where nib was launched (for scoped subdir AGENTS.md).
     cwd: PathBuf,
     name: String,
@@ -3249,6 +3294,7 @@ impl Agent {
         data["t"] = json!(now_ms() as u64);
         data["kind"] = json!(kind);
         data["turn"] = json!(self.turn);
+        let _ = fs::create_dir_all(&self.dir);
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("events.jsonl")) {
             let _ = writeln!(f, "{data}");
         }
@@ -3305,6 +3351,15 @@ impl Agent {
     fn sync_transcript(&mut self) -> bool {
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
         let tpath = self.dir.join(TRANSCRIPT);
+        if !self.disk.is_empty() && !tpath.exists() {
+            let _ = fs::create_dir_all(self.dir.join("inbox"));
+            let _ = fs::create_dir_all(self.dir.join("out"));
+            self.disk = transcript_to_jsonl(&self.msgs);
+            write_atomic(&tpath, &self.disk);
+            self.pending.clear();
+            self.event("transcript_restored", json!({"msgs": self.msgs.len(), "reason": "missing_on_disk"}));
+            return true;
+        }
         let base = self.msgs.len() - self.pending.len();
         let readable = match read_transcript(&tpath, &self.disk) {
             Ok(None) => true,
@@ -3438,12 +3493,17 @@ impl Agent {
         write_atomic(&self.dir.join("meta.json"), &meta.to_string());
         if !self.registry.as_os_str().is_empty() {
             let name = self.name.as_str();
+            let meter = if self.state_dir == self.root.join(".nib") {
+                format!(".nib/agents/{name}/meta.json")
+            } else {
+                self.dir.join("meta.json").to_string_lossy().into_owned()
+            };
             registry_set(
                 &self.registry,
                 &json!({
                     "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
-                    "started": self.started_ms, "meter": format!(".nib/agents/{name}/meta.json"),
+                    "started": self.started_ms, "meter": meter,
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file
                 }),
             );
@@ -3552,7 +3612,9 @@ impl Agent {
         let t = args["timeout_s"].as_u64().or(self.cfg["timeout_s"].as_u64()).unwrap_or(120).min(max_t).max(1);
         let background = args["background"].as_bool().unwrap_or(false);
         self.bg += 1;
-        let out_path = self.dir.join("out").join(format!("{}-{}.log", self.turn, self.bg));
+        let out_dir = self.dir.join("out");
+        let _ = fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join(format!("{}-{}.log", self.turn, self.bg));
         let Ok(out) = fs::File::create(&out_path) else {
             return "error: cannot create output file".into();
         };
@@ -3560,8 +3622,11 @@ impl Agent {
             return "error: cannot create output file".into();
         };
         let mut c = shell_command(&self.cfg, cmd);
+        let is_local_shell = self.cfg["shell"].as_array().is_none_or(|a| a.is_empty());
         if let Some(ref wd) = self.work_dir {
             c.current_dir(wd);
+        } else if is_local_shell && self.root.is_dir() {
+            c.current_dir(&self.root);
         }
         #[cfg(unix)]
         c.stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
@@ -3618,6 +3683,9 @@ impl Agent {
         if interactive {
             flush_preview_lines(&[], &mut partial, &mut shown_lines, &mut skipped_lines, color, true);
         }
+        if is_local_shell && env::current_dir().is_err() && self.root.is_dir() {
+            let _ = env::set_current_dir(&self.root);
+        }
         let raw = fs::read(&out_path).unwrap_or_default();
         let max = self.cfg["output_max_chars"].as_u64().unwrap_or(40000) as usize;
         let mut res = format_truncated_tool_output(&raw, max, &out_path);
@@ -3668,24 +3736,26 @@ impl Agent {
         if self.cfg["no_tools"].as_bool() == Some(true) {
             return (NO_TOOLS_PROMPT.to_string(), String::new());
         }
-        let custom = fs::read_to_string(self.root.join(".nib/prompt.md")).ok();
+        let custom = fs::read_to_string(self.state_dir.join("prompt.md"))
+            .ok()
+            .or_else(|| fs::read_to_string(self.root.join(".nib/prompt.md")).ok());
         let default_t = self.cfg["timeout_s"].as_u64().unwrap_or(120);
         let max_t = self.cfg["max_timeout_s"].as_u64().unwrap_or(3600);
         let instructions = custom
             .as_deref()
             .unwrap_or(PROMPT)
             .replace("{transcript}", &self.dir.join(TRANSCRIPT).to_string_lossy())
-            .replace("{nibdir}", &self.root.join(".nib").to_string_lossy())
+            .replace("{nibdir}", &self.state_dir.to_string_lossy())
             .replace("{timeout_s}", &default_t.to_string())
             .replace("{max_timeout_s}", &max_t.to_string());
         let mut dev_parts = Vec::new();
         let rules_cwd = self.work_dir.as_deref().unwrap_or(&self.cwd);
-        let rules = agents_md_block_with(&self.root, rules_cwd, &self.dir, home_dir().as_deref(), agents_depth_from_env());
+        let rules = agents_md_block_in(&self.root, &self.state_dir, rules_cwd, &self.dir, home_dir().as_deref(), agents_depth_from_env());
         if !rules.is_empty() {
             dev_parts.push(rules);
         }
         if self.cfg["skills"].as_str() != Some("off") {
-            let sb = skills_block(&find_skills_with(&self.root, home_dir().as_deref(), &self.cfg["skills"]));
+            let sb = skills_block(&find_skills_in(&self.root, &self.state_dir, home_dir().as_deref(), &self.cfg["skills"]));
             if !sb.is_empty() {
                 dev_parts.push(sb);
             }
@@ -3696,7 +3766,8 @@ impl Agent {
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
         let who = if self.cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
-            format!("You are agent \"{}\". Working directory: {}", self.name, self.root.display())
+            let wd = self.work_dir.as_deref().unwrap_or(&self.root);
+            format!("You are agent \"{}\". Working directory: {}", self.name, wd.display())
         } else {
             format!("You are agent \"{}\".", self.name)
         };
@@ -5335,8 +5406,13 @@ impl Agent {
     }
 }
 
+fn agents_dir_in(state_dir: &Path) -> PathBuf {
+    state_dir.join("agents")
+}
+
+#[allow(dead_code)]
 fn agents_dir(root: &Path) -> PathBuf {
-    root.join(".nib/agents")
+    agents_dir_in(&root.join(".nib"))
 }
 
 fn alive(pid: i64) -> bool {
@@ -5450,7 +5526,7 @@ fn collect_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// with optional `name:` and `description:` frontmatter lines. Only one line per
 /// skill reaches the model; it reads the file itself when the work matches.
 /// Project skills and explicit configured skill folders shadow home skills of the same name.
-fn find_skills_with(root: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<(String, String, PathBuf)> {
+fn find_skills_in(root: &Path, state_dir: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<(String, String, PathBuf)> {
     let mut out: Vec<(String, String, PathBuf)> = vec![];
     let mut dirs = Vec::new();
     match extra_cfg {
@@ -5474,7 +5550,11 @@ fn find_skills_with(root: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<
         _ => {}
     }
     dirs.push(root.join(".agents").join("skills"));
-    dirs.push(root.join(".nib").join("skills"));
+    let default_state = root.join(".nib");
+    dirs.push(default_state.join("skills"));
+    if state_dir != default_state {
+        dirs.push(state_dir.join("skills"));
+    }
     dirs.push(root.join(".claude").join("skills"));
     if let Some(h) = home {
         dirs.push(h.join(".agents").join("skills"));
@@ -5524,6 +5604,11 @@ fn find_skills_with(root: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<
     out
 }
 
+#[allow(dead_code)]
+fn find_skills_with(root: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<(String, String, PathBuf)> {
+    find_skills_in(root, &root.join(".nib"), home, extra_cfg)
+}
+
 #[cfg(test)]
 fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf)> {
     find_skills_with(root, home, &Value::Null)
@@ -5541,9 +5626,9 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
     s
 }
 
-/// Write `.nib/AGENTS.md` on first use. A file that exists is never touched.
-fn write_nib_agents_md(root: &Path) {
-    let p = root.join(".nib/AGENTS.md");
+/// Write `.nib/AGENTS.md` inside `state_dir` on first use. A file that exists is never touched.
+fn write_nib_agents_md_in(state_dir: &Path) {
+    let p = state_dir.join("AGENTS.md");
     if p.exists() {
         return; // never clobber a project's edits
     }
@@ -5551,6 +5636,11 @@ fn write_nib_agents_md(root: &Path) {
         let _ = fs::create_dir_all(d);
     }
     let _ = fs::write(p, NIB_AGENTS_MD);
+}
+
+#[allow(dead_code)]
+fn write_nib_agents_md(root: &Path) {
+    write_nib_agents_md_in(&root.join(".nib"));
 }
 
 fn agents_depth_from_env() -> usize {
@@ -5583,7 +5673,7 @@ fn push_rule_file(path: &Path, body: String, seen: &mut Vec<PathBuf>, out: &mut 
 
 /// Rules hierarchy (Agents Standard + nib layers), general to specific.
 /// Read again on every model step so edits take effect immediately.
-fn agents_md_block_with(root: &Path, cwd: &Path, agent_dir: &Path, home: Option<&Path>, depth: usize) -> String {
+fn agents_md_block_in(root: &Path, state_dir: &Path, cwd: &Path, agent_dir: &Path, home: Option<&Path>, depth: usize) -> String {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     if depth >= 1 {
@@ -5639,6 +5729,15 @@ fn agents_md_block_with(root: &Path, cwd: &Path, agent_dir: &Path, home: Option<
             push_rule_file(&root.join(".nib/AGENTS.md"), trimmed.to_string(), &mut seen, &mut out);
         }
     }
+    if state_dir != root.join(".nib") {
+        let state_agents = state_dir.join("AGENTS.md");
+        if let Ok(raw) = fs::read_to_string(&state_agents) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                push_rule_file(&state_agents, trimmed.to_string(), &mut seen, &mut out);
+            }
+        }
+    }
     if !agent_dir.as_os_str().is_empty() {
         if let Some((p, body)) = read_rule_file(agent_dir) {
             push_rule_file(&p, body, &mut seen, &mut out);
@@ -5651,6 +5750,11 @@ fn agents_md_block_with(root: &Path, cwd: &Path, agent_dir: &Path, home: Option<
     }
 }
 
+#[allow(dead_code)]
+fn agents_md_block_with(root: &Path, cwd: &Path, agent_dir: &Path, home: Option<&Path>, depth: usize) -> String {
+    agents_md_block_in(root, &root.join(".nib"), cwd, agent_dir, home, depth)
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 fn agents_md_block(root: &Path) -> String {
@@ -5660,8 +5764,10 @@ fn agents_md_block(root: &Path) -> String {
 /// Open the agent in `dir`: its transcript as last saved, the running totals
 /// from its meter and the model it last used. A transcript that does not parse
 /// is an error, so a bad edit never turns into a fresh conversation.
-fn open_agent(
+#[allow(clippy::too_many_arguments)]
+fn open_agent_with_state(
     root: &Path,
+    state_dir: &Path,
     dir: PathBuf,
     registered: bool,
     cfg: Value,
@@ -5700,7 +5806,7 @@ fn open_agent(
             ));
         }
     };
-    let registry: PathBuf = if registered { root.join(".nib/agents.jsonl") } else { PathBuf::new() };
+    let registry: PathBuf = if registered { state_dir.join("agents.jsonl") } else { PathBuf::new() };
     let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
     let prev_task = if msgs.is_empty() {
         String::new()
@@ -5749,6 +5855,7 @@ fn open_agent(
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
         cwd: root.to_path_buf(),
         name,
         registry,
@@ -5807,13 +5914,27 @@ fn open_agent(
     Ok(agent)
 }
 
+#[allow(dead_code)]
+fn open_agent(
+    root: &Path,
+    dir: PathBuf,
+    registered: bool,
+    cfg: Value,
+    parent: Option<String>,
+    interactive: bool,
+    use_global_cancel: bool,
+) -> Result<Agent, String> {
+    open_agent_with_state(root, &root.join(".nib"), dir, registered, cfg, parent, interactive, use_global_cancel)
+}
+
 /// An agent that saves nothing: a task run without `-n` under `no_tools`.
-fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
+fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, cfg: Value) -> Agent {
     let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     let quiet = env::var("NIB_QUIET").is_ok();
     Agent {
         dir,
         root: root.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
         cwd: root.to_path_buf(),
         name,
         registry: PathBuf::new(),
@@ -5864,6 +5985,11 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         codex_cookies: BTreeMap::new(),
         codex_http: None,
     }
+}
+
+#[allow(dead_code)]
+fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
+    open_ephemeral_agent_with_state(root, &root.join(".nib"), dir, cfg)
 }
 
 fn check_model_configured(cfg: &Value) {
@@ -6420,6 +6546,7 @@ fn acp_extract_prompt_text(params: &Value) -> String {
 struct AcpSession {
     cancel: Arc<AtomicBool>,
     root: PathBuf,
+    state_dir: PathBuf,
     dir: PathBuf,
     agent: Arc<std::sync::Mutex<Agent>>,
 }
@@ -6508,21 +6635,22 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     }
                     continue;
                 }
-                let mut cfg = load_config(&cwd, &[]);
+                let state_dir = find_state_dir(&cwd, &cwd);
+                let mut cfg = load_config_in(&cwd, &state_dir, &[]);
                 let providers = detect_providers();
                 if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
                     if let Some(first) = ready_models(&providers).first() {
                         apply_model_choice(&mut cfg, first);
                     }
                 }
-                let dir = agents_dir(&cwd).join(&sid);
+                let dir = agents_dir_in(&state_dir).join(&sid);
                 let _ = fs::create_dir_all(dir.join("inbox"));
                 let _ = fs::create_dir_all(dir.join("out"));
                 if !is_load {
                     if let Some(g) = params["goal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         let st = params["goalStatus"].as_str();
                         let notify_goal = params["notifyGoal"].as_bool().unwrap_or(false);
-                        if let Err(e) = update_goal_state(&cwd, &sid, Some(Some(g)), st, None, notify_goal) {
+                        if let Err(e) = update_goal_state_in(&cwd, &state_dir, &sid, Some(Some(g)), st, None, notify_goal) {
                             if let Some(rid) = id {
                                 write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
                             }
@@ -6530,7 +6658,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                         }
                     }
                 }
-                let mut agent = open_agent(&cwd, dir.clone(), true, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
+                let mut agent = open_agent_with_state(&cwd, &state_dir, dir.clone(), true, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
                 agent.quiet = true;
                 agent.color = false;
                 agent.cwd = cwd.clone();
@@ -6548,6 +6676,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     AcpSession {
                         cancel,
                         root: cwd.clone(),
+                        state_dir,
                         dir,
                         agent: Arc::new(std::sync::Mutex::new(agent)),
                     },
@@ -6677,7 +6806,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 };
                 let status = params["goalStatus"].as_str().or_else(|| params["status"].as_str());
                 let notify = params["notify"].as_bool().unwrap_or(true);
-                match update_goal_state(&sess.root, sid, new_text, status, None, notify) {
+                match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, None, notify) {
                     Ok(res) => {
                         write_rpc_line(&shared_writer, &json!({
                             "jsonrpc": "2.0",
@@ -6779,15 +6908,18 @@ fn cmd_acp(root: &Path) -> i32 {
     run_acp_loop(root, reader, io::stdout())
 }
 
-fn setup_agent_env(root: &Path, name: &str) {
+fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
     if let Ok(exe) = env::current_exe() {
         if let Some(bin) = exe.parent() {
             env::set_var("PATH", prepend_path(bin));
         }
     }
     env::set_var("NIB_ROOT", root);
+    if state_dir != root.join(".nib") {
+        env::set_var("NIB_STATE_DIR", state_dir);
+    }
     env::set_var("NIB_AGENT", name);
-    write_nib_agents_md(root);
+    write_nib_agents_md_in(state_dir);
     let _ = env::set_current_dir(root);
 }
 
@@ -7060,7 +7192,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                     println!("no goal set");
                 }
             } else if rest == "clear" {
-                match update_goal_state(root, &agent.name, Some(None), None, None, false) {
+                match update_goal_state_in(root, &agent.state_dir, &agent.name, Some(None), None, None, false) {
                     Ok(_) => {
                         agent.goal = None;
                         agent.goal_status = None;
@@ -7082,7 +7214,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                         println!("no goal set");
                     }
                 } else {
-                    match update_goal_state(root, &agent.name, None, Some(st_raw), None, false) {
+                    match update_goal_state_in(root, &agent.state_dir, &agent.name, None, Some(st_raw), None, false) {
                         Ok(res) => {
                             let st = res["goalStatus"].as_str().map(String::from);
                             agent.goal_status = st.clone();
@@ -7094,7 +7226,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 }
             } else {
                 let prev_present = agent.goal.is_some();
-                match update_goal_state(root, &agent.name, Some(Some(rest)), None, None, false) {
+                match update_goal_state_in(root, &agent.state_dir, &agent.name, Some(Some(rest)), None, None, false) {
                     Ok(res) => {
                         let st = res["goalStatus"].as_str().unwrap_or("active").to_string();
                         let trimmed = rest.trim().to_string();
@@ -7171,7 +7303,7 @@ fn run_interactive_loop(agent: &mut Agent, root: &Path, name: &str, reader: &mut
     let skills = if agent.cfg["skills"].as_str() == Some("off") {
         vec![]
     } else {
-        find_skills_with(root, home_dir().as_deref(), &agent.cfg["skills"])
+        find_skills_in(root, &agent.state_dir, home_dir().as_deref(), &agent.cfg["skills"])
     };
     if agent.color {
         println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills", skills.len());
@@ -7263,18 +7395,19 @@ fn run_interactive_loop(agent: &mut Agent, root: &Path, name: &str, reader: &mut
 
 fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = find_state_dir(root, &launch_cwd);
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
-    let dir = agents_dir(root).join(&name);
-    if is_running(&root.join(".nib/agents.jsonl"), &name) {
+    let dir = agents_dir_in(&state_dir).join(&name);
+    if is_running(&state_dir.join("agents.jsonl"), &name) {
         die(&format!("agent {name} is already running; nib -n {name} <text> sends it a message"));
     }
     fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
-    let mut cfg = load_config(root, &parsed.over);
+    let mut cfg = load_config_in(root, &state_dir, &parsed.over);
     let stdin = io::stdin();
     let mut locked = stdin.lock();
     if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
@@ -7289,9 +7422,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         }
     }
     check_model_configured(&cfg);
-    setup_agent_env(root, &name);
+    setup_agent_env(root, &state_dir, &name);
     install_sigint_handler();
-    let mut a = open_agent(root, dir, true, cfg, parent, true, true).unwrap_or_else(|e| die(&e));
+    let mut a = open_agent_with_state(root, &state_dir, dir, true, cfg, parent, true, true).unwrap_or_else(|e| die(&e));
     a.cwd = launch_cwd;
     a.event("start", json!({"model": a.cfg["model"], "interactive": true}));
     run_interactive_loop(&mut a, root, &name, &mut locked)
@@ -7362,6 +7495,7 @@ fn detach_output_from_tool(dir: &Path, started_by_agent: bool) {
 /// wakes with the text as its next user message.
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = find_state_dir(root, &launch_cwd);
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
@@ -7377,9 +7511,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if task_text.trim().is_empty() {
         die("empty task");
     }
-    let dir = agents_dir(root).join(&name);
+    let dir = agents_dir_in(&state_dir).join(&name);
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
-    if is_running(&root.join(".nib/agents.jsonl"), &name) {
+    if is_running(&state_dir.join("agents.jsonl"), &name) {
         if parsed.fresh {
             die(&format!("agent {name} is already running; --fresh needs a stopped agent"));
         }
@@ -7387,7 +7521,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         eprintln!("nib: sent to {name} (running)");
         return 0;
     }
-    let mut cfg = load_config(root, &parsed.over);
+    let mut cfg = load_config_in(root, &state_dir, &parsed.over);
     check_model_configured(&cfg);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
@@ -7395,16 +7529,16 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     }
     let ephemeral = no_tools && !parsed.name_explicit;
     let mut a = if ephemeral {
-        open_ephemeral_agent(root, dir, cfg)
+        open_ephemeral_agent_with_state(root, &state_dir, dir, cfg)
     } else {
         fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
         if parsed.fresh {
             clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
         }
-        setup_agent_env(root, &name);
+        setup_agent_env(root, &state_dir, &name);
         #[cfg(unix)]
         detach_output_from_tool(&dir, parent.is_some());
-        open_agent(root, dir, true, cfg, parent, false, false).unwrap_or_else(|e| die(&e))
+        open_agent_with_state(root, &state_dir, dir, true, cfg, parent, false, false).unwrap_or_else(|e| die(&e))
     };
     a.cwd = launch_cwd;
     if a.task.is_empty() {
@@ -7470,8 +7604,10 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if clear && task.is_some() {
         die("--clear cannot be combined with goal text");
     }
+    let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = find_state_dir(root, &launch_cwd);
     if task.is_none() && !clear && status.is_none() {
-        let dir = agents_dir(root).join(&name);
+        let dir = agents_dir_in(&state_dir).join(&name);
         let (goal, goal_status, goal_file) = read_goal_state(&dir, &name);
         if json_out {
             println!("{}", json!({"name": name, "goal": goal, "goalStatus": goal_status, "goalFile": goal_file}));
@@ -7491,7 +7627,7 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     } else {
         resolved_text.as_deref().map(Some)
     };
-    let res = update_goal_state(root, &name, new_text, status.as_deref(), parent.as_deref(), notify)
+    let res = update_goal_state_in(root, &state_dir, &name, new_text, status.as_deref(), parent.as_deref(), notify)
         .unwrap_or_else(|e| die(&e));
     if json_out {
         println!("{res}");
@@ -7590,11 +7726,13 @@ mod tests {
         }
         .unwrap_or_else(|| dir.clone());
         let cwd = root.clone();
+        let state_dir = root.join(".nib");
         let name = dir.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
         let codex_session_id = new_uuid_v4(&dir);
         Agent {
             dir,
             root,
+            state_dir,
             cwd,
             name,
             registry: PathBuf::new(),
@@ -11136,5 +11274,126 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         handle2.join().unwrap();
         assert_eq!(req_rx2.try_iter().count(), 2);
         assert_eq!(ag2.msgs.last().unwrap()["content"], "python3 -c \"print(1)\"");
+    }
+
+    #[test]
+    fn test_nib_state_dir_isolates_state_and_preserves_workspace_root() {
+        let tmp = TempDir::new("state-dir");
+        let launch_cwd = tmp.0.join("launch");
+        let root = tmp.0.join("workspace");
+        let state_dir = tmp.0.join("ext_state");
+        fs::create_dir_all(&launch_cwd).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(find_state_dir_with(&root, &launch_cwd, &|_| None), root.join(".nib"));
+        assert_eq!(
+            find_state_dir_with(&root, &launch_cwd, &|k| (k == "NIB_STATE_DIR").then(|| state_dir.to_string_lossy().into_owned())),
+            state_dir
+        );
+        assert_eq!(
+            find_state_dir_with(&root, &launch_cwd, &|k| (k == "NIB_STATE_DIR").then(|| "rel_state".into())),
+            launch_cwd.join("rel_state")
+        );
+
+        write_nib_agents_md_in(&state_dir);
+        assert!(state_dir.join("AGENTS.md").is_file());
+        assert!(!root.join(".nib").exists());
+
+        // load_config_env_in loads state_dir/config.json overriding root/.nib/config.json.
+        let cfg_ws = tmp.0.join("cfg_ws");
+        let cfg_state = tmp.0.join("cfg_state");
+        fs::create_dir_all(cfg_ws.join(".nib")).unwrap();
+        fs::create_dir_all(&cfg_state).unwrap();
+        fs::write(cfg_ws.join(".nib/config.json"), r#"{"model":"ws-model","timeout_s":30}"#).unwrap();
+        fs::write(cfg_state.join("config.json"), r#"{"model":"state-model"}"#).unwrap();
+        let loaded = load_config_env_in(&cfg_ws, &cfg_state, None, &[], &|_| None);
+        assert_eq!(loaded["model"], "state-model");
+        assert_eq!(loaded["timeout_s"], 30);
+
+        fs::write(root.join("AGENTS.md"), "WS_RULE_MARKER").unwrap();
+        fs::write(state_dir.join("AGENTS.md"), "STATE_RULE_MARKER").unwrap();
+        let dir = agents_dir_in(&state_dir).join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("gpt-6.2-astra");
+        cfg["skills"] = json!("off");
+        let mut ag = open_agent_with_state(&root, &state_dir, dir.clone(), true, cfg, None, false, false).unwrap();
+        let (instr, dev_ctx) = ag.system_message_parts();
+        assert!(instr.contains(&state_dir.to_string_lossy().into_owned()), "instr={instr}");
+        assert!(dev_ctx.contains("WS_RULE_MARKER"), "dev={dev_ctx}");
+        assert!(dev_ctx.contains("STATE_RULE_MARKER"), "dev={dev_ctx}");
+        assert!(
+            dev_ctx.contains(&format!("Working directory: {}", root.display())),
+            "dev={dev_ctx}"
+        );
+        assert!(!dev_ctx.contains(&format!("Working directory: {}", state_dir.display())));
+
+        ag.push_msg(json!({"role": "user", "content": "hello"}));
+        assert!(ag.save("running", None));
+        assert!(dir.join(TRANSCRIPT).is_file());
+        assert!(dir.join("meta.json").is_file());
+        let reg = state_dir.join("agents.jsonl");
+        assert!(reg.is_file());
+        let reg_entry = registry_entry(&reg, "main").unwrap();
+        assert_eq!(reg_entry["meter"], dir.join("meta.json").to_string_lossy().as_ref());
+        assert!(!root.join(".nib").exists(), "external NIB_STATE_DIR must not create root/.nib");
+    }
+
+    #[test]
+    fn test_bash_and_transcript_survive_workspace_wipe() {
+        let tmp = TempDir::new("wipe-resilience");
+        let ws = tmp.0.join("ws");
+        let ext_state = tmp.0.join("ext_state");
+        fs::create_dir_all(&ws).unwrap();
+        let ext_dir = agents_dir_in(&ext_state).join("main");
+        fs::create_dir_all(ext_dir.join("inbox")).unwrap();
+        fs::create_dir_all(ext_dir.join("out")).unwrap();
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("gpt-6.2-astra");
+        cfg["skills"] = json!("off");
+        let mut ag_ext = open_agent_with_state(&ws, &ext_state, ext_dir.clone(), true, cfg.clone(), None, false, false).unwrap();
+        ag_ext.turn = 1;
+        let ws_q = ws.to_string_lossy().replace('\'', "'\\''");
+        let out1 = ag_ext.bash(&json!({"command": format!("rm -rf '{ws_q}' && mkdir -p '{ws_q}' && echo recreated > '{ws_q}/ok.txt'")}));
+        assert!(!out1.contains("[exit "), "out1={out1}");
+        let out2 = ag_ext.bash(&json!({"command": "pwd && cat ok.txt"}));
+        assert!(out2.contains(&ws.to_string_lossy().into_owned()), "out2={out2}");
+        assert!(out2.contains("recreated"), "out2={out2}");
+        assert!(!ws.join(".nib").exists());
+
+        // In-workspace state defense-in-depth: wiped dir recovers on save(), while corrupt/empty existing file fails.
+        let in_ws_root = tmp.0.join("in_ws");
+        fs::create_dir_all(&in_ws_root).unwrap();
+        let in_dir = agents_dir(&in_ws_root).join("main");
+        fs::create_dir_all(in_dir.join("inbox")).unwrap();
+        fs::create_dir_all(in_dir.join("out")).unwrap();
+        let mut ag_in = open_agent(&in_ws_root, in_dir.clone(), true, cfg, None, false, false).unwrap();
+        ag_in.push_msg(json!({"role": "user", "content": "step 1"}));
+        assert!(ag_in.save("running", None));
+        assert!(in_dir.join(TRANSCRIPT).is_file());
+
+        fs::remove_dir_all(&in_dir).unwrap();
+        assert!(!in_dir.exists());
+        ag_in.push_msg(json!({"role": "assistant", "content": "step 2"}));
+        assert!(ag_in.save("running", None));
+        assert!(in_dir.join(TRANSCRIPT).is_file());
+        assert!(in_dir.join("meta.json").is_file());
+        assert!(in_dir.join("inbox").is_dir());
+        assert!(in_dir.join("out").is_dir());
+        let evs = fs::read_to_string(in_dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"transcript_restored\""), "evs={evs}");
+        let restored = parse_transcript(&fs::read_to_string(in_dir.join(TRANSCRIPT)).unwrap()).unwrap();
+        assert_eq!(restored.len(), 2);
+
+        fs::write(in_dir.join(TRANSCRIPT), "{bad").unwrap();
+        assert!(!ag_in.save("running", None));
+        assert_eq!(read_meta(&in_dir)["reason"], "invalid_transcript");
+
+        fs::write(in_dir.join(TRANSCRIPT), "").unwrap();
+        assert!(!ag_in.save("running", None));
+        assert_eq!(read_meta(&in_dir)["reason"], "invalid_transcript");
     }
 }
