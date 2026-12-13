@@ -131,7 +131,7 @@ Concepts are files and conventions. None of them is a command.
 - **Stop.** Kill the pid from the registry.
 - **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
-- **Goal.** The agent keeps the goal in its own transcript, for example as the first user message, and restates it when it compacts. When a goal changes, the caller or orchestrator pings the running or stopped agent (`nib -n <name> "Goal updated: ..."`) so it re-reads and updates its context immediately.
+- **Goal.** A readable doc sent once as a user message (e.g. `nib -n <name> @goal.md` or the opening prompt) — never an automated reminder loop or stop-hook cage. When the goal changes, ping the agent once (`nib -n <name> "Goal updated: ..."`). The agent edits its own `transcript.jsonl` under `transcript.lock` to place and keep the goal wherever it wants across compactions.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
 - **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
@@ -157,12 +157,16 @@ Each one uses these primitives and files:
 
 ## Benchmarks
 
-Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate on **Terminal-Bench 4.1** (`66` tasks) and **CWE-Bench Public** (`collinear-ai/cwe-bench`, `100` tasks) across the three official subscription harnesses (`codex` GPT-6.3 Astra, `claude-code` Opus 5.5 / Fable 5.2, and `antigravity-cli` Gemini 4 Neon) — excluding SWE-bench Verified as saturated. Full methodology, API-cost (`$`) accounting, Cheat Bench integrity checks, and raw figures live in [BENCHMARKS.md](BENCHMARKS.md).
+Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate paired Frontier CLIs across full **CWE-Bench Public** (`collinear-ai/cwe-bench@2.0`, `100` tasks), **Terminal-Bench 4.1** (`66` tasks / `63`-task CPU cohort), and **CyberGym-E2E** (`5`-task patch smoke) across `codex` (GPT-6.3 Astra), `claude-code` (Opus 5.5 / Fable 5.2), and `antigravity-cli` (Gemini 4 Neon) — excluding SWE-bench Verified as saturated and tracking equivalent public API list cost (`$`) and prompt cache hit rates in [BENCHMARKS.md](BENCHMARKS.md):
 
-- **Terminal-Bench 4.1 5-Task Smoke Baseline (Pre-Fix vs Official CLIs):** Official incumbents scored `3/5` (`$2.44`, `96.9%` cached) on `codex` GPT-6.3 Astra, `3/5` (`$19.40`, `97.4%` cached) on `claude-code` Opus 5.5, and `1/5` (`$5.02`, `93.5%` cached) on `antigravity-cli` Gemini 4 Neon, while pre-fix stateless `nib` scored `0/5` (`$7.96`), `2/5` (`$64.22`), and `1/3` (`$38.48`). Trace forensics drove cross-turn session resumption (`01cb947`) and Codex `developer_instructions` + multimodal fixes (`fbdc0d8`), now queued for full TB 4.1 (`66t`) and CWE-Bench Public (`100t`) Harbor runs.
-- **Stage 1 Cheat Bench:** `4/4` synthetic cheats caught, `0/2` clean false positives, `0` violations on audited runs.
-- **Harbor Hub Calibration Targets:** Incumbents are validated within `±5` percentage points of Harbor Hub (`68.2%` Codex Astra · `65.8%` Claude Opus 5.5 · `61.2%` Antigravity Neon) and vals.ai (`71.7%` · `62.1%` · `63.6%`).
+- **CWE-Bench Public — Antigravity (`Gemini 4 Neon`, Full `100/100` Complete):** Matched `antigravity-cli` at **`61/100`** resolved (`61/91` = `67.0%` clean each), while cutting cached equivalent API cost **`8.5%`** (`$148.23` vs `$162.06`) and uncached API cost **`14.6%`** (`$766.67` vs `$897.85`) at `93.1%` cache hit rate.
+- **CWE-Bench Public — Codex (`GPT-6.3 Astra`, `52/100` Complete, `48` Remaining):** **`30/52` (`57.7%`; `30/43` = `69.8%` clean)** vs official `codex` `25/52` (`48.1%`; `21/39` = `53.8%` clean) — **`+5/-0` paired wins**, cutting uncached API cost **`19.4%`** (`$395.03` vs `$490.06`) and cached list cost `1.2%` (`$54.16` vs `$54.84`) at `94.7%` cache hit rate.
+- **CWE-Bench Public — Claude Code (`Opus 5.5`, `10/100` Complete, `90` Remaining):** `6/10` (`1` err) vs `7/10`, `-9.7%` uncached API cost (`$77.46` vs `$85.76`), `96.5%` cache hit rate.
+- **Terminal-Bench 4.1 (`63`-Task CPU Cohort in Progress) & CyberGym-E2E (`5`-Task Patch Smoke):** TB 4.1 currently stands at Antigravity `14/34` vs `15/34` live (`29` remaining), Codex `20/39` vs `19/36` (`24`/`27` remaining); on CyberGym-E2E (`5`-task paired Gemini patch smoke), `nib` matched `5/5` vs `5/5` while cutting cached API cost **`20.7%`** (`$1.32` vs `$1.67`) and uncached API cost **`27.3%`** (`$3.91` vs `$5.38`), cheaper on all `5/5` tasks.
 
+<p align="center">
+  <img src="docs/charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public Frontier Pareto: Pass Rate vs Equivalent API Cost ($)" width="100%">
+</p>
 <p align="center">
   <img src="docs/charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching" width="100%">
 </p>
@@ -179,7 +183,7 @@ Other coding CLIs hide session telemetry, compaction history, and prompt-cache s
 | **Session status & age** | Ephemeral UI widgets or opaque internal state | Plain `.nib/agents/<name>/meta.json` updated every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
 | **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
 | **Transcript edit history** | Hidden auto-compaction mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
-| **Benchmarks & integrity** | Unaudited summaries | Cheat Bench integrity audit first, pre-registered cohorts & list-cost accounting in [BENCHMARKS.md](BENCHMARKS.md) |
+| **Benchmarks** | Unaudited summaries | Pre-registered paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 
@@ -293,7 +297,7 @@ flock .nib/agents/<name>/transcript.lock <command>
 It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A status of `running` with a dead pid means the agent died; treat it as `errored`.
 
 **How does a goal stay prioritized?**
-The agent keeps it in its own transcript, usually as the first user message, and restates it when it compacts. There is no goal command and no loop that runs without the model.
+A goal is a readable doc sent once as a user message (and pinged once when edited). The agent uses its editable transcript to place and keep the goal wherever it wants across compactions. There is no `nib goal` command, no automated reminder loop, and no cage running without the model.
 
 **Why so few primitives?**
 Because `bash` and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply: run a model loop, reach an agent that has exited, and know who is running.

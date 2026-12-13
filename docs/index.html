@@ -443,7 +443,7 @@ jq -c . .nib/agents.jsonl
 
     <h2 id="benchmarks">Benchmarks (CWE-Bench Public, Harbor TB 4.1 &amp; CyberGym-E2E)</h2>
     <p class="sublead">
-      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong>, prompt cache hit rate, and Stage 1 Cheat Bench integrity in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
+      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>63</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong> and prompt cache hit rate in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
     <div class="stats">
       <div class="stat glass-card">
@@ -459,8 +459,8 @@ jq -c . .nib/agents.jsonl
         <div class="stat-lbl">CyberGym-E2E Antigravity smoke (<code>$1.32</code> vs <code>$1.67</code> list, <code>-27.3%</code> uncached API cost)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">0 Violations</div>
-        <div class="stat-lbl">Cheat Bench across paired runs (<code>4/4</code> synthetic cheats caught, <code>0</code> false positives)</div>
+        <div class="stat-num">100 + 63</div>
+        <div class="stat-lbl">Full Harbor sets: CWE-Bench Public (AGY <code>100/100</code> done, Codex <code>52/100</code>) &amp; TB 4.1 CPU (<code>34/63</code> AGY live)</div>
       </div>
     </div>
     <div class="media-frame glass-card">
@@ -476,7 +476,7 @@ jq -c . .nib/agents.jsonl
     <h2 id="difference">Difference vs other CLIs</h2>
     <p class="sublead">
       Other coding CLIs hide session telemetry, compaction rewrites, and prompt-cache state inside private runtime memory.
-      <code>nib</code> exposes all of it in plain files on disk so another agent or script can inspect or edit a live run, and gates benchmarks with <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">Cheat Bench first, then pre-registered honest evals</a>.
+      <code>nib</code> exposes all of it in plain files on disk so another agent or script can inspect or edit a live run, with paired same-model Harbor evaluations and list-price API accounting in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
     <div class="table-wrap glass-card">
       <table>
@@ -648,7 +648,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "",
         "## Concepts",
         "",
-        "- **Goal**: keep the goal prioritized in your own transcript, for example as the first user message.",
+        "- **Goal**: readable doc sent once as a user message (never a reminder cage); edit transcript.jsonl to place and keep it.",
         "- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder. Nothing in it is injected for you.",
         "- **Idle is stopped**: exit when your turn is done. A ping wakes you.",
         "- **Crons**: run a script or timer every few minutes that calls `nib -n <name> \"tick\"` to ping the agent.",
