@@ -2974,6 +2974,8 @@ struct Agent {
     sub_session: Option<SubCliSession>,
     codex_session_id: String,
     codex_turn_state: Option<String>,
+    codex_cookies: BTreeMap<String, String>,
+    codex_http: Option<ureq::Agent>,
 }
 
 impl Agent {
@@ -4083,6 +4085,7 @@ impl Agent {
         }
         self.sub_session = None;
         self.codex_turn_state = None;
+        self.codex_cookies.clear();
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -4140,9 +4143,42 @@ impl Agent {
             .collect()
     }
 
+    fn capture_codex_cookies(&mut self, r: &ureq::Response) {
+        for raw in r.all("set-cookie") {
+            let pair = raw.split(';').next().unwrap_or("").trim();
+            if let Some((k, v)) = pair.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if !k.is_empty() && !v.is_empty() {
+                    self.codex_cookies.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+
+    fn codex_cookie_header(&self) -> Option<String> {
+        if self.codex_cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.codex_cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
     fn build_responses_input(&self) -> (String, Vec<Value>) {
         let (instructions, dev_context) = self.system_message_parts();
         let mut input = Vec::new();
+        if !instructions.is_empty() {
+            input.push(json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": instructions}]
+            }));
+        }
         if !dev_context.is_empty() {
             input.push(json!({
                 "type": "message",
@@ -4255,7 +4291,7 @@ impl Agent {
                 _ => {}
             }
         }
-        (instructions, input)
+        (String::new(), input)
     }
 
     fn call_codex_responses_with(&mut self, sub_model: &str, indicator: &mut ThinkingIndicator) -> Result<(Value, bool), CodexDirectErr> {
@@ -4324,9 +4360,10 @@ impl Agent {
             let Some(req_timeout) = self.request_timeout_for_budget() else {
                 return Err(CodexDirectErr::Fatal("max_minutes budget exhausted during model request".into()));
             };
-            let client = ureq::AgentBuilder::new().timeout(req_timeout).build();
+            let client = self.codex_http.get_or_insert_with(|| ureq::AgentBuilder::new().build());
             let mut req = client
                 .post(&url)
+                .timeout(req_timeout)
                 .set("Authorization", &format!("Bearer {}", auth.access_token))
                 .set("User-Agent", "codex_cli_rs/0.177.3")
                 .set("originator", "codex_cli_rs")
@@ -4338,11 +4375,15 @@ impl Agent {
             if let Some(ref ts) = self.codex_turn_state {
                 req = req.set("x-codex-turn-state", ts);
             }
+            if let Some(cookie_hdr) = self.codex_cookie_header() {
+                req = req.set("Cookie", &cookie_hdr);
+            }
             match req.send_json(&body) {
                 Ok(r) => {
                     if let Some(ts) = r.header("x-codex-turn-state").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) {
                         self.codex_turn_state = Some(ts);
                     }
+                    self.capture_codex_cookies(&r);
                     let ctype = r.content_type().to_ascii_lowercase();
                     if ctype.contains("application/json") {
                         match r.into_json::<Value>() {
@@ -4728,6 +4769,7 @@ impl Agent {
                                 self.pending.clear();
                                 self.sub_session = None;
                                 self.codex_turn_state = None;
+                                self.codex_cookies.clear();
                                 self.turn = self.turn.saturating_sub(1);
                                 self.event("transcript_edit_reverted", json!({"error": truncate(&e, 400)}));
                                 self.push_msg(json!({
@@ -5446,6 +5488,8 @@ fn open_agent(
         sub_session: None,
         codex_session_id,
         codex_turn_state: None,
+        codex_cookies: BTreeMap::new(),
+        codex_http: None,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
     let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
@@ -5505,6 +5549,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         sub_session: None,
         codex_session_id: String::new(),
         codex_turn_state: None,
+        codex_cookies: BTreeMap::new(),
+        codex_http: None,
     }
 }
 
@@ -6588,6 +6634,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.sub_session = None;
             agent.codex_session_id = new_uuid_v4(&agent.dir);
             agent.codex_turn_state = None;
+            agent.codex_cookies.clear();
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
@@ -7028,6 +7075,8 @@ mod tests {
             sub_session: None,
             codex_session_id,
             codex_turn_state: None,
+            codex_cookies: BTreeMap::new(),
+            codex_http: None,
         }
     }
 
@@ -10019,7 +10068,7 @@ else:
             + "data: [DONE]\n\n";
 
         let (url, rx, handle) = spawn_mock_raw_http(vec![
-            (200, "text/event-stream", vec![("x-codex-turn-state", "ts_turn1_opaque")], sse_turn1),
+            (200, "text/event-stream", vec![("x-codex-turn-state", "ts_turn1_opaque"), ("Set-Cookie", "__oailb=lb_tok_1; Path=/; HttpOnly")], sse_turn1),
             (200, "text/event-stream", vec![], sse_turn2),
         ]);
 
@@ -10047,6 +10096,8 @@ else:
         assert!(h1.contains("user-agent: codex_cli_rs/0.177.3"), "h1={}", r1.2);
         assert!(!h1.contains("x-codex-turn-state:"), "h1={}", r1.2);
         assert!(h2.contains("x-codex-turn-state: ts_turn1_opaque"), "h2={}", r2.2);
+        assert!(!h1.contains("cookie:"), "h1={}", r1.2);
+        assert!(h2.contains("cookie: __oailb=lb_tok_1"), "h2={}", r2.2);
 
         let b1 = &r1.1;
         assert_eq!(b1["model"], "gpt-6.3-astra");
@@ -10057,9 +10108,11 @@ else:
         assert!(b1.get("max_output_tokens").is_none());
         assert_eq!(b1["tools"][0]["type"], "function");
         assert_eq!(b1["tools"][0]["strict"], false);
-        assert!(!b1["instructions"].as_str().unwrap().contains("You are agent"));
+        assert_eq!(b1["instructions"], "");
         assert_eq!(b1["input"][0]["role"], "developer");
-        assert!(b1["input"][0]["content"][0]["text"].as_str().unwrap().contains("You are agent"));
+        assert!(!b1["input"][0]["content"][0]["text"].as_str().unwrap().contains("You are agent"));
+        assert_eq!(b1["input"][1]["role"], "developer");
+        assert!(b1["input"][1]["content"][0]["text"].as_str().unwrap().contains("You are agent"));
 
         let b2_input = r2.1["input"].as_array().unwrap();
         let r_item = b2_input.iter().find(|it| it["type"] == "reasoning").expect("encrypted reasoning preserved");
