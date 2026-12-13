@@ -441,33 +441,33 @@ jq -c . .nib/agents.jsonl
       </table>
     </div>
 
-    <h2 id="benchmarks">Benchmarks</h2>
+    <h2 id="benchmarks">Benchmarks (Harbor TB 4.1 &amp; CWE-Bench Public)</h2>
     <p class="sublead">
-      Same model weights, swap only the harness. Verified with Stage 1 Cheat Bench integrity checks (<code>4/4</code> synthetic cheats caught, <code>0</code> false positives) and tracked in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
+      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark strictly on unsaturated <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks) and <strong>CWE-Bench Public</strong> (<code>100</code> tasks) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong> and gating every job with Stage 1 Cheat Bench (<code>4/4</code> cheats caught, <code>0</code> FPs) in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
     <div class="stats">
       <div class="stat glass-card">
-        <div class="stat-num">91.7%</div>
-        <div class="stat-lbl">SWE-bench Verified (<code>55/60</code> adj · <code>54/60</code> raw) on Opus 5.5</div>
+        <div class="stat-num">66 + 100</div>
+        <div class="stat-lbl">Harbor TB 4.1 + CWE-Bench Public tasks across 3 frontier pairs</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">4.3x</div>
-        <div class="stat-lbl">fewer input tokens than Claude Code (<code>3.00M</code> vs <code>12.86M</code>)</div>
+        <div class="stat-num">$2.44</div>
+        <div class="stat-lbl">TB5 baseline Codex API cost (<code>3/5</code>) vs pre-fix <code>nib</code> <code>$7.96</code> (<code>0/5</code>)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">89.9%</div>
-        <div class="stat-lbl">Gemini prompt cache hit rate via CLI session resume (<code>0</code> timeouts)</div>
+        <div class="stat-num">$19.40</div>
+        <div class="stat-lbl">TB5 baseline Claude Code API cost (<code>3/5</code>) vs pre-fix <code>$64.22</code> (<code>2/5</code>)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">303s</div>
-        <div class="stat-lbl">matched-container 3-task wall time (vs <code>313s</code> AGY · <code>427s</code> CC)</div>
+        <div class="stat-num">4 / 4</div>
+        <div class="stat-lbl">Stage 1 Cheat Bench detection (<code>0</code> clean false positives)</div>
       </div>
     </div>
     <div class="media-frame glass-card">
-      <img src="./charts/swe60_opus_pareto.png" alt="SWE-bench Verified n=60 Claude Opus 5.5 solve rate, input tokens, and matched wall time">
+      <img src="./charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching">
     </div>
     <div class="media-frame glass-card">
-      <img src="./charts/swe30_gemini_caching.png" alt="SWE-bench Held-Out n=30 Gemini 4 Neon Medium session resume solve rate and cache hit rate">
+      <img src="./charts/harbor_calibration_roadmap.png" alt="Harbor Calibration Targets and Active Evaluation Scope (TB 4.1 + CWE-Bench Public)">
     </div>
 
     <h2 id="difference">Difference vs other CLIs</h2>
