@@ -239,7 +239,7 @@ Concepts are files and conventions. None of them is a command.
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
 "#;
 
-const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
+const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Before editing, reproduce any reported failure or measure the baseline behavior directly. After your final edit, verify all functional, numerical-precision, and performance requirements end-to-end at realistic scale (not only small smoke tests), inspect the full log file whenever tool output is truncated, and remove temporary scratch files before finishing.
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
@@ -328,7 +328,7 @@ struct SubCliSession {
     session_id: String,
     sys_prompt: String,
     synced_msgs: Vec<Value>,
-    agy_cum_usage: (u64, u64, u64),
+    cli_cum_usage: (u64, u64, u64),
 }
 
 struct SubCliParsed {
@@ -872,6 +872,15 @@ fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Opti
     Some(Duration::from_secs_f64(base_s.min(remaining)))
 }
 
+fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -> String {
+    let text = String::from_utf8_lossy(raw_bytes);
+    let mut out = truncate(&text, max);
+    if raw_bytes.len() > max {
+        out.push_str(&format!("\n[full output: {} ({max}/{} bytes shown)]", out_path.display(), raw_bytes.len()));
+    }
+    out
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -1000,6 +1009,38 @@ fn value_content_to_string(v: &Value) -> String {
     }
 }
 
+/// Preserve multimodal user parts (text + valid `image_url` items) while flattening text-only arrays.
+fn canonicalize_user_content(v: &Value) -> Value {
+    let Value::Array(arr) = v else {
+        return Value::String(value_content_to_string(v));
+    };
+    let mut parts = Vec::with_capacity(arr.len());
+    let mut has_image = false;
+    for item in arr {
+        if item["type"].as_str() == Some("image_url") {
+            if let Some(url) = item["image_url"]["url"].as_str().filter(|u| !u.is_empty()) {
+                has_image = true;
+                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                continue;
+            }
+        }
+        let text = item
+            .as_str()
+            .map(String::from)
+            .or_else(|| item["text"].as_str().map(String::from))
+            .or_else(|| item["content"].as_str().map(String::from))
+            .unwrap_or_default();
+        if !text.is_empty() {
+            parts.push(json!({"type": "text", "text": text}));
+        }
+    }
+    if has_image {
+        Value::Array(parts)
+    } else {
+        Value::String(value_content_to_string(v))
+    }
+}
+
 fn api_base_host(api_base: &str) -> String {
     let s = api_base.trim();
     let after_scheme = s.split_once("://").map(|(_, rest)| rest).unwrap_or(s);
@@ -1103,9 +1144,9 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
             continue;
         };
         let role = role_raw.to_ascii_lowercase();
-        let content = value_content_to_string(&m["content"]);
         match role.as_str() {
             "tool" => {
+                let content = value_content_to_string(&m["content"]);
                 let raw_id = m["tool_call_id"].as_str().unwrap_or("");
                 let mapped_id = if let Some(existing) = id_map.get(raw_id) {
                     existing.clone()
@@ -1120,6 +1161,7 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
                 out.push(json!({"role": "tool", "tool_call_id": mapped_id, "content": content}));
             }
             "assistant" => {
+                let content = value_content_to_string(&m["content"]);
                 let mut msg = json!({"role": "assistant", "content": content});
                 if keep_reasoning {
                     let rc = m["reasoning_content"]
@@ -1161,8 +1203,11 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
                 }
                 out.push(msg);
             }
+            "user" => {
+                out.push(json!({"role": "user", "content": canonicalize_user_content(&m["content"])}));
+            }
             _ => {
-                out.push(json!({"role": role, "content": content}));
+                out.push(json!({"role": role, "content": value_content_to_string(&m["content"])}));
             }
         }
     }
@@ -1846,11 +1891,36 @@ fn flush_preview_lines(
     let _ = io::stdout().flush();
 }
 
+fn cli_content_text(v: &Value) -> String {
+    match v {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                if item["type"].as_str() == Some("image_url") {
+                    item["image_url"]["url"]
+                        .as_str()
+                        .filter(|u| !u.is_empty())
+                        .map(|_| "[image attached]".to_string())
+                } else {
+                    item.as_str()
+                        .map(String::from)
+                        .or_else(|| item["text"].as_str().map(String::from))
+                        .or_else(|| item["content"].as_str().map(String::from))
+                }
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => value_content_to_string(v).trim().to_string(),
+    }
+}
+
 fn format_cli_conv(msgs: &[Value]) -> String {
     let mut conv_parts = Vec::new();
     for m in msgs {
         let role = m["role"].as_str().unwrap_or("user").to_ascii_lowercase();
-        let text = m["content"].as_str().unwrap_or("").trim();
+        let text = cli_content_text(&m["content"]);
         match role.as_str() {
             "system" => {}
             "tool" => {
@@ -1885,8 +1955,9 @@ fn format_cli_messages(msgs: &[Value], no_tools: bool) -> (String, String) {
         sys_parts.push("STRICT NON-AGENTIC MODE: Reply directly in plain text. Do not call tools or output JSON tool calls.".to_string());
     } else {
         sys_parts.push(
-            "EXTERNAL TOOL MODE: You have NO built-in tools. Return JSON matching the schema: \
-             when running a shell command set `tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}]` (optional `timeout_s`, `background`) and keep `content: \"\"`. \
+            "You are running inside nib's shell-relay JSON schema. \
+             Do not call any built-in CLI tools; nib executes every command in the working directory and returns stdout/stderr. \
+             To run a shell command, return `tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}]` (optional `timeout_s`, `background`) with `content: \"\"`. \
              When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
                 .to_string(),
         );
@@ -2561,12 +2632,9 @@ impl Agent {
             flush_preview_lines(&[], &mut partial, &mut shown_lines, &mut skipped_lines, color, true);
         }
         let raw = fs::read(&out_path).unwrap_or_default();
-        let text = String::from_utf8_lossy(&raw);
         let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
-        let mut res = truncate(&text, max);
-        if raw.len() > max {
-            res.push_str(&format!("\n[full output: {}]", out_path.display()));
-        } else {
+        let mut res = format_truncated_tool_output(&raw, max, &out_path);
+        if raw.len() <= max {
             let _ = fs::remove_file(&out_path);
         }
         if interactive && skipped_lines > 0 {
@@ -2952,6 +3020,12 @@ impl Agent {
         let is_batch = bin.to_ascii_lowercase().ends_with(".cmd") || bin.to_ascii_lowercase().ends_with(".bat");
         #[cfg(not(windows))]
         let is_batch = false;
+        const CODEX_DEV_INSTRUCTIONS_MAX_BYTES: usize = 60_000;
+        let codex_dev_arg = if backend == SubBackend::Codex && !is_batch && sys_prompt.len() <= CODEX_DEV_INSTRUCTIONS_MAX_BYTES {
+            serde_json::to_string(&sys_prompt).ok().map(|q| format!("developer_instructions={q}"))
+        } else {
+            None
+        };
 
         self.sub_session = None;
 
@@ -3064,6 +3138,8 @@ impl Agent {
                             "--json",
                             "-m",
                             sub_model,
+                            "-c",
+                            "approval_policy=\"never\"",
                         ]);
                     } else {
                         c.args([
@@ -3074,7 +3150,12 @@ impl Agent {
                             "--json",
                             "-m",
                             sub_model,
+                            "-c",
+                            "approval_policy=\"never\"",
                         ]);
+                        if let Some(ref dev_arg) = codex_dev_arg {
+                            c.args(["-c", dev_arg]);
+                        }
                     }
                     if !effort.is_empty() {
                         c.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
@@ -3137,31 +3218,54 @@ impl Agent {
         };
 
         let finish_success = |agent: &mut Self, mut parsed: SubCliParsed, resumed_from: Option<&SubCliSession>| -> Value {
-            let cum = if backend == SubBackend::Agy {
-                let raw = &parsed.raw_usage;
-                let c_in = raw["input_tokens"].as_u64().unwrap_or(0);
-                let c_cached = raw["cache_read_tokens"]
-                    .as_u64()
-                    .or_else(|| raw["cache_read_input_tokens"].as_u64())
-                    .unwrap_or(0);
-                let c_out = raw["output_tokens"].as_u64().unwrap_or(0);
-                if let Some(prev) = resumed_from {
-                    let (p_in, p_cached, p_out) = prev.agy_cum_usage;
-                    if c_in + c_cached >= p_in + p_cached {
-                        let d_in = c_in.saturating_sub(p_in);
-                        let d_cached = c_cached.saturating_sub(p_cached);
-                        let d_out = c_out.saturating_sub(p_out);
-                        parsed.resp["usage"] = json!({
-                            "prompt_tokens": d_in + d_cached,
-                            "completion_tokens": d_out,
-                            "total_tokens": d_in + d_cached + d_out,
-                            "prompt_tokens_details": {"cached_tokens": d_cached}
-                        });
+            let cum = match backend {
+                SubBackend::Agy => {
+                    let raw = &parsed.raw_usage;
+                    let c_in = raw["input_tokens"].as_u64().unwrap_or(0);
+                    let c_cached = raw["cache_read_tokens"]
+                        .as_u64()
+                        .or_else(|| raw["cache_read_input_tokens"].as_u64())
+                        .unwrap_or(0);
+                    let c_out = raw["output_tokens"].as_u64().unwrap_or(0);
+                    if let Some(prev) = resumed_from {
+                        let (p_in, p_cached, p_out) = prev.cli_cum_usage;
+                        if c_in + c_cached >= p_in + p_cached {
+                            let d_in = c_in.saturating_sub(p_in);
+                            let d_cached = c_cached.saturating_sub(p_cached);
+                            let d_out = c_out.saturating_sub(p_out);
+                            parsed.resp["usage"] = json!({
+                                "prompt_tokens": d_in + d_cached,
+                                "completion_tokens": d_out,
+                                "total_tokens": d_in + d_cached + d_out,
+                                "prompt_tokens_details": {"cached_tokens": d_cached}
+                            });
+                        }
                     }
+                    (c_in, c_cached, c_out)
                 }
-                (c_in, c_cached, c_out)
-            } else {
-                (0, 0, 0)
+                SubBackend::Codex => {
+                    let raw = &parsed.raw_usage;
+                    let c_in = raw["input_tokens"].as_u64().unwrap_or(0);
+                    let c_cached = raw["cached_input_tokens"].as_u64().unwrap_or(0);
+                    let c_out = raw["output_tokens"].as_u64().unwrap_or(0);
+                    if let Some(prev) = resumed_from {
+                        let (p_in, p_cached, p_out) = prev.cli_cum_usage;
+                        if c_in >= p_in && c_cached >= p_cached && c_out >= p_out {
+                            let d_in = c_in - p_in;
+                            let d_cached = (c_cached - p_cached).min(d_in);
+                            let d_out = c_out - p_out;
+                            let d_prompt = d_in.max(d_cached);
+                            parsed.resp["usage"] = json!({
+                                "prompt_tokens": d_prompt,
+                                "completion_tokens": d_out,
+                                "total_tokens": d_prompt + d_out,
+                                "prompt_tokens_details": {"cached_tokens": d_cached}
+                            });
+                        }
+                    }
+                    (c_in, c_cached, c_out)
+                }
+                SubBackend::Claude => (0, 0, 0),
             };
             if allow_resume {
                 let sid = parsed
@@ -3178,7 +3282,7 @@ impl Agent {
                         session_id: sid,
                         sys_prompt: sys_prompt.clone(),
                         synced_msgs: synced,
-                        agy_cum_usage: cum,
+                        cli_cum_usage: cum,
                     });
                 }
             }
@@ -3207,6 +3311,7 @@ impl Agent {
 
         let fresh_prompt = match backend {
             SubBackend::Claude => conv_prompt,
+            SubBackend::Codex if codex_dev_arg.is_some() => conv_prompt,
             SubBackend::Agy | SubBackend::Codex => format!("{sys_prompt}\n\n{conv_prompt}"),
         };
         let mut last = String::new();
@@ -3782,9 +3887,7 @@ impl Agent {
                             self.bg += 1;
                             let out_path = self.dir.join("out").join(format!("{}-{}.log", self.turn, self.bg));
                             let _ = fs::write(&out_path, raw_out.as_bytes());
-                            let mut truncated = truncate(&raw_out, max);
-                            truncated.push_str(&format!("\n[full output: {}]", out_path.display()));
-                            truncated
+                            format_truncated_tool_output(raw_out.as_bytes(), max, &out_path)
                         } else {
                             raw_out
                         }
@@ -5996,6 +6099,22 @@ mod tests {
         assert_eq!(last["content"][2]["type"], "image");
         assert_eq!(last["content"][2]["source"]["media_type"], "image/png");
         assert_eq!(last["content"][2]["source"]["data"], "AAAA");
+
+        // Verify request_messages() -> canonicalize_transcript_msgs_with preserves image_url parts
+        // across OpenAI, Anthropic, and subscription CLI formatting.
+        let tmp = TempDir::new("img-preserve");
+        let ag = test_agent(tmp.0.join(".nib/agents/main"), defaults(), msgs);
+        let req_msgs = ag.request_messages();
+        let oai_body = ag.openai_req_body();
+        let oai_user = oai_body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(oai_user["content"][0], json!({"type": "text", "text": "img"}));
+        assert_eq!(oai_user["content"][1], json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}));
+        let ant_via_req = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &req_msgs, false, false);
+        let ant_last = ant_via_req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(ant_last["content"][2]["type"], "image");
+        assert_eq!(ant_last["content"][2]["source"]["data"], "AAAA");
+        let cli_conv = format_cli_conv(&req_msgs);
+        assert!(cli_conv.contains("[image attached]"), "cli conv missing image marker: {cli_conv}");
     }
 
     #[test]
@@ -8367,7 +8486,8 @@ else:
         assert!(!cl_rows[5]["argv"].as_array().unwrap().contains(&json!("--resume")));
         assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("\"kind\":\"cli_resume_fallback\""));
 
-        // Codex resume: thread_id captured, turn 2 uses `exec resume <sid>` without `--sandbox`.
+        // Codex resume: developer_instructions on turn 1, thread_id captured, turn 2 uses
+        // `exec resume <sid>` without `--sandbox`, and cumulative usage is converted to turn deltas.
         let codex_log = root.join("codex_calls.jsonl");
         let codex_mock = root.join("mock_codex_resume.py");
         fs::write(
@@ -8375,11 +8495,13 @@ else:
             format!(
                 r#"import json, sys
 stdin_s = sys.stdin.read()
+is_resume = len(sys.argv) > 2 and sys.argv[2] == "resume"
 with open({:?}, "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin_s}}) + "\n")
 print(json.dumps({{"type": "thread.started", "thread_id": "cx-tid-1"}}))
 print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "cx ok"}}}}))
-print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "cached_input_tokens": 100, "output_tokens": 6}}}}))
+usage = {{"input_tokens": 250, "cached_input_tokens": 115, "output_tokens": 14}} if is_resume else {{"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 6}}
+print(json.dumps({{"type": "turn.completed", "usage": usage}}))
 "#,
                 codex_log.display(),
             ),
@@ -8388,13 +8510,25 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "ca
         let cx_cmd = [py_s.clone(), codex_mock.to_string_lossy().into_owned()];
         let mut ag_cx = test_agent(dir.clone(), json!({"request_timeout_s": 5, "no_tools": false}), vec![json!({"role": "user", "content": "cx turn 1"})]);
         let (c1, _) = ag_cx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.3-astra", Some(&cx_cmd)).unwrap();
+        assert_eq!(c1["usage"]["prompt_tokens"], 120);
+        assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(c1["usage"]["completion_tokens"], 6);
         ag_cx.msgs.push(c1["choices"][0]["message"].clone());
         ag_cx.msgs.push(json!({"role": "user", "content": "cx delta 2"}));
-        let _ = ag_cx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.3-astra", Some(&cx_cmd)).unwrap();
+        let (c2, _) = ag_cx.call_subscription_cli_with(SubBackend::Codex, "gpt-6.3-astra", Some(&cx_cmd)).unwrap();
+        assert_eq!(c2["usage"]["prompt_tokens"], 130);
+        assert_eq!(c2["usage"]["prompt_tokens_details"]["cached_tokens"], 115);
+        assert_eq!(c2["usage"]["completion_tokens"], 8);
         let cx_rows: Vec<Value> = fs::read_to_string(&codex_log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(cx_rows.len(), 2);
+        let cx_argv0: Vec<&str> = cx_rows[0]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(cx_argv0.contains(&"approval_policy=\"never\""));
+        assert!(cx_argv0.iter().any(|a| a.starts_with("developer_instructions=")));
+        assert!(!cx_rows[0]["stdin"].as_str().unwrap().contains("nib's shell-relay JSON schema"));
+        assert!(cx_rows[0]["stdin"].as_str().unwrap().contains("cx turn 1"));
         let cx_argv1: Vec<&str> = cx_rows[1]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(cx_argv1.starts_with(&["exec", "resume", "cx-tid-1"]));
+        assert!(cx_argv1.contains(&"approval_policy=\"never\""));
         assert!(!cx_argv1.contains(&"--sandbox"));
         assert!(cx_argv1.contains(&"--output-schema"));
         assert!(!cx_rows[1]["stdin"].as_str().unwrap().contains("cx turn 1"));
