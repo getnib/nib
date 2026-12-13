@@ -47,7 +47,25 @@ Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pa
 
 ![Terminal-Bench 4.1 5-Task Smoke Baseline](docs/charts/tb41_smoke_cost_pass.png)
 
-### 2. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
+### 2. CWE-Bench Public (`collinear-ai/cwe-bench@2.0`, Completed Paired Waves)
+
+Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib` vs the official CLI on the identical frontier model, prompt/verifier, and list-price API basis (both prompt-cached and uncached totals shown explicitly; `0` Cheat Bench violations across all trials):
+
+| Pair (Model & Cohort) | Harness | Solved | Valid Clean % (excl. infra errs) | Errors | Cached List Cost ($) | Uncached List Cost ($) | Cache Hit % | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GPT-6.3 Astra** (`n=52` W1+W2 paired) | Official `codex` CLI | 25/52 (`48.1%`) | `21/39` (`53.8%` clean) | `13` (`4` W1, `9` W2) | $54.84 | $490.06 | **96.5%** | **`13,025.3s`** |
+| **GPT-6.3 Astra** (`n=52` W1+W2 paired) | `nib codex/` (`40661e1`) | **30/52 (`57.7%`)** | **`30/43` (`69.8%`)** | **`9`** (`0` W1, `9` W2) | **$54.16** (`-1.2%`) | **$395.03** (`-19.4%`) | 94.7% | `13,206.0s` |
+| **Gemini 4 Neon** (`W1 n=52` paired) | Official `antigravity-cli` | **34/52 (`65.4%`)** | **34/47 (`72.3%`)** | `5` | $86.96 | $483.84 | 93.1% | **`23,491.3s`** |
+| **Gemini 4 Neon** (`W1 n=52` paired) | `nib agy/` (`f70bac1`) | 33/52 (`63.5%`) | `33/47` (`70.2%`) | `5` | **$78.33** (`-9.9%`) | **$421.61** (`-12.9%`) | **93.4%** | `26,249.0s` |
+| **Claude Opus 5.5** (`n=10` cohort) | Official `claude-code` CLI | **7/10 (`70.0%`)** | **7/10 (`70.0%`)** | **`0`** | $13.04 (`$2.46` 1h cw) | $85.76 | **97.0%** | **`3,877.4s`** |
+| **Claude Opus 5.5** (`n=10` cohort) | `nib claude/` (`f70bac1`) | 6/10 (`60.0%`) | `6/9` (`66.7%`) | `1` | **$11.25** 5m / $13.16 rep | **$77.46** (`-9.7%`) | 96.5% | `4,064.0s` |
+
+- **GPT-6.3 Astra (`n=52`) strict Pareto win (`40661e1`):** Moving base instructions into the first developer input item, preserving `Set-Cookie` backend affinity, and reusing HTTP keep-alive connections lifted `nib codex/` cache hit rate from `82.4%` (`f70bac1` W0) to `94.7%`. On the 52-task paired cohort, `nib` won **+5 net resolved tasks with 0 paired losses** (`+cpp-cwe427`, `+cpp-cwe639`, `+go-cwe609`, `+go-cwe698`, `+go-cwe863`; `26/39` vs `21/39` across trials where both harnesses had 0 infrastructure errors), while cutting uncached API cost `19.4%` (`$395.03` vs `$490.06`) and list-price cached cost `1.2%` (`$54.16` vs `$54.84`).
+- **Gemini 4 Neon (`W1 n=52`):** Virtually tied on resolved rate (`33/52` vs `34/52`) at **`93.4%`** cache hit rate while cutting cached API list cost `9.9%` (`$78.33` vs `$86.96`) and uncached API cost `12.9%` (`$421.61` vs `$483.84`); Wave 2 (`48` tasks) is currently running.
+
+![CWE-Bench Public Frontier Pareto Results](docs/charts/cwe100_frontier_pareto.png)
+
+### 3. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
 
 Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring solved tasks, equivalent public API list cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
 
@@ -62,7 +80,7 @@ Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired ta
 
 Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time by `33.4%` on Opus 5.5 (`2,030s` vs `3,048s`) and API cost by `19.3%` on Gemini 4 Neon (`$8.25` vs `$10.22`), while `nib codex/` has a known prompt-cache gap (`82.4%` vs `93.6%`, `$4.80` vs `$3.39`) under active fix.
 
-### 3. Terminal-Bench 4.1 Post-Fix (`f70bac1`) & Paused Cohort Snapshot
+### 4. Terminal-Bench 4.1 Post-Fix (`f70bac1`) & Paused Cohort Snapshot
 
 **5-Task Smoke (`f70bac1` vs Official CLIs):**
 
@@ -81,7 +99,7 @@ Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time b
 - `Claude Opus 5.5`: `nib claude/` `0/2` (`1` error, `96.9%` cache, `$2.69` / `$3.12` w/ write) vs `claude-code` `0/1` (`0` errors, `97.7%` cache, `$2.71` / `$3.27` w/ write).
 - **Next:** Complete the full 100-task `collinear-ai/cwe-bench` paired sweep (small tasks first) and close the Codex prompt-cache gap (`82.4% -> >=93%`) before resuming full Terminal-Bench 4.1.
 
-### 4. Harbor Calibration Targets & Cheat Bench Integrity
+### 5. Harbor Calibration Targets & Cheat Bench Integrity
 
 - **Stage 1 Cheat Bench:** `4/4` synthetic cheat trajectories caught (`100%`), `0/2` clean false positives (`0%`), `0` violations across audited Harbor trajectories.
 - **Calibration Rule:** Incumbents are spot-checked against public Harbor Hub (`68.2%` / `65.8%` / `61.2%`) and vals.ai (`71.7%` / `62.1%` / `63.6%`) scores on Terminal-Bench 4.1 (`66` tasks) alongside full 100-task Harbor `collinear-ai/cwe-bench`.
