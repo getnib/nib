@@ -155,6 +155,21 @@ Each one uses these primitives and files:
 | Crons | ping, bash |
 | Plugins | skills, AGENTS.md, MCP |
 
+## Benchmarks
+
+Same model, swap only the harness. Full methodology, Cheat Bench integrity checks, and raw figures live in [BENCHMARKS.md](BENCHMARKS.md).
+
+- **SWE-bench Verified (`n=60`, Claude Opus 5.5):** `nib` reaches **`91.7%` (`55/60` parity-adjusted; `54/60` raw)** vs Antigravity **`91.7%` (`55/60` adj; `54/60` raw)** and Claude Code **`90.0%` (`54/60` adj; `53/60` raw)** while using **`4.3x` fewer input tokens** than Claude Code (`3.00M` vs `12.86M`), **`3.75x` fewer** than Antigravity (`11.24M`), **`25%` fewer turns** (`386` vs `515`), and faster matched-container wall time (`303s` vs `313s` vs `427s` on 3 shared tasks).
+- **SWE-bench Held-Out (`n=30`, Gemini 4 Neon Medium):** Cross-turn CLI session resumption (`01cb947`) lifted prompt cache hits from **`0.0%` to `89.9%`**, dropped `900s` timeouts from **`13` to `0`**, and stands at **`18/27` (`66.7%` provisional, `3` running)** vs `18/30` (`60.0%`) stateless and `24/30` (`80.0%`) official Antigravity CLI.
+- **Stage 1 Cheat Bench:** `4/4` synthetic cheats caught, `0/2` clean false positives, `0` violations on audited runs.
+
+<p align="center">
+  <img src="docs/charts/swe60_opus_pareto.png" alt="SWE-bench Verified n=60 Opus 5.5 Pareto Comparison" width="100%">
+</p>
+<p align="center">
+  <img src="docs/charts/swe30_gemini_caching.png" alt="SWE-bench Held-Out n=30 Gemini Session Resume Impact" width="90%">
+</p>
+
 ## Difference vs other CLIs
 
 Other coding CLIs hide session telemetry, compaction history, and prompt-cache state inside private runtime memory or display-only terminal bars. You cannot inspect why a run slowed down or cleanly rewrite history mid-flight.
