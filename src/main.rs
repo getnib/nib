@@ -3,8 +3,6 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -220,7 +218,7 @@ You are running in `nib`, a harness with ten primitives and nothing on top. This
 
 ## Primitives
 
-- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash.
+- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash. A `nib` started from a `bash` tool call writes its output to `.nib/agents/<name>/out/nib.log`, so the call returns at once.
 - **Ping**: `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step. A stopped agent wakes and continues from its transcript.
 - **Registry**: `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is `running`, `stopped` (finished its turn or was killed; wakes on ping) or `errored`, with a reason. `jq -c . .nib/agents.jsonl` lists the agents. A `running` line with a dead pid means the agent died; treat it as `errored`.
 - **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit. Read it before you start or stop an agent.
@@ -238,6 +236,7 @@ Concepts are files and conventions. None of them is a command.
 - **Goal**: when a task states a goal, keep it prioritized in your own transcript, for example as the first user message, and restate it when you compact.
 - **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected for you, so check yours when you wake, and ping an agent when it must look now.
 - **Idle is stopped**: exit when your turn is done. You cost nothing while stopped, and a ping wakes you with your transcript intact. Do not wait in a loop.
+- **Crons**: run a script or timer every few minutes that calls `nib -n <name> "tick"` to ping the agent.
 - **Stop**: kill the pid from the registry.
 - **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake.
 - **Fork and rewind**: copy files. `cp transcript.jsonl` keeps a point to return to, and `cp -r` of the agent folder forks it.
@@ -249,61 +248,50 @@ Concepts are files and conventions. None of them is a command.
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
 "#;
 
-const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Reach the goal accurately, efficiently, and completely. Verify your work with real checks before finishing.
+const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Nothing else is decided for you. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}. nib rewrites it after every turn. You may edit it to drop or shorten anything; if it changed, your version is what gets sent next.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next.
 
-After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Other agents and the user can send you messages; they arrive as user messages. `nib --help` lists the commands for starting and messaging other agents. Everything nib stores is under {nibdir}.
+After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
-When the goal is reached, reply without calling a tool. That reply ends the run, so say what was produced and where.";
+When the task is done, reply without calling a tool. That reply ends the run, so say what was produced and where.";
 
 const NO_TOOLS_PROMPT: &str = "You are a helpful assistant. Reply directly in clear plain text. Do not call tools.";
 
-const GOAL_COMPLETE_MARKER: &str = "<!-- GOAL_COMPLETE -->";
-const GOAL_CANCELLED_MARKER: &str = "<!-- GOAL_CANCELLED -->";
+const HELP: &str = r#"nib - a minimal agent loop
 
-const HELP: &str = "nib - a minimal agent loop
+  nib                                          interactive session (in a terminal)
+  nib -i [-n NAME] [-m MODEL] [--fresh]        start the interactive session explicitly
+  nib [-n NAME] [-m MODEL] [--fresh] [--no-tools] <task|@file|->
+                                               run one task and exit when it ends; `-` reads the task from stdin
+  nib -p ...                                   the same, explicitly
+  nib -n <name> "task" &                       start an agent in the background
+  nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
-  nib [-m MODEL] [--fresh]                              start interactive CLI session (in a terminal)
-  nib -i [-n NAME] [-m MODEL] [--fresh] [goal] [k=v..]  start interactive CLI session explicitly
-  nib -p [-m MODEL] [--fresh] [--no-tools] <goal|@file|-> [k=v..]
-                                                        run headless in foreground (reads stdin with '-')
-  nib [-m MODEL] [--fresh] [--no-tools] <goal|@file|-> [k=v..]
-                                                        run an agent named 'main' in the foreground
-  nib run [-n NAME] [-d] [-m MODEL] [--fresh] [--no-tools] <goal|@file> [key=value ...]
-                                                        -d detaches; key=value overrides settings
-  nib goal [-n NAME] [-m MODEL] [--fresh] [--max-tokens N] <status|pause|resume|clear|objective|@file|->
-                                                        run or manage an autonomous multi-pass /goal loop
-  nib setup [--non-interactive] [--local|--global] [MODEL]
-                                                        detect signed-in CLIs & keys and pick default model
-  nib models [--json]                                   list detected subscriptions, providers, and models
-  nib acp                                               run Agent Client Protocol JSON-RPC stdio server
-  nib edit <NAME> <show|@file|-|--cmd CMD|append ROLE TEXT|compact [KEEP]>
-                                                        atomically read or update an agent's transcript
-  nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->      emit a plain-text update via .nib/bin/say
-  nib ls                           agents: status, turn, cost, minutes
-  nib msg <NAME|all> <text>        deliver a message to an agent's inbox
-  nib tail <NAME> [N]              last N events of an agent (default 10)
-  nib stop <NAME>                  stop an agent
-  nib init                         create .nib/ with default settings
-  nib skills                       list skills the agent is told about
+  -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
+  -m, --model MODEL  model ID or subscription prefix: claude/*, agy/*, codex/*
+      --fresh        drop the agent's transcript and meter before it starts
+      --no-tools     omit the bash tool and answer in one turn
+  key=value           override a setting (max_turns=0, api_base=..., ...)
 
-Interactive commands: /help /goal /skills /ls /diff /cost /model /msg /clear /exit · !<sh> · \\ multiline
+A task sent to a running agent is a message: it arrives before the agent's
+next step and the command returns at once. A stopped agent wakes and continues
+from its transcript.
+
+Interactive commands: /help /diff /cost /model /clear /exit · !<sh> · \ multiline
 Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI)
 API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
 DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
-Settings: .nib/config.json (then ~/.config/nib/config.json). Supports
-reasoning_effort, prompt_cache, model_cmd. AGENTS.md next to .nib/ is
-prepended to the goal.
-Skills: .nib/skills/NAME/SKILL.md (then ~/.config/nib/skills/). Only each
-skill's name and description line go into the first message; the agent reads
-the file with its shell when the work matches. skills=off disables this.
-State: .nib/agents/NAME/{transcript.json,events.jsonl,meta.json,inbox/,out/}
-Scaffold: run/msg/ls/tail/stop are editable scripts in .nib/bin/ (nib init
-writes them); edit them to change how agents start, message and stop. The
-agent loop is the kernel, reached as nib _run and called via $NIB_BIN.";
+Settings: .nib/config.json (then ~/.config/nib/config.json).
+Rules: AGENTS.md files load into the system message. Skills are folders with a
+SKILL.md; each one's name and description go into the system message and the
+agent reads the file when the work matches. skills=off disables them.
+State: .nib/agents/NAME/{transcript.jsonl,events.jsonl,meta.json,inbox/,out/}
+Registry: .nib/agents.jsonl, one line per agent: name, pid, parent, task, status.
+Stop an agent with: kill <pid>. Edit a transcript under its lock:
+  flock .nib/agents/NAME/transcript.lock <command>"#;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_API_KEY_ENV: &str = "NIB_API_KEY";
@@ -321,6 +309,10 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
 ];
 
 const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+
+/// The same schema in the strict form `codex exec --output-schema` enforces: every
+/// property is required and allows no others, so the optional ones are nullable.
+const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]}},"required":["name","command","timeout_s","background"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -411,17 +403,20 @@ fn write_atomic(path: &Path, data: &str) {
     }
 }
 
-struct TranscriptLock(fs::File);
+/// An exclusive lock on a file, created if needed and released on drop.
+struct Flock(fs::File);
 
-impl TranscriptLock {
-    fn acquire(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+impl Flock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let f = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(dir.join("transcript.lock"))?;
+            .open(path)?;
         #[cfg(unix)]
         unsafe {
             libc::flock(f.as_raw_fd(), libc::LOCK_EX);
@@ -432,7 +427,7 @@ impl TranscriptLock {
     }
 }
 
-impl Drop for TranscriptLock {
+impl Drop for Flock {
     fn drop(&mut self) {
         #[cfg(unix)]
         unsafe {
@@ -443,42 +438,79 @@ impl Drop for TranscriptLock {
     }
 }
 
-fn validate_transcript_msgs(v: Value) -> Result<Vec<Value>, String> {
-    let arr = v.as_array().ok_or_else(|| "transcript must be a non-empty JSON array".to_string())?;
-    if arr.is_empty() {
-        return Err("transcript array cannot be empty".into());
+const TRANSCRIPT: &str = "transcript.jsonl";
+
+fn transcript_to_jsonl(msgs: &[Value]) -> String {
+    let mut s = String::new();
+    for m in msgs {
+        s.push_str(&serde_json::to_string(m).unwrap_or_default());
+        s.push('\n');
     }
-    for (idx, item) in arr.iter().enumerate() {
-        if item["role"].as_str().is_none_or(|r| r.trim().is_empty()) {
-            return Err(format!("transcript message {idx} is missing a non-empty 'role'"));
+    s
+}
+
+/// Parse the transcript: one JSON message with a role per line. Blank lines are skipped.
+fn parse_transcript(s: &str) -> Result<Vec<Value>, String> {
+    let mut msgs = Vec::new();
+    for (idx, line) in s.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let m: Value = serde_json::from_str(line).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        if m["role"].as_str().is_none_or(|r| r.trim().is_empty()) {
+            return Err(format!("line {}: missing a non-empty 'role'", idx + 1));
+        }
+        msgs.push(m);
+    }
+    if msgs.is_empty() {
+        return Err("no messages".into());
+    }
+    Ok(msgs)
+}
+
+/// Read the transcript file under a lock held by the caller. `Ok(None)` means it
+/// still matches `expected`. A file that does not parse is read once more after
+/// 50 ms, because an editor may be mid-write.
+fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Value>)>, String> {
+    let s = fs::read_to_string(path).unwrap_or_default();
+    if s == expected {
+        return Ok(None);
+    }
+    match parse_transcript(&s) {
+        Ok(msgs) => Ok(Some((s, msgs))),
+        Err(why) => {
+            thread::sleep(Duration::from_millis(50));
+            let s = fs::read_to_string(path).unwrap_or_default();
+            if s == expected {
+                return Ok(None);
+            }
+            parse_transcript(&s).map(|msgs| Some((s, msgs))).map_err(|_| why)
         }
     }
-    Ok(arr.clone())
 }
 
-fn reconcile_transcript(base: &[Value], local: &[Value], mut disk: Vec<Value>) -> Vec<Value> {
-    if local.len() > base.len() {
-        disk.extend(local[base.len()..].iter().cloned());
-    }
-    repair_pairs(&mut disk);
-    disk
-}
-
-fn find_root() -> PathBuf {
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if let Ok(r) = env::var("NIB_ROOT") {
+fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(r) = get_env("NIB_ROOT").filter(|s| !s.trim().is_empty()) {
         return PathBuf::from(r);
     }
-    let mut d = cwd.as_path();
+    if let Some(r) = get_env("AGENTS_ROOT").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(r);
+    }
+    let mut d = cwd;
     loop {
         if d.join(".nib").is_dir() {
             return d.to_path_buf();
         }
         match d.parent() {
             Some(p) => d = p,
-            None => return cwd,
+            None => return cwd.to_path_buf(),
         }
     }
+}
+
+fn find_root() -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_root_with(&cwd, &|k| env::var(k).ok())
 }
 
 fn env_model_cmd(raw: Option<String>) -> Value {
@@ -523,7 +555,6 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "context_window": 200000,
         "max_output_tokens": 16384,
         "max_turns": 200,
-        "goal_max_passes": 20,
         "max_cost_usd": 0.0,
         "max_minutes": 0.0,
         "timeout_s": 120,
@@ -535,6 +566,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
     })
 }
 
+#[cfg(test)]
 fn defaults() -> Value {
     defaults_with(&|k| env::var(k).ok())
 }
@@ -562,9 +594,85 @@ fn merge_config(base: &mut Value, over: &Value, defs: &Value) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomProvider {
+    name: String,
+    base_url: String,
+    api_key_env: String,
+    api_format: String,
+}
+
+fn parse_providers_txt(text: &str) -> Vec<CustomProvider> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let stripped = match raw.find('#') {
+            Some(0) => continue,
+            Some(idx) if raw[..idx].chars().last().is_some_and(char::is_whitespace) => &raw[..idx],
+            _ => raw,
+        };
+        let line = stripped.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<String> = line
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '|'))
+            .filter(|s| !s.is_empty())
+            .flat_map(|tok| {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if !k.is_empty() && (v.starts_with("http://") || v.starts_with("https://")) {
+                        return vec![k.to_string(), v.to_string()];
+                    }
+                }
+                vec![tok.to_string()]
+            })
+            .collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        let name = tokens[0].trim().to_string();
+        let base_url = tokens[1].trim().trim_end_matches('/').to_string();
+        if name.is_empty() || !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            continue;
+        }
+        let api_key_env = tokens
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "-" && !s.eq_ignore_ascii_case("none"))
+            .unwrap_or("")
+            .to_string();
+        let api_format = tokens
+            .get(3)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "openai" | "anthropic"))
+            .unwrap_or_else(|| {
+                if base_url.to_ascii_lowercase().contains("anthropic") {
+                    "anthropic".to_string()
+                } else {
+                    "openai".to_string()
+                }
+            });
+        out.push(CustomProvider {
+            name,
+            base_url,
+            api_key_env,
+            api_format,
+        });
+    }
+    out
+}
+
+fn load_providers_txt(home: Option<&Path>) -> Vec<CustomProvider> {
+    let Some(h) = home else {
+        return Vec::new();
+    };
+    fs::read_to_string(h.join(".agents").join("providers.txt"))
+        .map(|s| parse_providers_txt(&s))
+        .unwrap_or_default()
+}
+
 /// Auto-detect provider endpoint and wire format from standard API key env vars
-/// when explicit NIB_API_BASE / NIB_API_KEY configuration is absent.
-fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
+/// or `~/.agents/providers.txt` when explicit NIB_API_BASE / NIB_API_KEY configuration is absent.
+fn resolve_provider_with(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool, custom: &[CustomProvider]) {
     let base = cfg["api_base"].as_str().unwrap_or("");
     let key_env = cfg["api_key_env"].as_str().unwrap_or("");
     let model = cfg["model"].as_str().unwrap_or("").to_string();
@@ -577,15 +685,30 @@ fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
         && !has_env(DEFAULT_API_KEY_ENV)
     {
         let mut matched = false;
-        if let Some(hint) = provider_hint_env(&model) {
-            if has_env(hint) {
-                if let Some((env_name, provider_base, fmt)) = PROVIDER_ENVS.iter().find(|(e, _, _)| *e == hint) {
-                    cfg["api_base"] = json!(provider_base);
-                    cfg["api_key_env"] = json!(env_name);
-                    if cfg["api_format"].as_str().unwrap_or("").is_empty() {
-                        cfg["api_format"] = json!(fmt);
+        let model_prefix = model.split_once('/').map(|(p, _)| p);
+        if let Some(p) = custom.iter().find(|p| {
+            let matches_model = model_prefix.is_some_and(|pref| pref.eq_ignore_ascii_case(&p.name))
+                || model.eq_ignore_ascii_case(&p.name);
+            matches_model && (p.api_key_env.is_empty() || has_env(&p.api_key_env))
+        }) {
+            cfg["api_base"] = json!(p.base_url);
+            cfg["api_key_env"] = json!(p.api_key_env);
+            if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                cfg["api_format"] = json!(p.api_format);
+            }
+            matched = true;
+        }
+        if !matched {
+            if let Some(hint) = provider_hint_env(&model) {
+                if has_env(hint) {
+                    if let Some((env_name, provider_base, fmt)) = PROVIDER_ENVS.iter().find(|(e, _, _)| *e == hint) {
+                        cfg["api_base"] = json!(provider_base);
+                        cfg["api_key_env"] = json!(env_name);
+                        if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                            cfg["api_format"] = json!(fmt);
+                        }
+                        matched = true;
                     }
-                    matched = true;
                 }
             }
         }
@@ -597,7 +720,17 @@ fn resolve_provider(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool) {
                     if cfg["api_format"].as_str().unwrap_or("").is_empty() {
                         cfg["api_format"] = json!(fmt);
                     }
+                    matched = true;
                     break;
+                }
+            }
+        }
+        if !matched {
+            if let Some(p) = custom.iter().find(|p| !p.api_key_env.is_empty() && has_env(&p.api_key_env)) {
+                cfg["api_base"] = json!(p.base_url);
+                cfg["api_key_env"] = json!(p.api_key_env);
+                if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                    cfg["api_format"] = json!(p.api_format);
                 }
             }
         }
@@ -643,7 +776,8 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
     }
-    resolve_provider(&mut c, &|k| get_env(k).is_some_and(|v| !v.is_empty()));
+    let custom_providers = load_providers_txt(home);
+    resolve_provider_with(&mut c, &|k| get_env(k).is_some_and(|v| !v.is_empty()), &custom_providers);
     c
 }
 
@@ -654,32 +788,6 @@ fn home_dir() -> Option<PathBuf> {
 fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
     let home = home_dir();
     load_config_env(root, home.as_deref(), overrides, &|k| env::var(k).ok().filter(|v| !v.is_empty()))
-}
-
-/// Shrink old tool outputs once the context passes 75% of the window. The transcript keeps the
-/// goal, every command and the last `keep` messages in full; only stale outputs are cut.
-fn elide_old(msgs: &mut [Value], keep: usize) -> usize {
-    let end = msgs.len().saturating_sub(keep);
-    let mut n = 0;
-    for m in msgs.iter_mut().take(end).skip(2) {
-        if m["role"].as_str() == Some("assistant") {
-            if let Some(obj) = m.as_object_mut() {
-                obj.remove("reasoning_content");
-                obj.remove("reasoning");
-                obj.remove("reasoning_details");
-            }
-            continue;
-        }
-        if m["role"].as_str() != Some("tool") {
-            continue;
-        }
-        let c = m["content"].as_str().unwrap_or("");
-        if c.len() > 600 {
-            m["content"] = json!(format!("{}\n[older output cut to save context; rerun the command if you need it]", truncate(c, 300)));
-            n += 1;
-        }
-    }
-    n
 }
 
 fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Option<Duration> {
@@ -910,11 +1018,6 @@ fn reasoning_history_policy(cfg: &Value) -> (bool, bool) {
     }
 }
 
-/// Strip provider-specific fields and ensure tool call IDs are valid across all model APIs.
-fn canonicalize_transcript_msgs(msgs: &mut Vec<Value>) {
-    canonicalize_transcript_msgs_with(msgs, false);
-}
-
 /// Normalize transcript messages and optionally retain assistant `reasoning_content` for interleaved-reasoning models.
 fn canonicalize_transcript_msgs_with(msgs: &mut Vec<Value>, keep_reasoning: bool) {
     let mut id_map: HashMap<String, String> = HashMap::new();
@@ -992,57 +1095,26 @@ fn canonicalize_transcript_msgs_with(msgs: &mut Vec<Value>, keep_reasoning: bool
     *msgs = out;
 }
 
-fn detect_copied_parent_chat(msgs: &[Value], self_name: &str) -> Option<String> {
-    for msg in msgs.iter().take(2) {
-        let Some(txt) = msg["content"].as_str() else { continue };
-        for marker in ["/.nib/agents/", "\\.nib\\agents\\", "/.nib\\agents\\", "\\.nib/agents\\", "\\.nib/agents/", "\\.nib\\agents/"] {
-            if let Some(pos) = txt.find(marker) {
-                let rest = &txt[pos + marker.len()..];
-                let src: String = rest.chars().take_while(|c| *c != '/' && *c != '\\' && !c.is_whitespace()).collect();
-                if !src.is_empty() && src != self_name {
-                    return Some(src);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn rewrite_copied_agent_context(msgs: &mut [Value], from_name: &str, to_name: &str, to_tpath: &Path) {
-    if from_name == to_name {
-        return;
-    }
-    let to_tpath_s = to_tpath.to_string_lossy().into_owned();
-    for msg in msgs.iter_mut().take(2) {
-        let Some(txt) = msg["content"].as_str() else { continue };
-        let mut updated = txt.to_string();
-        for needle in [
-            format!(".nib/agents/{from_name}/transcript.json"),
-            format!(".nib\\agents\\{from_name}\\transcript.json"),
-            format!(".nib/agents\\{from_name}\\transcript.json"),
-            format!(".nib\\agents/{from_name}\\transcript.json"),
-            format!(".nib\\agents/{from_name}/transcript.json"),
-            format!(".nib/agents/{from_name}\\transcript.json"),
-        ] {
-            if let Some(idx) = updated.find(&needle) {
-                let end = idx + needle.len();
-                let start = updated[..idx]
-                    .rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"')
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                updated.replace_range(start..end, &to_tpath_s);
-            }
-        }
-        updated = updated.replace(
-            &format!("You are agent \"{from_name}\"."),
-            &format!("You are agent \"{to_name}\"."),
-        );
-        msg["content"] = json!(updated);
-    }
+/// Short reason for a failed model call, as the meter and registry record it.
+fn failure_reason(err: &str) -> &'static str {
+    const MARKERS: [&str; 9] = [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context limit",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input length and",
+        "exceeds the model",
+    ];
+    let e = err.to_ascii_lowercase();
+    if MARKERS.iter().any(|m| e.contains(m)) { "context_overflow" } else { "model_error" }
 }
 
 /// Make every tool result follow the assistant call that asked for it, and every call have a result.
 /// An interrupted run can leave either side alone, and providers then reject the whole history.
+/// Drop tool results that have no call and close calls that have no result.
 fn repair_pairs(msgs: &mut Vec<Value>) {
     let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
     let mut open: Vec<String> = vec![];
@@ -1943,10 +2015,22 @@ impl AcpSink {
 }
 
 struct Agent {
+    /// This agent's folder, `.nib/agents/<name>`.
     dir: PathBuf,
+    /// Where AGENTS.md files, skills and `.nib` are read.
+    root: PathBuf,
+    /// The directory where nib was launched (for scoped subdir AGENTS.md).
+    cwd: PathBuf,
+    name: String,
+    /// This root's `.nib/agents.jsonl`; empty for an agent that saves nothing.
+    registry: PathBuf,
     cfg: Value,
+    /// The conversation: the messages last read from the file, then those added since.
     msgs: Vec<Value>,
-    last_written: String,
+    /// The transcript file as nib last read or wrote it.
+    disk: String,
+    /// The tail of `msgs` that is not on disk yet.
+    pending: Vec<Value>,
     turn: u64,
     tok_in: u64,
     tok_out: u64,
@@ -1954,7 +2038,14 @@ struct Agent {
     empties: u64,
     ctx: u64,
     cost: f64,
-    parent_chat: Option<String>,
+    /// The agent that started this one (`NIB_AGENT`); none when a person did.
+    parent: Option<String>,
+    /// The first task this agent was given.
+    task: String,
+    /// When the agent was first started. It carries over when a ping wakes it.
+    started_ms: u64,
+    /// The error behind the last `errored` status, as the meter records it.
+    last_error: String,
     by_model: BTreeMap<String, ModelStats>,
     model_switches: Vec<Value>,
     start: Instant,
@@ -1991,37 +2082,66 @@ impl Agent {
         }
     }
 
-    fn save(&mut self, status: &str) {
-        if self.ephemeral {
-            return;
+    /// Add a message. It reaches the file at the next `save`.
+    fn push_msg(&mut self, m: Value) {
+        self.pending.push(m.clone());
+        self.msgs.push(m);
+    }
+
+    fn pop_msg(&mut self) {
+        if self.pending.pop().is_some() {
+            self.msgs.pop();
         }
-        let tpath = self.dir.join("transcript.json");
-        let _lock = TranscriptLock::acquire(&self.dir).ok();
-        if !self.last_written.is_empty() {
-            if let Ok(disk_s) = fs::read_to_string(&tpath) {
-                if disk_s != self.last_written {
-                    match serde_json::from_str::<Value>(&disk_s).ok().and_then(|v| validate_transcript_msgs(v).ok()) {
-                        Some(validated) => {
-                            let base: Vec<Value> = serde_json::from_str(&self.last_written).unwrap_or_default();
-                            let before = self.msgs.len();
-                            let reconciled = reconcile_transcript(&base, &self.msgs, validated);
-                            self.event(
-                                "transcript_edited",
-                                json!({"before": before, "after": reconciled.len(), "reconciled": true}),
-                            );
-                            self.msgs = reconciled;
-                        }
-                        None => {
-                            self.event("transcript_edit_rejected", json!({}));
-                        }
-                    }
-                }
+    }
+
+    /// Said when the transcript file does not parse. `save` has already recorded
+    /// the agent as `errored`.
+    fn stop_bad_transcript(&self) -> i32 {
+        eprintln!("nib: transcript.jsonl does not parse, so this agent stopped. Fix the file and ping it again. nib's own view is in transcript.nib.jsonl");
+        1
+    }
+
+    /// Under the lock: read the transcript file again, adopt an edit made by
+    /// someone else, then append the messages added since the last sync. An
+    /// edit is adopted only when every line parses; otherwise nib leaves the
+    /// file alone and keeps its own view as `transcript.nib.jsonl`.
+    fn sync_transcript(&mut self) -> bool {
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let tpath = self.dir.join(TRANSCRIPT);
+        let base = self.msgs.len() - self.pending.len();
+        let readable = match read_transcript(&tpath, &self.disk) {
+            Ok(None) => true,
+            Ok(Some((raw, disk))) => {
+                self.event("transcript_edited", json!({"before": base, "after": disk.len()}));
+                self.msgs.splice(..base, disk);
+                self.disk = raw;
+                true
             }
+            Err(why) => {
+                self.event("transcript_edit_rejected", json!({"error": why}));
+                let own = transcript_to_jsonl(&self.msgs);
+                write_atomic(&self.dir.join("transcript.nib.jsonl"), &own);
+                false
+            }
+        };
+        if readable && !self.pending.is_empty() {
+            self.disk = transcript_to_jsonl(&self.msgs);
+            write_atomic(&tpath, &self.disk);
+            self.pending.clear();
         }
-        let s = serde_json::to_string_pretty(&self.msgs).unwrap_or_default();
-        write_atomic(&tpath, &s);
-        self.last_written = s;
-        drop(_lock);
+        readable
+    }
+
+    /// Bring the transcript file up to date, then write the meter and the
+    /// registry line. Returns false when the file does not parse: the agent is
+    /// recorded as `errored` with the reason `invalid_transcript` and the
+    /// caller stops it.
+    fn save(&mut self, status: &str, reason: Option<&str>) -> bool {
+        if self.ephemeral {
+            return true;
+        }
+        let readable = self.sync_transcript();
+        let (status, reason) = if readable { (status, reason) } else { ("errored", Some("invalid_transcript")) };
         let by_model_json: serde_json::Map<String, Value> = self
             .by_model
             .iter()
@@ -2039,65 +2159,32 @@ impl Agent {
             })
             .collect();
         let mut meta = json!({
-            "status": status, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
-            "tok_cached": self.tok_cached, "ctx": self.ctx, "cost_usd": self.cost,
-            "elapsed_s": self.start.elapsed().as_secs(), "model": self.cfg["model"],
-            "pid": process::id(), "updated_ms": now_ms() as u64,
+            "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
+            "tok_cached": self.tok_cached, "ctx": self.ctx, "context_window": self.cfg["context_window"],
+            "cost_usd": self.cost, "elapsed_s": self.start.elapsed().as_secs(), "model": self.cfg["model"],
+            "pid": process::id(), "parent": self.parent.as_deref(), "started": self.started_ms,
+            "updated_ms": now_ms() as u64,
             "by_model": Value::Object(by_model_json)
         });
-        if let Some(ref p) = self.parent_chat {
-            meta["parent_chat"] = json!(p);
-        }
         if !self.model_switches.is_empty() {
             meta["model_switches"] = json!(self.model_switches);
         }
+        if !self.last_error.is_empty() {
+            meta["error"] = json!(self.last_error);
+        }
         write_atomic(&self.dir.join("meta.json"), &meta.to_string());
-    }
-
-    // Adopt the transcript if something other than nib changed it.
-    fn reload_if_edited(&mut self) -> Option<Value> {
-        if self.ephemeral {
-            return None;
+        if !self.registry.as_os_str().is_empty() {
+            let name = self.name.as_str();
+            registry_set(
+                &self.registry,
+                &json!({
+                    "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
+                    "task": truncate(&self.task, 200), "status": status, "reason": reason,
+                    "started": self.started_ms, "meter": format!(".nib/agents/{name}/meta.json")
+                }),
+            );
         }
-        let _lock = TranscriptLock::acquire(&self.dir).ok();
-        let Ok(s) = fs::read_to_string(self.dir.join("transcript.json")) else { return None };
-        if s == self.last_written {
-            return None;
-        }
-        match serde_json::from_str::<Value>(&s).ok().and_then(|v| validate_transcript_msgs(v).ok()) {
-            Some(v) => {
-                self.event("transcript_edited", json!({"before": self.msgs.len(), "after": v.len()}));
-                self.msgs = v;
-                self.last_written = s;
-                None
-            }
-            None => {
-                self.event("transcript_edit_rejected", json!({}));
-                Some(json!({"role": "user", "content": "[nib] Your edit of the transcript was not a valid JSON list of messages and was ignored."}))
-            }
-        }
-    }
-
-    // Only the owning loop appends to its transcript; senders drop files here.
-    fn drain_inbox(&mut self) {
-        let inbox = self.dir.join("inbox");
-        let Ok(rd) = fs::read_dir(&inbox) else { return };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "msg").unwrap_or(false))
-            .collect();
-        files.sort();
-        let done = inbox.join("delivered");
-        for f in files {
-            let Ok(text) = fs::read_to_string(&f) else { continue };
-            let _ = fs::create_dir_all(&done);
-            if fs::rename(&f, done.join(f.file_name().unwrap())).is_err() {
-                continue;
-            }
-            self.event("message", json!({"text": text}));
-            self.msgs.push(json!({"role": "user", "content": text}));
-        }
+        readable
     }
 
     fn cancelled(&self) -> bool {
@@ -2282,10 +2369,62 @@ impl Agent {
         res
     }
 
+    /// The system message for the next model call. It is built every time from
+    /// the prompt, the AGENTS.md files and the skills, so an edit to any of
+    /// them takes effect at the next step. It is not stored in the transcript.
+    fn system_message(&self) -> String {
+        if self.cfg["no_tools"].as_bool() == Some(true) {
+            return NO_TOOLS_PROMPT.to_string();
+        }
+        let custom = fs::read_to_string(self.root.join(".nib/prompt.md")).ok();
+        let default_t = self.cfg["timeout_s"].as_u64().unwrap_or(120);
+        let max_t = self.cfg["max_timeout_s"].as_u64().unwrap_or(3600);
+        let prompt = custom
+            .as_deref()
+            .unwrap_or(PROMPT)
+            .replace("{transcript}", &self.dir.join(TRANSCRIPT).to_string_lossy())
+            .replace("{nibdir}", &self.root.join(".nib").to_string_lossy())
+            .replace("{timeout_s}", &default_t.to_string())
+            .replace("{max_timeout_s}", &max_t.to_string());
+        let mut parts = vec![prompt];
+        let rules_cwd = self.work_dir.as_deref().unwrap_or(&self.cwd);
+        let rules = agents_md_block_with(&self.root, rules_cwd, &self.dir, home_dir().as_deref(), agents_depth_from_env());
+        if !rules.is_empty() {
+            parts.push(rules);
+        }
+        if self.cfg["skills"].as_str() != Some("off") {
+            let sb = skills_block(&find_skills_with(&self.root, home_dir().as_deref(), &self.cfg["skills"]));
+            if !sb.is_empty() {
+                parts.push(sb);
+            }
+        }
+        // With a custom shell the commands run somewhere else, so the host path would mislead.
+        let who = if self.cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
+            format!("You are agent \"{}\". Working directory: {}", self.name, self.root.display())
+        } else {
+            format!("You are agent \"{}\".", self.name)
+        };
+        parts.push(who);
+        parts.join("\n\n")
+    }
+
+    /// What goes to the model: the system message, then the conversation in
+    /// the shape this provider takes. The transcript itself is not changed.
+    fn request_messages(&self) -> Vec<Value> {
+        let cur_model = self.cfg["model"].as_str().unwrap_or("");
+        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
+        let is_sub = parse_subscription_model(cur_model).is_some();
+        let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
+        let mut msgs = self.msgs.clone();
+        canonicalize_transcript_msgs_with(&mut msgs, !is_anthropic && !is_sub && want_reasoning);
+        msgs.insert(0, json!({"role": "system", "content": self.system_message()}));
+        msgs
+    }
+
     fn openai_req_body(&self) -> Value {
+        let msgs = self.request_messages();
         let (send_reasoning, fill_empty) = reasoning_history_policy(&self.cfg);
-        let messages: Vec<Value> = self
-            .msgs
+        let messages: Vec<Value> = msgs
             .iter()
             .map(|m| {
                 if m["role"].as_str() != Some("assistant") {
@@ -2463,7 +2602,8 @@ impl Agent {
         let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
         let effort = self.cfg["reasoning_effort"].as_str().unwrap_or("").trim().to_string();
         let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
-        let (sys_prompt, conv_prompt) = format_cli_messages(&self.msgs, no_tools);
+        let msgs = self.request_messages();
+        let (sys_prompt, conv_prompt) = format_cli_messages(&msgs, no_tools);
         let schema_path = if matches!(backend, SubBackend::Codex | SubBackend::Agy) && !no_tools {
             if self.ephemeral {
                 Some(env::temp_dir().join(format!("nib-cli-schema-{}-{}.json", process::id(), now_ms())))
@@ -2493,7 +2633,8 @@ impl Agent {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(p, BASH_TOOL_SCHEMA_JSON).map_err(|e| format!("write schema file: {e}"))?;
+            let schema = if backend == SubBackend::Codex { CODEX_BASH_TOOL_SCHEMA_JSON } else { BASH_TOOL_SCHEMA_JSON };
+            fs::write(p, schema).map_err(|e| format!("write schema file: {e}"))?;
             TempSchemaCleanup(self.ephemeral.then(|| p.clone()))
         } else {
             TempSchemaCleanup(None)
@@ -2712,7 +2853,6 @@ impl Agent {
         if from.is_empty() || from == to {
             return;
         }
-        canonicalize_transcript_msgs(&mut self.msgs);
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -2729,18 +2869,6 @@ impl Agent {
     }
 
     fn call_model(&mut self) -> Result<(Value, bool), String> {
-        let cur_model = self.cfg["model"].as_str().unwrap_or("");
-        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
-        let is_sub = parse_subscription_model(cur_model).is_some();
-        let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
-        canonicalize_transcript_msgs_with(&mut self.msgs, !is_anthropic && !is_sub && want_reasoning);
-        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
-        if win > 0 && self.ctx * 4 > win * 3 {
-            let n = elide_old(&mut self.msgs, 12);
-            if n > 0 {
-                self.event("elided", json!({"outputs": n, "ctx": self.ctx}));
-            }
-        }
         struct ThinkingIndicator {
             active: std::cell::Cell<bool>,
             reasoning_chars: std::cell::Cell<usize>,
@@ -2859,7 +2987,8 @@ impl Agent {
                 let max_tok = self.cfg["max_output_tokens"].as_u64().unwrap_or(16384);
                 let cache = self.cfg["prompt_cache"].as_bool().unwrap_or(true);
                 let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
-                openai_to_anthropic_req(model, max_tok, &self.msgs, cache, no_tools)
+                let msgs = self.request_messages();
+                openai_to_anthropic_req(model, max_tok, &msgs, cache, no_tools)
             } else {
                 self.openai_req_body()
             };
@@ -2988,9 +3117,8 @@ impl Agent {
         if !(self.interactive || self.use_global_cancel) || !self.cancelled() {
             return false;
         }
-        repair_pairs(&mut self.msgs);
         self.event("interrupted", json!({}));
-        self.save("idle");
+        self.save("stopped", None);
         clear_cancelled();
         self.cancel.store(false, Ordering::SeqCst);
         if self.acp_sink.is_some() {
@@ -3011,25 +3139,25 @@ impl Agent {
     }
 
     fn run(&mut self) -> i32 {
+        // Every limit counts from the start or the ping that woke this run. The meter keeps the agent's totals.
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let start_turn = self.turn;
+        let (start_turn, start_cost) = (self.turn, self.cost);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
-        self.save("running");
         loop {
             if self.handle_interrupt() {
                 return 130;
             }
-            if let Some(w) = self.reload_if_edited() {
-                self.msgs.push(w);
+            // The file is read again before every step, so an edit or a ping takes effect now.
+            if !self.save("running", None) {
+                return self.stop_bad_transcript();
             }
-            self.drain_inbox();
             let over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
                 Some("step_turns")
-            } else if max_turns > 0 && self.turn >= max_turns {
+            } else if max_turns > 0 && self.turn.saturating_sub(start_turn) >= max_turns {
                 Some("max_turns")
-            } else if max_cost > 0.0 && self.cost >= max_cost {
+            } else if max_cost > 0.0 && self.cost - start_cost >= max_cost {
                 Some("max_cost_usd")
             } else if max_min > 0.0 && self.start.elapsed().as_secs_f64() / 60.0 >= max_min {
                 Some("max_minutes")
@@ -3039,11 +3167,11 @@ impl Agent {
             if let Some(why) = over {
                 self.event("stop", json!({"reason": why}));
                 if why == "step_turns" {
-                    self.save("idle");
+                    self.save("stopped", Some(why));
                     eprintln!("nib: paused at {why} {}", self.meter());
                     return 0;
                 }
-                self.save(if self.interactive { "idle" } else { "limit" });
+                self.save("stopped", Some(why));
                 eprintln!("nib: stopped at {why} {}", self.meter());
                 return 2;
             }
@@ -3054,9 +3182,14 @@ impl Agent {
                     if self.handle_interrupt() {
                         return 130;
                     }
-                    self.event("stop", json!({"reason": "model_error", "error": e}));
-                    self.save(if self.interactive { "idle" } else { "error" });
-                    eprintln!("nib: model call failed: {e}");
+                    let reason = failure_reason(&e);
+                    self.last_error = truncate(&e, 500).to_string();
+                    self.event("stop", json!({"reason": reason, "error": self.last_error}));
+                    // An overflow stops the agent in both modes. Any other failure leaves an
+                    // open session as `stopped`, so the next message can simply continue it.
+                    let status = if self.interactive && reason != "context_overflow" { "stopped" } else { "errored" };
+                    self.save(status, Some(reason));
+                    eprintln!("nib: model call failed: {}", self.last_error);
                     return 1;
                 }
             };
@@ -3109,11 +3242,11 @@ impl Agent {
                 am["tool_calls"] = json!(calls);
             }
             let am_saved = am.clone();
-            self.msgs.push(am);
+            self.push_msg(am);
             self.event("assistant", json!({"model": cur_model, "content": content, "calls": calls.len(), "in": pi, "cached": pc, "out": po, "cost_usd": turn_cost}));
             if calls.is_empty() && textual {
-                self.msgs.push(json!({"role": "user", "content":
-                    "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the goal is reached."}));
+                self.push_msg(json!({"role": "user", "content":
+                    "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the task is done."}));
                 continue;
             }
             // A reply cut off at the output-token limit is NOT a finished answer: the model ran
@@ -3121,15 +3254,15 @@ impl Agent {
             // the whole budget, leaving no content or tool call). Keep going instead of ending.
             if calls.is_empty() && finish == "length" {
                 self.event("truncated", json!({"finish_reason": finish}));
-                self.msgs.push(json!({"role": "user", "content":
-                    "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the goal is reached."}));
+                self.push_msg(json!({"role": "user", "content":
+                    "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the task is done."}));
                 continue;
             }
             // An empty reply (no text, no tool call) is a provider hiccup, not an answer.
             if calls.is_empty() && content.trim().is_empty() && self.empties < 6 {
                 self.empties += 1;
                 self.event("empty_reply", json!({"n": self.empties}));
-                self.msgs.pop();
+                self.pop_msg();
                 let cancel_flag = self.cancel.clone();
                 let use_global = self.use_global_cancel;
                 let _ = sleep_interruptible(Duration::from_millis(10 * self.empties * self.retry_base_ms), &|| {
@@ -3147,20 +3280,20 @@ impl Agent {
                             "content": {"type": "text", "text": content}
                         }));
                     }
-                    self.save("idle");
                 } else if self.interactive {
                     if !streamed && !content.trim().is_empty() {
                         println!("{content}");
                     }
-                    self.save("idle");
                 } else {
-                    self.save("done");
                     println!("{content}");
                     eprintln!("nib: done {}", self.meter());
                 }
+                self.save("stopped", None);
                 return 0;
             }
-            self.save("running");
+            if !self.save("running", None) {
+                return self.stop_bad_transcript();
+            }
             let n = calls.len();
             let mut results = Vec::with_capacity(n);
             let mut pending_images: Vec<(String, String)> = Vec::new();
@@ -3232,15 +3365,18 @@ impl Agent {
                     break;
                 }
             }
-            let edit_warn = self.reload_if_edited();
-            let has_inflight_call = self.msgs.last().and_then(|m| m["tool_calls"].as_array()).is_some_and(|tcs| {
+            // An edit made while the tools ran comes first; the results go after it.
+            if !self.save("running", None) {
+                return self.stop_bad_transcript();
+            }
+            let inflight = self.msgs.last().and_then(|m| m["tool_calls"].as_array()).is_some_and(|tcs| {
                 calls.iter().all(|c| tcs.iter().any(|tc| tc["id"] == c["id"]))
             });
-            if !has_inflight_call {
-                self.msgs.push(am_saved);
+            if !inflight {
+                self.push_msg(am_saved);
             }
             for (id, out) in results {
-                self.msgs.push(json!({"role": "tool", "tool_call_id": id, "content": out}));
+                self.push_msg(json!({"role": "tool", "tool_call_id": id, "content": out}));
             }
             if !pending_images.is_empty() {
                 // tool messages carry text only, so images ride in a user message right after them
@@ -3248,10 +3384,7 @@ impl Agent {
                 for (mime, b64) in pending_images {
                     parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}));
                 }
-                self.msgs.push(json!({"role": "user", "content": parts}));
-            }
-            if let Some(w) = edit_warn {
-                self.msgs.push(w);
+                self.push_msg(json!({"role": "user", "content": parts}));
             }
             if self.handle_interrupt() {
                 return 130;
@@ -3259,7 +3392,6 @@ impl Agent {
             if !self.quiet && !self.interactive {
                 eprintln!("{}", self.meter());
             }
-            self.save("running");
         }
     }
 }
@@ -3286,153 +3418,164 @@ fn read_meta(dir: &Path) -> Value {
     fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
-fn agent_names(root: &Path) -> Vec<String> {
-    let mut v: Vec<String> = fs::read_dir(agents_dir(root))
-        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    v.sort();
-    v
+/// The reader's rule for one registry line: `running` with a dead pid is `errored`.
+fn registry_fix(entry: &mut Value) {
+    if entry["status"] == "running" && !alive(entry["pid"].as_i64().unwrap_or(0)) {
+        entry["status"] = json!("errored");
+        entry["reason"] = json!("died");
+    }
 }
 
-// The scaffold: the multi-agent layer lives as editable scripts in .nib/bin/,
-// so an agent can read and rewrite how it starts, messages and stops peers.
-// The irreducible agent loop stays in the binary, reached as `nib _run` etc.;
-// scripts call it through $NIB_BIN. A script is only a default: edit freely.
-const SCAFFOLD: &[(&str, &str)] = &[
-    (
-        "run",
-        "#!/bin/sh\n# nib scaffold: start an agent; -d detaches, -n NAME names it.\n# The agent loop is the kernel: \"$NIB_BIN\" _run. Edit this to change how\n# peers are spawned (resources, wrappers, bookkeeping) without touching it.\nexec \"$NIB_BIN\" _run \"$@\"\n",
-    ),
-    (
-        "msg",
-        "#!/bin/sh\n# nib scaffold: deliver a message to an agent's inbox by atomic rename.\n# usage: msg <NAME|all> <text...>   Edit to change routing or framing.\nset -e\nto=$1; shift\nfrom=${NIB_AGENT:-user}\ntext=\"[message from $from] $*\"\ndeliver() {\n  d=\"$NIB_ROOT/.nib/agents/$1/inbox\"\n  [ -d \"$d\" ] || { echo \"nib: no agent $1\" >&2; return; }\n  stem=\"$(date +%s%N)-$$\"\n  printf '%s' \"$text\" > \"$d/$stem.tmp\" && mv \"$d/$stem.tmp\" \"$d/$stem.msg\" && echo \"sent to $1\"\n}\nif [ \"$to\" = all ]; then\n  for a in \"$NIB_ROOT\"/.nib/agents/*/; do\n    n=$(basename \"$a\"); [ \"$n\" = \"$from\" ] || deliver \"$n\"\n  done\nelse\n  deliver \"$to\"\nfi\n",
-    ),
-    (
-        "tail",
-        "#!/bin/sh\n# nib scaffold: last N events of an agent (default 10). Edit freely.\nn=${2:-10}\ntail -n \"$n\" \"$NIB_ROOT/.nib/agents/$1/events.jsonl\"\n",
-    ),
-    (
-        "ls",
-        "#!/bin/sh\n# nib scaffold: list agents. Delegates formatting to the kernel; edit to\n# change columns or add your own status rollup.\nexec \"$NIB_BIN\" _ls \"$@\"\n",
-    ),
-    (
-        "stop",
-        "#!/bin/sh\n# nib scaffold: stop an agent. Kernel handles pid + status; edit to add\n# draining or a graceful handoff before the kill.\nexec \"$NIB_BIN\" _stop \"$@\"\n",
-    ),
-    (
-        "edit",
-        "#!/bin/sh\n# nib scaffold: atomically inspect or edit an agent's transcript under lock.\nexec \"$NIB_BIN\" _edit \"$@\"\n",
-    ),
-    (
-        "say",
-        r##"#!/bin/sh
-# nib scaffold: single-reply non-agentic plain-text writer (no bash tool exposed).
-# Usage: nib say [-m MODEL] [-f CTX_FILE ...] [-o OUT_FILE] [--append|--no-append] [-q] <prompt|->
-set -eu
-model=""
-out=""
-append=1
-quiet=0
-ctx_files=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -m|--model)
-      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
-      model="$2"; shift 2 ;;
-    -f|--file)
-      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
-      ctx_files="${ctx_files}${ctx_files:+
-}$2"; shift 2 ;;
-    -o|--out)
-      [ "$#" -ge 2 ] || { echo "usage: nib say [-m MODEL] [-f FILE] [-o OUT] <prompt|->" >&2; exit 2; }
-      out="$2"; shift 2 ;;
-    --append) append=1; shift ;;
-    --no-append) append=0; shift ;;
-    -q|--quiet) quiet=1; shift ;;
-    --) shift; break ;;
-    -h|--help)
-      echo "usage: nib say [-m MODEL] [-f FILE ...] [-o OUT_FILE] [--append|--no-append] [-q] <prompt|->"
-      exit 0 ;;
-    *) break ;;
-  esac
-done
+/// The registry line for `name`, or none when the agent is not registered.
+fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
+    let text = fs::read_to_string(registry).ok()?;
+    text.lines().find_map(|l| {
+        let mut v = serde_json::from_str::<Value>(l).ok()?;
+        (v["name"].as_str() == Some(name)).then(|| {
+            registry_fix(&mut v);
+            v
+        })
+    })
+}
 
-prompt="$*"
-if [ "$prompt" = "-" ] || { [ -z "$prompt" ] && [ ! -t 0 ]; }; then
-  prompt="$(cat)"
-fi
-if [ -z "$prompt" ]; then
-  echo "usage: nib say [-m MODEL] [-f FILE ...] [-o OUT_FILE] <prompt|->" >&2
-  exit 2
-fi
+/// Write `entry` into `.nib/agents.jsonl` under `agents.lock`: it replaces the
+/// line with the same name, or is appended. The same pass marks every other
+/// `running` line whose process is gone as `errored`. A line nib cannot parse is kept.
+fn registry_set(registry: &Path, entry: &Value) {
+    let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
+    let lines: Vec<String> = fs::read_to_string(registry).map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()).unwrap_or_default();
+    let name = entry["name"].as_str().unwrap_or("");
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    let mut replaced = false;
+    for line in lines {
+        match serde_json::from_str::<Value>(&line) {
+            Ok(mut v) => {
+                registry_fix(&mut v);
+                if v["name"].as_str() == Some(name) && !replaced {
+                    out.push(entry.to_string());
+                    replaced = true;
+                } else {
+                    out.push(v.to_string());
+                }
+            }
+            Err(_) => out.push(line),
+        }
+    }
+    if !replaced {
+        out.push(entry.to_string());
+    }
+    write_atomic(registry, &format!("{}\n", out.join("\n")));
+}
 
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
-printf '%s\n' "$prompt" > "$tmp"
-if [ -n "$ctx_files" ]; then
-  printf '%s\n' "$ctx_files" | while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    printf '\n<context file="%s">\n' "$f" >> "$tmp"
-    cat "$f" >> "$tmp"
-    printf '\n</context>\n' >> "$tmp"
-  done
-fi
+/// True while the agent's process is alive.
+fn is_running(registry: &Path, name: &str) -> bool {
+    registry_entry(registry, name).is_some_and(|v| v["status"] == "running")
+}
 
-set -- _run --no-tools
-if [ -n "$model" ]; then
-  set -- "$@" -m "$model"
-fi
-set -- "$@" -
+fn expand_skill_dir(root: &Path, home: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return home.map(|h| h.join(rest));
+    }
+    let p = PathBuf::from(t);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(root.join(p))
+    }
+}
 
-if [ "$quiet" -eq 1 ]; then
-  reply="$(NIB_QUIET=1 "$NIB_BIN" "$@" < "$tmp")"
-else
-  reply="$("$NIB_BIN" "$@" < "$tmp")"
-fi
+fn collect_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || !dir.is_dir() {
+        return;
+    }
+    let skill_md = dir.join("SKILL.md");
+    if depth > 0 && skill_md.is_file() {
+        out.push(skill_md);
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    children.sort();
+    for child in children {
+        if child.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            continue;
+        }
+        collect_skill_files(&child, depth + 1, out);
+    }
+}
 
-if [ -n "$out" ]; then
-  mkdir -p "$(dirname "$out")"
-  if [ "$append" -eq 1 ]; then
-    printf '%s\n' "$reply" >> "$out"
-  else
-    printf '%s\n' "$reply" > "$out"
-  fi
-fi
-printf '%s\n' "$reply"
-"##,
-    ),
-];
-
-/// Skills are plain folders: DIR/NAME/SKILL.md with optional `name:` and
-/// `description:` frontmatter lines. Only one line per skill reaches the
-/// model; it reads the file itself when the work matches. Project skills
-/// shadow home skills of the same name.
-fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+/// Skills are plain folders containing `SKILL.md` (including nested `**/SKILL.md`)
+/// with optional `name:` and `description:` frontmatter lines. Only one line per
+/// skill reaches the model; it reads the file itself when the work matches.
+/// Project skills and explicit configured skill folders shadow home skills of the same name.
+fn find_skills_with(root: &Path, home: Option<&Path>, extra_cfg: &Value) -> Vec<(String, String, PathBuf)> {
     let mut out: Vec<(String, String, PathBuf)> = vec![];
-    let mut dirs = vec![root.join(".nib").join("skills")];
+    let mut dirs = Vec::new();
+    match extra_cfg {
+        Value::String(s) if s.trim() != "off" => {
+            let seps: &[char] = if cfg!(windows) { &[',', ';'] } else { &[',', ':'] };
+            for part in s.split(seps) {
+                if let Some(p) = expand_skill_dir(root, home, part) {
+                    dirs.push(p);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str().filter(|s| s.trim() != "off") {
+                    if let Some(p) = expand_skill_dir(root, home, s) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    dirs.push(root.join(".agents").join("skills"));
+    dirs.push(root.join(".nib").join("skills"));
+    dirs.push(root.join(".claude").join("skills"));
     if let Some(h) = home {
+        dirs.push(h.join(".agents").join("skills"));
+        dirs.push(h.join(".nib").join("skills"));
         dirs.push(h.join(".config").join("nib").join("skills"));
     }
     for d in dirs {
+        let mut skill_files = vec![];
+        collect_skill_files(&d, 0, &mut skill_files);
         let mut found = vec![];
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path().join("SKILL.md");
+        for p in skill_files {
             let Ok(text) = fs::read_to_string(&p) else { continue };
-            let mut name = e.file_name().to_string_lossy().to_string();
+            let mut name = p
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
             let mut desc = String::new();
             if let Some(fm) = text.strip_prefix("---").and_then(|t| t.split("\n---").next()) {
                 for l in fm.lines() {
                     if let Some(v) = l.strip_prefix("name:") {
-                        name = v.trim().trim_matches('"').to_string();
+                        let clean = v.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() {
+                            name = clean.to_string();
+                        }
                     } else if let Some(v) = l.strip_prefix("description:") {
-                        desc = v.trim().trim_matches('"').to_string();
+                        desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
                     }
                 }
             }
             if desc.is_empty() {
-                desc = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("---") && !l.starts_with('#')).unwrap_or("").trim().to_string();
+                desc = text
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with("---") && !l.starts_with('#'))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
             }
-            if !out.iter().any(|s| s.0 == name) {
+            if !name.is_empty() && !out.iter().any(|s| s.0 == name) && !found.iter().any(|s: &(String, String, PathBuf)| s.0 == name) {
                 found.push((name, truncate(&desc, 300), p));
             }
         }
@@ -3440,6 +3583,11 @@ fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf
         out.extend(found);
     }
     out
+}
+
+#[cfg(test)]
+fn find_skills(root: &Path, home: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+    find_skills_with(root, home, &Value::Null)
 }
 
 fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
@@ -3454,118 +3602,262 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
     s
 }
 
+/// Write `.nib/AGENTS.md` on first use. A file that exists is never touched.
 fn write_nib_agents_md(root: &Path) {
     let p = root.join(".nib/AGENTS.md");
     if p.exists() {
         return; // never clobber a project's edits
     }
+    if let Some(d) = p.parent() {
+        let _ = fs::create_dir_all(d);
+    }
     let _ = fs::write(p, NIB_AGENTS_MD);
 }
 
-fn write_scaffold(root: &Path) {
-    let bin = root.join(".nib/bin");
-    if fs::create_dir_all(&bin).is_err() {
-        return;
-    }
-    for (name, body) in SCAFFOLD {
-        let p = bin.join(name);
-        if p.exists() {
-            continue; // never clobber an agent's edits
+fn agents_depth_from_env() -> usize {
+    env::var("AGENTS_DEPTH")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+}
+
+fn read_rule_file(dir: &Path) -> Option<(PathBuf, String)> {
+    for fname in ["AGENTS.md", "CLAUDE.md"] {
+        let p = dir.join(fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some((p, trimmed.to_string()));
+            }
         }
-        if fs::write(&p, body).is_ok() {
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+    }
+    None
+}
+
+fn push_rule_file(path: &Path, body: String, seen: &mut Vec<PathBuf>, out: &mut Vec<String>) {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen.contains(&key) {
+        seen.push(key);
+        out.push(body);
+    }
+}
+
+/// Rules hierarchy (Agents Standard + nib layers), general to specific.
+/// Read again on every model step so edits take effect immediately.
+fn agents_md_block_with(root: &Path, cwd: &Path, agent_dir: &Path, home: Option<&Path>, depth: usize) -> String {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    if depth >= 1 {
+        if let Some(h) = home {
+            if let Some((p, body)) = read_rule_file(&h.join(".agents")) {
+                push_rule_file(&p, body, &mut seen, &mut out);
+            }
         }
     }
-}
-
-#[cfg(unix)]
-fn find_bin_override(root: &Path, cmd: &str) -> Option<PathBuf> {
-    let script = root.join(".nib/bin").join(cmd);
-    let meta = fs::metadata(&script).ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(script)
-}
-
-#[cfg(windows)]
-fn find_bin_override(root: &Path, cmd: &str) -> Option<PathBuf> {
-    let bin = root.join(".nib/bin");
-    ["exe", "cmd", "bat"]
-        .into_iter()
-        .map(|ext| bin.join(format!("{cmd}.{ext}")))
-        .find(|p| p.is_file())
-}
-
-/// If .nib/bin/<cmd> is an executable file, run it instead of the built-in and
-/// return its exit code. $NIB_BIN points at the real binary so the script can
-/// call the kernel (_run, _ls, ...). None means fall back to the built-in.
-fn bin_dispatch(root: &Path, cmd: &str, args: &[String]) -> Option<i32> {
-    let script = find_bin_override(root, cmd)?;
-    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
-    let mut c = Command::new(&script);
-    c.args(args).env("NIB_BIN", &exe).env("NIB_ROOT", root);
-    if let Some(bindir) = exe.parent() {
-        c.env("PATH", prepend_path(bindir));
+    if depth >= 2 {
+        let llms = root.join("llms.txt");
+        if let Ok(raw) = fs::read_to_string(&llms) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                push_rule_file(&llms, trimmed.to_string(), &mut seen, &mut out);
+            }
+        }
+        if let Some((p, body)) = read_rule_file(&root.join(".agents")) {
+            push_rule_file(&p, body, &mut seen, &mut out);
+        }
     }
-    Some(c.status().ok()?.code().unwrap_or(1))
-}
-
-fn init_root_from(cwd: &Path, env_root: Option<&str>) -> PathBuf {
-    match env_root.filter(|s| !s.is_empty()) {
-        Some(r) => PathBuf::from(r),
-        None => cwd.to_path_buf(),
+    if depth >= 3 {
+        if let Some((p, body)) = read_rule_file(root) {
+            push_rule_file(&p, body, &mut seen, &mut out);
+        }
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        if let Ok(rel) = canon_cwd.strip_prefix(&canon_root) {
+            let comps: Vec<_> = rel
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .collect();
+            if !comps.is_empty() {
+                if depth >= 4 && comps.len() > 1 {
+                    let inter_limit = depth - 3;
+                    let mut cur = canon_root.clone();
+                    for comp in comps[..comps.len() - 1].iter().take(inter_limit) {
+                        cur.push(comp);
+                        if let Some((p, body)) = read_rule_file(&cur) {
+                            push_rule_file(&p, body, &mut seen, &mut out);
+                        }
+                    }
+                }
+                if let Some((p, body)) = read_rule_file(&canon_cwd) {
+                    push_rule_file(&p, body, &mut seen, &mut out);
+                }
+            }
+        }
     }
-}
-
-fn cmd_init(root: &Path) {
-    let d = root.join(".nib");
-    fs::create_dir_all(d.join("agents")).unwrap_or_else(|e| die(&format!("cannot create .nib: {e}")));
-    let c = d.join("config.json");
-    if !c.exists() {
-        let _ = fs::write(&c, serde_json::to_string_pretty(&defaults()).unwrap());
+    if let Ok(raw) = fs::read_to_string(root.join(".nib/AGENTS.md")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_rule_file(&root.join(".nib/AGENTS.md"), trimmed.to_string(), &mut seen, &mut out);
+        }
     }
-    write_scaffold(root);
-    write_nib_agents_md(root);
-    println!("{}", d.display());
-}
-
-fn build_initial_messages(root: &Path, cfg: &Value, name: &str, tpath: &Path, goal_text: &str) -> Vec<Value> {
-    if cfg["no_tools"].as_bool() == Some(true) {
-        return vec![
-            json!({"role": "system", "content": NO_TOOLS_PROMPT}),
-            json!({"role": "user", "content": goal_text.trim()}),
-        ];
+    if !agent_dir.as_os_str().is_empty() {
+        if let Some((p, body)) = read_rule_file(agent_dir) {
+            push_rule_file(&p, body, &mut seen, &mut out);
+        }
     }
-    let custom = fs::read_to_string(root.join(".nib/prompt.md")).ok();
-    let default_t = cfg["timeout_s"].as_u64().unwrap_or(120);
-    let max_t = cfg["max_timeout_s"].as_u64().unwrap_or(3600);
-    let sys = custom
-        .as_deref()
-        .unwrap_or(PROMPT)
-        .replace("{transcript}", &tpath.to_string_lossy())
-        .replace("{nibdir}", &root.join(".nib").to_string_lossy())
-        .replace("{timeout_s}", &default_t.to_string())
-        .replace("{max_timeout_s}", &max_t.to_string());
-    let mut first = String::new();
-    if let Ok(a) = fs::read_to_string(root.join("AGENTS.md")) {
-        first.push_str(a.trim());
-        first.push_str("\n\n");
-    }
-    if cfg["skills"].as_str() != Some("off") {
-        let home = home_dir();
-        first.push_str(&skills_block(&find_skills(root, home.as_deref())));
-    }
-    // With a custom shell the commands run somewhere else, so the host path would mislead.
-    if cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
-        first.push_str(&format!("You are agent \"{name}\". Working directory: {}\n\nGoal: {}", root.display(), goal_text.trim()));
+    if out.is_empty() {
+        String::new()
     } else {
-        first.push_str(&format!("You are agent \"{name}\".\n\nGoal: {}", goal_text.trim()));
+        format!("{}\n\n", out.join("\n\n"))
     }
-    vec![json!({"role": "system", "content": sys}), json!({"role": "user", "content": first})]
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn agents_md_block(root: &Path) -> String {
+    agents_md_block_with(root, root, &PathBuf::new(), home_dir().as_deref(), agents_depth_from_env())
+}
+
+/// Open the agent in `dir`: its transcript as last saved, the running totals
+/// from its meter and the model it last used. A transcript that does not parse
+/// is an error, so a bad edit never turns into a fresh conversation.
+fn open_agent(
+    root: &Path,
+    dir: PathBuf,
+    registered: bool,
+    cfg: Value,
+    parent: Option<String>,
+    interactive: bool,
+    use_global_cancel: bool,
+) -> Result<Agent, String> {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let tpath = dir.join(TRANSCRIPT);
+    let (disk, msgs) = match read_transcript(&tpath, "") {
+        Ok(None) => (String::new(), vec![]),
+        Ok(Some((raw, msgs))) => (raw, msgs),
+        Err(why) => {
+            return Err(format!(
+                "{} does not parse ({why}). Fix that line, or remove the file to start a fresh conversation",
+                tpath.display()
+            ));
+        }
+    };
+    let registry: PathBuf = if registered { root.join(".nib/agents.jsonl") } else { PathBuf::new() };
+    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
+    let prev_task = if msgs.is_empty() {
+        String::new()
+    } else {
+        registry_entry(&registry, &name).and_then(|v| v["task"].as_str().map(String::from)).unwrap_or_default()
+    };
+    let mut by_model: BTreeMap<String, ModelStats> = BTreeMap::new();
+    if let Some(bm) = prev_meta["by_model"].as_object() {
+        for (m, v) in bm {
+            by_model.insert(
+                m.clone(),
+                ModelStats {
+                    turns: v["turns"].as_u64().unwrap_or(0),
+                    tok_in: v["tok_in"].as_u64().unwrap_or(0),
+                    tok_cached: v["tok_cached"].as_u64().unwrap_or(0),
+                    tok_out: v["tok_out"].as_u64().unwrap_or(0),
+                    cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
+                },
+            );
+        }
+    }
+    let model_switches = prev_meta["model_switches"].as_array().cloned().unwrap_or_default();
+    let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
+    let quiet = !interactive && env::var("NIB_QUIET").is_ok();
+    let mut agent = Agent {
+        dir,
+        root: root.to_path_buf(),
+        cwd: root.to_path_buf(),
+        name,
+        registry,
+        cfg,
+        msgs,
+        disk,
+        pending: vec![],
+        turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
+        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
+        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
+        empties: 0,
+        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
+        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
+        parent,
+        task: prev_task,
+        started_ms: prev_meta["started"].as_u64().unwrap_or_else(|| now_ms() as u64),
+        last_error: String::new(),
+        by_model,
+        model_switches,
+        start: Instant::now(),
+        bg: 0,
+        quiet,
+        interactive,
+        ephemeral: false,
+        color,
+        cancel: Arc::new(AtomicBool::new(false)),
+        use_global_cancel,
+        retry_base_ms: 1000,
+        last_cmd: String::new(),
+        repeats: 0,
+        acp_sink: None,
+        work_dir: None,
+    };
+    let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
+    let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
+    if !prev_model.is_empty() && !cur_model.is_empty() && prev_model != cur_model {
+        agent.record_model_switch(&prev_model, &cur_model, "resume");
+    }
+    Ok(agent)
+}
+
+/// An agent that saves nothing: a task run without `-n` under `no_tools`.
+fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let quiet = env::var("NIB_QUIET").is_ok();
+    Agent {
+        dir,
+        root: root.to_path_buf(),
+        cwd: root.to_path_buf(),
+        name,
+        registry: PathBuf::new(),
+        cfg,
+        msgs: vec![],
+        disk: String::new(),
+        pending: vec![],
+        turn: 0,
+        tok_in: 0,
+        tok_out: 0,
+        tok_cached: 0,
+        empties: 0,
+        ctx: 0,
+        cost: 0.0,
+        parent: None,
+        task: String::new(),
+        started_ms: now_ms() as u64,
+        last_error: String::new(),
+        by_model: BTreeMap::new(),
+        model_switches: vec![],
+        start: Instant::now(),
+        bg: 0,
+        quiet,
+        interactive: false,
+        ephemeral: true,
+        color: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        use_global_cancel: false,
+        retry_base_ms: 1000,
+        last_cmd: String::new(),
+        repeats: 0,
+        acp_sink: None,
+        work_dir: None,
+    }
 }
 
 fn check_model_configured(cfg: &Value) {
     if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
-        die("no model set. Run `nib setup` or set one:\n  nib setup              auto-detect signed-in CLIs & API keys\n  NIB_MODEL=claude/claude-opus-5-5 nib \"fix tests\"  (Claude Pro/Max CLI)\n  NIB_MODEL=agy/gemini-4-carbon nib \"fix tests\"     (Antigravity CLI)\n  NIB_MODEL=codex/gpt-6.2-astra nib \"fix tests\"     (Codex / ChatGPT CLI)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m claude/claude-opus-5-5 \"fix tests\"        (Claude Pro/Max CLI)\n  nib -m agy/gemini-4-carbon \"fix tests\"         (Antigravity CLI)\n  nib -m codex/gpt-6.2-astra \"fix tests\"         (Codex / ChatGPT CLI)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
     }
 }
 
@@ -3836,7 +4128,29 @@ fn detect_providers_with(
         });
     }
 
-    // 10. Local Ollama
+    // 10. Custom entries from ~/.agents/providers.txt
+    for cp in load_providers_txt(home) {
+        if out.iter().any(|p| p.id.eq_ignore_ascii_case(&cp.name)) {
+            continue;
+        }
+        let ready = cp.api_key_env.is_empty() || has_env(&cp.api_key_env);
+        let detail = if cp.api_key_env.is_empty() {
+            format!("{} (no auth env)", cp.base_url)
+        } else if ready {
+            format!("{} ({} set)", cp.base_url, cp.api_key_env)
+        } else {
+            format!("{} (set {})", cp.base_url, cp.api_key_env)
+        };
+        out.push(DetectedProvider {
+            id: cp.name.clone(),
+            name: format!("{} (providers.txt)", cp.name),
+            ready,
+            detail,
+            models: Vec::new(),
+        });
+    }
+
+    // 11. Local Ollama
     let ollama_host = normalize_ollama_base(get_env("OLLAMA_HOST"));
     let ollama_models = if get_env("NIB_SKIP_OLLAMA").as_deref() == Some("1") {
         vec![]
@@ -3902,7 +4216,7 @@ fn apply_model_choice(cfg: &mut Value, choice: &DetectedModel) {
     if let Some(ref f) = choice.api_format {
         cfg["api_format"] = json!(f);
     }
-    resolve_provider(cfg, &|k| env::var(k).is_ok_and(|v| !v.is_empty()));
+    resolve_provider_with(cfg, &|k| env::var(k).is_ok_and(|v| !v.is_empty()), &load_providers_txt(home_dir().as_deref()));
 }
 
 fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> {
@@ -3990,60 +4304,6 @@ fn interactive_pick_model(
     })
 }
 
-fn cmd_models(root: &Path, args: &[String]) -> i32 {
-    let as_json = args.iter().any(|a| a == "--json");
-    let cfg = load_config(root, &[]);
-    let active = cfg["model"].as_str().unwrap_or("").to_string();
-    let providers = detect_providers();
-    if as_json {
-        let pjson: Vec<Value> = providers
-            .iter()
-            .map(|p| {
-                let mjson: Vec<Value> = p
-                    .models
-                    .iter()
-                    .map(|m| {
-                        json!({
-                            "id": m.id,
-                            "provider": m.provider,
-                            "label": m.label,
-                            "api_base": m.api_base,
-                            "api_key_env": m.api_key_env,
-                            "api_format": m.api_format,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "ready": p.ready,
-                    "detail": p.detail,
-                    "models": mjson,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&json!({"active_model": active, "providers": pjson})).unwrap());
-        return 0;
-    }
-    println!("Active model: {}", if active.is_empty() { "(unset)" } else { &active });
-    println!("Providers:");
-    for p in &providers {
-        let mark = if p.ready { "ready" } else { "-" };
-        println!("  {:<26} {:<6} {}", p.name, mark, p.detail);
-    }
-    let models = ready_models(&providers);
-    println!("\nModels ({} ready):", models.len());
-    if models.is_empty() {
-        println!("  (none detected; sign in via `claude login` / `agy` / `codex login`, or export an API key)");
-    } else {
-        for (idx, m) in models.iter().enumerate() {
-            let star = if m.id == active { "*" } else { " " };
-            println!(" {star}[{}] {:<30} {}", idx + 1, m.id, m.label);
-        }
-    }
-    0
-}
-
 fn setup_target_path(root: &Path, local: bool) -> PathBuf {
     if local {
         return root.join(".nib/config.json");
@@ -4051,67 +4311,6 @@ fn setup_target_path(root: &Path, local: bool) -> PathBuf {
     home_dir()
         .map(|h| h.join(".config/nib/config.json"))
         .unwrap_or_else(|| root.join(".nib/config.json"))
-}
-
-fn cmd_setup(root: &Path, args: &[String]) -> i32 {
-    let mut non_interactive = false;
-    let mut local = false;
-    let mut explicit_model: Option<String> = None;
-    for a in args {
-        match a.as_str() {
-            "--non-interactive" => non_interactive = true,
-            "--local" => local = true,
-            "--global" => local = false,
-            s if s.starts_with('-') => {
-                eprintln!("nib setup: unknown option: {s}");
-                return 1;
-            }
-            s => explicit_model = Some(s.to_string()),
-        }
-    }
-    let providers = detect_providers();
-    let models = ready_models(&providers);
-    let target = setup_target_path(root, local);
-
-    let chosen = if let Some(ref em) = explicit_model {
-        models.iter().find(|m| m.id == *em).cloned().unwrap_or(DetectedModel {
-            id: em.clone(),
-            provider: "custom".into(),
-            label: em.clone(),
-            api_base: None,
-            api_key_env: None,
-            api_format: None,
-        })
-    } else if non_interactive || !io::stdin().is_terminal() {
-        let Some(first) = models.first() else {
-            eprintln!("nib setup: no signed-in CLI (`claude`, `agy`, `codex`), API key, or Ollama model detected.");
-            eprintln!("Run `claude login`, `agy`, or `codex login`, or export OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / ZAI_API_KEY.");
-            return 1;
-        };
-        first.clone()
-    } else {
-        println!("nib setup ({})", target.display());
-        for p in &providers {
-            let tag = if p.ready { "[ok]" } else { "[  ]" };
-            println!("  {tag} {:<26} {}", p.name, p.detail);
-        }
-        let stdin = io::stdin();
-        let mut locked = stdin.lock();
-        let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
-        let Some(picked) = interactive_pick_model(&providers, color, &mut locked, &mut io::stdout()) else {
-            eprintln!("\nnib setup: no ready provider detected.");
-            eprintln!("Run `claude login`, `agy`, or `codex login`, or export OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / ZAI_API_KEY.");
-            return 1;
-        };
-        picked
-    };
-
-    if let Err(e) = save_model_config(&target, &chosen) {
-        eprintln!("nib setup: {e}");
-        return 1;
-    }
-    println!("saved model `{}` to {}", chosen.id, target.display());
-    0
 }
 
 fn acp_available_models(cfg: &Value, providers: &[DetectedProvider]) -> Value {
@@ -4206,7 +4405,6 @@ fn acp_extract_prompt_text(params: &Value) -> String {
 struct AcpSession {
     cancel: Arc<AtomicBool>,
     agent: Arc<std::sync::Mutex<Agent>>,
-    cwd: PathBuf,
 }
 
 fn write_rpc_line(writer: &Arc<std::sync::Mutex<Box<dyn Write + Send>>>, payload: &Value) {
@@ -4302,9 +4500,10 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let dir = agents_dir(&cwd).join(&sid);
                 let _ = fs::create_dir_all(dir.join("inbox"));
                 let _ = fs::create_dir_all(dir.join("out"));
-                let mut agent = open_agent(dir, cfg.clone(), false, false);
+                let mut agent = open_agent(&cwd, dir, false, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
                 agent.quiet = true;
                 agent.color = false;
+                agent.cwd = cwd.clone();
                 agent.work_dir = Some(cwd.clone());
                 agent.acp_sink = Some(AcpSink {
                     writer: shared_writer.clone(),
@@ -4318,7 +4517,6 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     AcpSession {
                         cancel,
                         agent: Arc::new(std::sync::Mutex::new(agent)),
-                        cwd,
                     },
                 );
                 if let Some(rid) = id {
@@ -4422,20 +4620,13 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 };
                 sess.cancel.store(false, Ordering::SeqCst);
                 let agent_arc = sess.agent.clone();
-                let cwd = sess.cwd.clone();
                 let w_arc = shared_writer.clone();
                 workers.push(thread::spawn(move || {
                     let rc = if let Ok(mut ag) = agent_arc.lock() {
                         if ag.cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&ag.cfg["model_cmd"]).is_none() {
                             -1
                         } else {
-                            if ag.msgs.is_empty() {
-                                let tpath = ag.dir.join("transcript.json");
-                                let cfg_snap = ag.cfg.clone();
-                                ag.msgs = build_initial_messages(&cwd, &cfg_snap, &sid, &tpath, &prompt_text);
-                            } else {
-                                ag.msgs.push(json!({"role": "user", "content": prompt_text}));
-                            }
+                            ag.push_msg(json!({"role": "user", "content": prompt_text.clone()}));
                             ag.run()
                         }
                     } else {
@@ -4443,7 +4634,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     };
                     if let Some(rid) = id {
                         if rc == -1 {
-                            write_rpc_line(&w_arc, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"no model configured; run `nib setup` or set an API key"}}));
+                            write_rpc_line(&w_arc, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"no model configured; pass -m MODEL or set an API key"}}));
                         } else if rc == 1 {
                             write_rpc_line(&w_arc, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"model call failed"}}));
                         } else {
@@ -4488,6 +4679,7 @@ fn setup_agent_env(root: &Path, name: &str) {
     }
     env::set_var("NIB_ROOT", root);
     env::set_var("NIB_AGENT", name);
+    write_nib_agents_md(root);
     let _ = env::set_current_dir(root);
 }
 
@@ -4495,20 +4687,10 @@ fn setup_agent_env(root: &Path, name: &str) {
 struct ParsedRunArgs {
     name: String,
     name_explicit: bool,
-    detach: bool,
     fresh: bool,
-    goal: Option<String>,
+    /// The positional task: literal text, `@file`, or `-` for stdin.
+    task: Option<String>,
     over: Vec<(String, String)>,
-}
-
-fn build_detached_run_args(name: &str, over: &[(String, String)], goal: &str) -> Vec<String> {
-    let mut out = vec!["_run".to_string(), "-n".to_string(), name.to_string()];
-    for (k, v) in over {
-        out.push(format!("{k}={v}"));
-    }
-    out.push("--".to_string());
-    out.push(goal.to_string());
-    out
 }
 
 fn fmt_k(n: u64) -> String {
@@ -4528,7 +4710,7 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    for fname in ["transcript.json", "meta.json", "goal.json"] {
+    for fname in [TRANSCRIPT, "meta.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -4538,498 +4720,13 @@ fn clear_agent_state(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_goal(dir: &Path) -> Option<Value> {
-    let s = fs::read_to_string(dir.join("goal.json")).ok()?;
-    let v: Value = serde_json::from_str(&s).ok()?;
-    (v.is_object() && v["objective"].as_str().is_some_and(|o| !o.trim().is_empty())).then_some(v)
-}
-
-fn write_goal(dir: &Path, goal: &Value) {
-    if let Ok(s) = serde_json::to_string_pretty(goal) {
-        write_atomic(&dir.join("goal.json"), &s);
-    }
-}
-
-fn clear_goal(dir: &Path) -> bool {
-    fs::remove_file(dir.join("goal.json")).is_ok()
-}
-
-fn new_goal_record(objective: &str, token_budget: Option<u64>) -> Value {
-    let now = now_ms() as u64;
-    json!({
-        "objective": objective,
-        "status": "active",
-        "tokenBudget": token_budget,
-        "tokensUsed": 0u64,
-        "timeUsedSeconds": 0u64,
-        "continuations": 0u64,
-        "startedAtMs": now,
-        "updatedAtMs": now,
-    })
-}
-
-fn extract_token_budget(text: &str) -> (String, Option<u64>) {
-    let mut budget: Option<u64> = None;
-    let mut out_lines = Vec::new();
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        let mut kept = Vec::with_capacity(tokens.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            let t = tokens[i];
-            let low = t.to_ascii_lowercase();
-            if let Some(rest) = low.strip_prefix("--max-tokens=") {
-                if let Some(n) = rest.parse::<u64>().ok().filter(|&n| n > 0) {
-                    budget = Some(n);
-                    i += 1;
-                    continue;
-                }
-            } else if low == "--max-tokens" {
-                if let Some(n) = tokens.get(i + 1).and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
-                    budget = Some(n);
-                    i += 2;
-                    continue;
-                }
-            }
-            kept.push(t);
-            i += 1;
-        }
-        let joined = kept.join(" ");
-        if !joined.is_empty() || line.trim().is_empty() {
-            out_lines.push(joined);
-        }
-    }
-    (out_lines.join("\n").trim().to_string(), budget)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum GoalCmd {
-    Status,
-    Clear,
-    Pause,
-    Resume,
-    Set {
-        objective: String,
-        prompt: String,
-        token_budget: Option<u64>,
-    },
-}
-
-fn parse_goal_cmd(rest: &str) -> GoalCmd {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return GoalCmd::Status;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "status" => GoalCmd::Status,
-        "clear" => GoalCmd::Clear,
-        "pause" => GoalCmd::Pause,
-        "resume" => GoalCmd::Resume,
-        _ => {
-            let (clean, token_budget) = extract_token_budget(trimmed);
-            if clean.trim().is_empty() {
-                GoalCmd::Status
-            } else {
-                let objective = clean.split("\n\n").next().unwrap_or(&clean).trim().to_string();
-                GoalCmd::Set {
-                    objective,
-                    prompt: clean,
-                    token_budget,
-                }
-            }
-        }
-    }
-}
-
-fn format_goal_status(goal: Option<&Value>) -> String {
-    let Some(g) = goal else {
-        return "No active /goal on this agent.".to_string();
-    };
-    let status = g["status"].as_str().unwrap_or("unknown");
-    let obj = g["objective"].as_str().unwrap_or("");
-    let used = g["tokensUsed"].as_u64().unwrap_or(0);
-    let secs = g["timeUsedSeconds"].as_u64().unwrap_or(0);
-    let cont = g["continuations"].as_u64().unwrap_or(0);
-    let tok_str = match g["tokenBudget"].as_u64() {
-        Some(b) => format!("{used} / {b} tokens"),
-        None => format!("{used} tokens"),
-    };
-    format!("Goal status: {status}\nObjective: {obj}\nProgress: {tok_str} | {secs}s elapsed | {cont} continuations")
-}
-
-fn build_goal_prompt(goal: &Value, pass: u64, max_passes: u64, initial_prompt: Option<&str>) -> String {
-    let obj = goal["objective"].as_str().unwrap_or("");
-    let used = goal["tokensUsed"].as_u64().unwrap_or(0);
-    let budget_info = match goal["tokenBudget"].as_u64() {
-        Some(b) => format!(" ({used}/{b} tokens used)"),
-        None if used > 0 => format!(" ({used} tokens used)"),
-        None => String::new(),
-    };
-    let pass_label = if max_passes > 0 {
-        format!("[pass {pass}/{max_passes}{budget_info}]")
-    } else {
-        format!("[pass {pass}{budget_info}]")
-    };
-    match initial_prompt {
-        Some(p) => format!(
-            "{p}\n\n--- Active /goal {pass_label} ---\nObjective: {obj}\nKeep working until every requirement and verification check is genuinely complete.\nOnly include {GOAL_COMPLETE_MARKER} in your final plain-text reply once every deliverable is verified.\nIf explicitly instructed to stop or cancel, output {GOAL_CANCELLED_MARKER}."
-        ),
-        None => format!(
-            "Continue working toward your active /goal {pass_label}: {obj}\nVerify concrete outputs (files, tests, runtime state) before concluding. Include {GOAL_COMPLETE_MARKER} only when every requirement is complete, or {GOAL_CANCELLED_MARKER} if cancelled."
-        ),
-    }
-}
-
-fn last_assistant_text(msgs: &[Value]) -> String {
-    msgs.iter()
-        .rev()
-        .find(|m| m["role"].as_str() == Some("assistant"))
-        .and_then(|m| m["content"].as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn open_ephemeral_agent(dir: PathBuf, cfg: Value) -> Agent {
-    let color = false;
-    let quiet = env::var("NIB_QUIET").is_ok();
-    Agent {
-        dir,
-        cfg,
-        msgs: vec![],
-        last_written: String::new(),
-        turn: 0,
-        tok_in: 0,
-        tok_out: 0,
-        tok_cached: 0,
-        empties: 0,
-        ctx: 0,
-        cost: 0.0,
-        parent_chat: None,
-        by_model: BTreeMap::new(),
-        model_switches: vec![],
-        start: Instant::now(),
-        bg: 0,
-        quiet,
-        interactive: false,
-        ephemeral: true,
-        color,
-        cancel: Arc::new(AtomicBool::new(false)),
-        use_global_cancel: false,
-        retry_base_ms: 1000,
-        last_cmd: String::new(),
-        repeats: 0,
-        acp_sink: None,
-        work_dir: None,
-    }
-}
-
-fn open_agent(dir: PathBuf, cfg: Value, interactive: bool, use_global_cancel: bool) -> Agent {
-    let tpath = dir.join("transcript.json");
-    let raw = {
-        let _lock = TranscriptLock::acquire(&dir).ok();
-        fs::read_to_string(&tpath).ok()
-    };
-    let mut msgs: Vec<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-    let last_written = if msgs.is_empty() { String::new() } else { raw.unwrap_or_default() };
-    let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
-    let self_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    let explicit_parent = cfg["parent_chat"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| env::var("NIB_PARENT_CHAT").ok().filter(|s| !s.trim().is_empty()));
-    let copied_from = if prev_meta.is_null() && !msgs.is_empty() && !self_name.is_empty() {
-        detect_copied_parent_chat(&msgs, &self_name)
-    } else {
-        None
-    };
-    let cur_model_s = cfg["model"].as_str().unwrap_or("");
-    let is_anthropic = cfg["api_format"].as_str() == Some("anthropic");
-    let is_sub = parse_subscription_model(cur_model_s).is_some();
-    let (want_reasoning, _) = reasoning_history_policy(&cfg);
-    canonicalize_transcript_msgs_with(&mut msgs, copied_from.is_none() && !is_anthropic && !is_sub && want_reasoning);
-    if let Some(ref src) = copied_from {
-        rewrite_copied_agent_context(&mut msgs, src, &self_name, &tpath);
-    }
-    let parent_chat = explicit_parent
-        .or_else(|| prev_meta["parent_chat"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-        .or(copied_from.clone());
-    let mut by_model: BTreeMap<String, ModelStats> = BTreeMap::new();
-    if let Some(bm) = prev_meta["by_model"].as_object() {
-        for (m, v) in bm {
-            by_model.insert(
-                m.clone(),
-                ModelStats {
-                    turns: v["turns"].as_u64().unwrap_or(0),
-                    tok_in: v["tok_in"].as_u64().unwrap_or(0),
-                    tok_cached: v["tok_cached"].as_u64().unwrap_or(0),
-                    tok_out: v["tok_out"].as_u64().unwrap_or(0),
-                    cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
-                },
-            );
-        }
-    }
-    let model_switches = prev_meta["model_switches"].as_array().cloned().unwrap_or_default();
-    let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
-    let quiet = !interactive && env::var("NIB_QUIET").is_ok();
-    let mut agent = Agent {
-        dir,
-        cfg,
-        msgs,
-        last_written,
-        turn: prev_meta["turn"].as_u64().unwrap_or(0),
-        tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
-        tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
-        tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
-        empties: 0,
-        ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
-        cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
-        parent_chat,
-        by_model,
-        model_switches,
-        start: Instant::now(),
-        bg: 0,
-        quiet,
-        interactive,
-        ephemeral: false,
-        color,
-        cancel: Arc::new(AtomicBool::new(false)),
-        use_global_cancel,
-        retry_base_ms: 1000,
-        last_cmd: String::new(),
-        repeats: 0,
-        acp_sink: None,
-        work_dir: None,
-    };
-    let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
-    let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
-    if let Some(ref src) = copied_from {
-        agent.event("copied_chat", json!({"parent_chat": src, "to_model": cur_model, "msgs": agent.msgs.len()}));
-    } else if !prev_model.is_empty() && !cur_model.is_empty() && prev_model != cur_model {
-        agent.record_model_switch(&prev_model, &cur_model, "resume");
-    }
-    agent
-}
-
-fn run_goal_loop(agent: &mut Agent, root: &Path, name: &str, initial_prompt: Option<&str>) -> i32 {
-    let max_passes = agent.cfg["goal_max_passes"].as_u64().unwrap_or(20);
-    let mut pass = 1u64;
-    loop {
-        let Some(mut goal) = read_goal(&agent.dir) else {
-            return 0;
-        };
-        if goal["status"].as_str() == Some("paused") {
-            println!("{}", format_goal_status(Some(&goal)));
-            return 0;
-        }
-        if goal["tokenBudget"].as_u64().is_some_and(|b| goal["tokensUsed"].as_u64().unwrap_or(0) >= b) {
-            goal["status"] = json!("budgetLimited");
-            goal["updatedAtMs"] = json!(now_ms() as u64);
-            write_goal(&agent.dir, &goal);
-            agent.event("goal_budget_limited", json!({"tokensUsed": goal["tokensUsed"], "tokenBudget": goal["tokenBudget"]}));
-            println!("[goal token budget reached]");
-            return 0;
-        }
-        if max_passes > 0 && pass > max_passes {
-            goal["status"] = json!("paused");
-            goal["updatedAtMs"] = json!(now_ms() as u64);
-            write_goal(&agent.dir, &goal);
-            println!("[goal reached max passes ({max_passes}); run resume to continue]");
-            return 0;
-        }
-        let prompt_text = build_goal_prompt(&goal, pass, max_passes, if pass == 1 { initial_prompt } else { None });
-        if agent.msgs.is_empty() {
-            let tpath = agent.dir.join("transcript.json");
-            agent.msgs = build_initial_messages(root, &agent.cfg, name, &tpath, &prompt_text);
-        } else {
-            agent.msgs.push(json!({"role": "user", "content": prompt_text}));
-        }
-        let start_tok = agent.tok_in + agent.tok_out;
-        let t0 = Instant::now();
-        let rc = agent.run();
-        let delta_tok = (agent.tok_in + agent.tok_out).saturating_sub(start_tok);
-        let delta_s = t0.elapsed().as_secs();
-
-        let Some(mut cur) = read_goal(&agent.dir) else {
-            agent.event("goal_cleared", json!({}));
-            return rc;
-        };
-        cur["tokensUsed"] = json!(cur["tokensUsed"].as_u64().unwrap_or(0) + delta_tok);
-        cur["timeUsedSeconds"] = json!(cur["timeUsedSeconds"].as_u64().unwrap_or(0) + delta_s);
-        cur["updatedAtMs"] = json!(now_ms() as u64);
-
-        if cur["status"].as_str() == Some("paused") {
-            write_goal(&agent.dir, &cur);
-            println!("[goal paused externally]");
-            return rc;
-        }
-        if rc == 130 {
-            cur["status"] = json!("paused");
-            write_goal(&agent.dir, &cur);
-            return 130;
-        }
-        if rc != 0 {
-            cur["status"] = json!("blocked");
-            write_goal(&agent.dir, &cur);
-            return rc;
-        }
-
-        let reply = last_assistant_text(&agent.msgs);
-        if reply.contains(GOAL_CANCELLED_MARKER) {
-            clear_goal(&agent.dir);
-            agent.event("goal_cancelled", json!({}));
-            println!("[goal cancelled]");
-            return 0;
-        }
-        if reply.contains(GOAL_COMPLETE_MARKER) {
-            cur["status"] = json!("complete");
-            write_goal(&agent.dir, &cur);
-            agent.event("goal_complete", json!({"tokensUsed": cur["tokensUsed"], "continuations": cur["continuations"]}));
-            println!("[goal complete]");
-            return 0;
-        }
-        if cur["tokenBudget"].as_u64().is_some_and(|b| cur["tokensUsed"].as_u64().unwrap_or(0) >= b) {
-            cur["status"] = json!("budgetLimited");
-            write_goal(&agent.dir, &cur);
-            agent.event("goal_budget_limited", json!({"tokensUsed": cur["tokensUsed"], "tokenBudget": cur["tokenBudget"]}));
-            println!("[goal token budget reached]");
-            return 0;
-        }
-        cur["continuations"] = json!(cur["continuations"].as_u64().unwrap_or(0) + 1);
-        write_goal(&agent.dir, &cur);
-        pass += 1;
-    }
-}
-
-fn parse_goal_cli_args(args: &[String]) -> Result<(Option<u64>, ParsedRunArgs), String> {
-    let mut cli_budget: Option<u64> = None;
-    let mut filtered = Vec::with_capacity(args.len());
-    let mut end_of_opts = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_of_opts {
-            if a == "--" {
-                end_of_opts = true;
-                filtered.push(a.clone());
-                i += 1;
-                continue;
-            }
-            let low = a.to_ascii_lowercase();
-            if let Some(rest) = low.strip_prefix("--max-tokens=") {
-                let n = rest.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --max-tokens value: {a}"))?;
-                cli_budget = Some(n);
-                i += 1;
-                continue;
-            }
-            if low == "--max-tokens" {
-                let Some(next) = args.get(i + 1) else {
-                    return Err("missing value for --max-tokens".into());
-                };
-                let n = next.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --max-tokens value: {next}"))?;
-                cli_budget = Some(n);
-                i += 2;
-                continue;
-            }
-        }
-        filtered.push(a.clone());
-        i += 1;
-    }
-    Ok((cli_budget, parse_run_args(&filtered, false)?))
-}
-
-fn cmd_goal(root: &Path, args: &[String]) -> i32 {
-    let (cli_budget, parsed) = parse_goal_cli_args(args).unwrap_or_else(|e| die(&e));
-    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
-    let name = parsed.name;
-    let dir = agents_dir(root).join(&name);
-
-    let sub = parsed.goal.as_deref().unwrap_or("status");
-    match sub.to_ascii_lowercase().as_str() {
-        "status" if parsed.goal.is_none() || parsed.goal.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("status")) => {
-            println!("{}", format_goal_status(read_goal(&dir).as_ref()));
-            0
-        }
-        "clear" => {
-            if clear_goal(&dir) {
-                println!("goal cleared");
-            } else {
-                println!("no active goal");
-            }
-            0
-        }
-        "pause" => {
-            if let Some(mut g) = read_goal(&dir) {
-                g["status"] = json!("paused");
-                g["updatedAtMs"] = json!(now_ms() as u64);
-                write_goal(&dir, &g);
-                println!("{}", format_goal_status(Some(&g)));
-            } else {
-                println!("no active goal");
-            }
-            0
-        }
-        "resume" => {
-            let mut g = read_goal(&dir).unwrap_or_else(|| die("no active goal to resume"));
-            if g["status"].as_str() == Some("complete") {
-                println!("goal is already complete; set a new goal or clear first");
-                return 0;
-            }
-            if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
-                die(&format!("agent {name} is already running; use nib msg {name} <text>"));
-            }
-            fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-            if let Some(b) = cli_budget {
-                g["tokenBudget"] = json!(b);
-            }
-            g["status"] = json!("active");
-            g["updatedAtMs"] = json!(now_ms() as u64);
-            write_goal(&dir, &g);
-            let cfg = load_config(root, &parsed.over);
-            check_model_configured(&cfg);
-            setup_agent_env(root, &name);
-            install_sigint_handler();
-            let mut a = open_agent(dir, cfg, false, true);
-            a.event("goal_resume", json!({"objective": g["objective"]}));
-            run_goal_loop(&mut a, root, &name, None)
-        }
-        _ => {
-            if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
-                die(&format!("agent {name} is already running; use nib msg {name} <text>"));
-            }
-            fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-            if parsed.fresh {
-                clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
-            }
-            let raw = resolve_goal_text(sub, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e));
-            let (clean, inline_budget) = extract_token_budget(&raw);
-            let objective = clean.split("\n\n").next().unwrap_or(&clean).trim().to_string();
-            if objective.is_empty() {
-                die("goal objective cannot be empty");
-            }
-            let budget = cli_budget.or(inline_budget);
-            let cfg = load_config(root, &parsed.over);
-            check_model_configured(&cfg);
-            let g = new_goal_record(&objective, budget);
-            write_goal(&dir, &g);
-            setup_agent_env(root, &name);
-            install_sigint_handler();
-            let mut a = open_agent(dir, cfg, false, true);
-            a.event("start", json!({"model": a.cfg["model"], "goal": truncate(&objective, 2000)}));
-            run_goal_loop(&mut a, root, &name, Some(&clean))
-        }
-    }
-}
-
-/// Parse run / interactive CLI flags, key=value overrides, and optional positional goal in any order.
-fn parse_run_args(args: &[String], allow_detach: bool) -> Result<ParsedRunArgs, String> {
+/// Parse CLI flags, key=value overrides, and the optional positional task in any order.
+fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     let mut parsed = ParsedRunArgs {
         name: "main".to_string(),
         name_explicit: false,
-        detach: false,
         fresh: false,
-        goal: None,
+        task: None,
         over: vec![],
     };
     let mut end_of_opts = false;
@@ -5060,14 +4757,6 @@ fn parse_run_args(args: &[String], allow_detach: bool) -> Result<ParsedRunArgs, 
                     i += 2;
                     continue;
                 }
-                "-d" => {
-                    if !allow_detach {
-                        return Err("unexpected argument: -d".into());
-                    }
-                    parsed.detach = true;
-                    i += 1;
-                    continue;
-                }
                 "--fresh" => {
                     parsed.fresh = true;
                     i += 1;
@@ -5090,8 +4779,8 @@ fn parse_run_args(args: &[String], allow_detach: bool) -> Result<ParsedRunArgs, 
                 }
             }
         }
-        if parsed.goal.is_none() {
-            parsed.goal = Some(a.clone());
+        if parsed.task.is_none() {
+            parsed.task = Some(a.clone());
         } else {
             return Err(format!("unexpected argument: {a}"));
         }
@@ -5100,220 +4789,13 @@ fn parse_run_args(args: &[String], allow_detach: bool) -> Result<ParsedRunArgs, 
     Ok(parsed)
 }
 
-/// Resolve an inline goal string, `@file` path, or `-`/`@-` stdin stream.
-fn resolve_goal_text(goal: &str, stdin: &mut dyn Read) -> Result<String, String> {
-    if goal == "-" || goal == "@-" {
-        let mut s = String::new();
-        stdin.read_to_string(&mut s).map_err(|e| format!("cannot read stdin: {e}"))?;
-        if s.trim().is_empty() {
-            return Err("empty goal on stdin".into());
-        }
-        Ok(s)
-    } else if let Some(p) = goal.strip_prefix('@') {
-        fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))
-    } else {
-        Ok(goal.to_string())
-    }
-}
-
-fn cmd_run(root: &Path, args: &[String]) -> i32 {
-    let parsed = parse_run_args(args, true).unwrap_or_else(|e| die(&e));
-    let name = parsed.name;
-    let dir = agents_dir(root).join(&name);
-    let has_existing_transcript = !parsed.fresh
-        && fs::read_to_string(dir.join("transcript.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-            .is_some_and(|v| !v.is_empty());
-    let goal = match parsed.goal {
-        Some(g) => Some(g),
-        None if has_existing_transcript && !parsed.detach => None,
-        None => die("run needs a goal (or an existing transcript.json to continue)"),
-    };
-    validate_agent_name(&name).unwrap_or_else(|e| die(&e));
-    if parsed.detach {
-        let goal_s = goal.unwrap_or_else(|| die("run needs a goal"));
-        if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
-            die(&format!("agent {name} is already running; use nib msg {name} <text>"));
-        }
-        fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-        if parsed.fresh {
-            clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
-        }
-        if goal_s == "-" || goal_s == "@-" {
-            die("cannot combine -d with stdin goal '-'");
-        }
-        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nib"));
-        let log = fs::File::create(dir.join("run.log")).unwrap_or_else(|e| die(&format!("{e}")));
-        let mut c = Command::new(exe);
-        c.args(build_detached_run_args(&name, &parsed.over, &goal_s));
-        c.env("NIB_ROOT", root).env("NIB_QUIET", "1").stdin(Stdio::null()).stderr(log.try_clone().unwrap()).stdout(log);
-        #[cfg(unix)]
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        #[cfg(windows)]
-        c.creation_flags(win::DETACHED_PROCESS | win::CREATE_NEW_PROCESS_GROUP);
-        #[allow(clippy::zombie_processes)] // setsid() / DETACHED_PROCESS intentionally detaches; parent exits immediately.
-        let ch = c.spawn().unwrap_or_else(|e| die(&format!("cannot start: {e}")));
-        println!("{name} started, pid {}, folder {}", ch.id(), dir.display());
-        return 0;
-    }
-    let mut cfg = load_config(root, &parsed.over);
-    check_model_configured(&cfg);
-    let no_tools = cfg["no_tools"].as_bool() == Some(true);
-    if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
-        cfg["max_turns"] = json!(1);
-    }
-    let ephemeral = no_tools && !parsed.name_explicit;
-    let goal_text = goal.map(|g| resolve_goal_text(&g, &mut io::stdin().lock()).unwrap_or_else(|e| die(&e)));
-    let tpath = dir.join("transcript.json");
-    let mut a = if ephemeral {
-        open_ephemeral_agent(dir, cfg)
-    } else {
-        if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
-            die(&format!("agent {name} is already running; use nib msg {name} <text>"));
-        }
-        fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
-        if parsed.fresh {
-            clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
-        }
-        setup_agent_env(root, &name);
-        open_agent(dir, cfg, false, false)
-    };
-    if a.msgs.is_empty() {
-        let gtxt = goal_text.as_deref().unwrap_or_else(|| die("run needs a goal"));
-        a.msgs = build_initial_messages(root, &a.cfg, &name, &tpath, gtxt);
-        a.event("start", json!({"model": a.cfg["model"], "goal": truncate(gtxt, 2000)}));
-    } else if let Some(ref gtxt) = goal_text {
-        a.msgs.push(json!({"role": "user", "content": gtxt}));
-        a.event("start", json!({"model": a.cfg["model"], "goal": truncate(gtxt, 2000)}));
-    } else {
-        a.event("resume", json!({"model": a.cfg["model"], "msgs": a.msgs.len()}));
-    }
-    a.run()
-}
-
-fn edit_transcript(root: &Path, dir: &Path, name: &str, cfg: &Value, args: &[String], stdin: &mut dyn Read) -> Result<String, String> {
-    if args.is_empty() {
-        return Err("usage: nib edit <NAME> <show|@file|-|--cmd CMD|append ROLE TEXT|compact [KEEP]>".into());
-    }
-    let tpath = dir.join("transcript.json");
-    match args[0].as_str() {
-        "show" => {
-            let _lock = TranscriptLock::acquire(dir).map_err(|e| format!("cannot lock transcript: {e}"))?;
-            fs::read_to_string(&tpath).map_err(|e| format!("cannot read {}: {e}", tpath.display()))
-        }
-        "compact" => {
-            let keep = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(6);
-            let _lock = TranscriptLock::acquire(dir).map_err(|e| format!("cannot lock transcript: {e}"))?;
-            let raw = fs::read_to_string(&tpath).map_err(|e| format!("cannot read {}: {e}", tpath.display()))?;
-            let v: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid transcript JSON: {e}"))?;
-            let mut msgs = validate_transcript_msgs(v)?;
-            let elided = elide_old(&mut msgs, keep);
-            let out = serde_json::to_string_pretty(&msgs).unwrap_or_default();
-            write_atomic(&tpath, &out);
-            Ok(format!("compacted {name}: elided {elided} stale outputs ({} msgs)", msgs.len()))
-        }
-        "append" => {
-            if args.len() < 3 {
-                return Err("usage: nib edit <NAME> append <role> <text|@file|->".into());
-            }
-            let role = args[1].trim();
-            if role.is_empty() {
-                return Err("role cannot be empty".into());
-            }
-            let joined = args[2..].join(" ");
-            let text = resolve_goal_text(&joined, stdin)?;
-            let _lock = TranscriptLock::acquire(dir).map_err(|e| format!("cannot lock transcript: {e}"))?;
-            let mut msgs = match fs::read_to_string(&tpath) {
-                Ok(raw) => {
-                    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid transcript JSON: {e}"))?;
-                    validate_transcript_msgs(v)?
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
-                Err(e) => return Err(format!("cannot read {}: {e}", tpath.display())),
-            };
-            msgs.push(json!({"role": role, "content": text}));
-            repair_pairs(&mut msgs);
-            let out = serde_json::to_string_pretty(&msgs).unwrap_or_default();
-            write_atomic(&tpath, &out);
-            Ok(format!("appended {role} to {name} ({} msgs)", msgs.len()))
-        }
-        "--cmd" => {
-            let cmd = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).ok_or_else(|| "missing command for --cmd".to_string())?;
-            let _lock = TranscriptLock::acquire(dir).map_err(|e| format!("cannot lock transcript: {e}"))?;
-            let raw = fs::read_to_string(&tpath).map_err(|e| format!("cannot read {}: {e}", tpath.display()))?;
-            let mut c = shell_command(cfg, cmd);
-            c.current_dir(root)
-                .env("NIB_TRANSCRIPT", &tpath)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut ch = c.spawn().map_err(|e| format!("cannot start edit command: {e}"))?;
-            if let Some(mut sin) = ch.stdin.take() {
-                let bytes = raw.into_bytes();
-                let w = thread::spawn(move || {
-                    let _ = sin.write_all(&bytes);
-                });
-                let output = ch.wait_with_output().map_err(|e| format!("edit command wait: {e}"))?;
-                let _ = w.join();
-                if !output.status.success() {
-                    let err = String::from_utf8_lossy(&output.stderr);
-                    return Err(format!("edit command exited {}: {}", output.status.code().unwrap_or(-1), truncate(err.trim(), 400)));
-                }
-                let v: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("edit command stdout was not valid JSON: {e}"))?;
-                let mut msgs = validate_transcript_msgs(v)?;
-                repair_pairs(&mut msgs);
-                let out = serde_json::to_string_pretty(&msgs).unwrap_or_default();
-                write_atomic(&tpath, &out);
-                Ok(format!("edited {name} via --cmd ({} msgs)", msgs.len()))
-            } else {
-                Err("cannot open stdin for edit command".into())
-            }
-        }
-        spec => {
-            let raw = resolve_goal_text(spec, stdin)?;
-            let v: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid transcript JSON: {e}"))?;
-            let mut msgs = validate_transcript_msgs(v)?;
-            repair_pairs(&mut msgs);
-            let _lock = TranscriptLock::acquire(dir).map_err(|e| format!("cannot lock transcript: {e}"))?;
-            let out = serde_json::to_string_pretty(&msgs).unwrap_or_default();
-            write_atomic(&tpath, &out);
-            Ok(format!("updated {name} transcript ({} msgs)", msgs.len()))
-        }
-    }
-}
-
-fn cmd_edit(root: &Path, args: &[String]) -> i32 {
-    let Some(name) = args.first() else {
-        die("usage: nib edit <NAME> <show|@file|-|--cmd CMD|append ROLE TEXT|compact [KEEP]>");
-    };
-    validate_agent_name(name).unwrap_or_else(|e| die(&e));
-    let dir = agents_dir(root).join(name);
-    let cfg = load_config(root, &[]);
-    match edit_transcript(root, &dir, name, &cfg, &args[1..], &mut io::stdin().lock()) {
-        Ok(msg) => {
-            println!("{msg}");
-            0
-        }
-        Err(e) => {
-            eprintln!("nib: {e}");
-            1
-        }
-    }
-}
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum SlashAction {
     Continue,
     Exit,
 }
 
-fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> SlashAction {
+fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
@@ -5321,33 +4803,13 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
         "/help" | "/h" | "/?" => {
             println!("Interactive commands:");
             println!("  /help               show this help");
-            println!("  /goal [cmd|text]    autonomous loop (status|pause|resume|clear|[--max-tokens N] <goal>)");
-            println!("  /skills             list discovered SKILL.md files");
-            println!("  /ls                 list agents (status, turn, cost, min)");
             println!("  /diff               show git status and diff in workspace");
-            println!("  /compact [keep]     elide stale tool outputs (default keep=6)");
             println!("  /cost               show tokens, cached tokens, cost, transcript size");
             println!("  /model [NAME]       show or switch model for next turn");
-            println!("  /msg <NAME|all> <t> send an inbox message to another agent");
             println!("  /clear              reset conversation history for a new task");
             println!("  /exit | /quit       save state and exit");
             println!("  !<cmd>              run a local shell command without calling the model");
             println!("  <line>\\             continue prompt across multiple lines");
-        }
-        "/skills" => {
-            let sk = find_skills(root, home_dir().as_deref());
-            if sk.is_empty() {
-                println!("(no skills found in .nib/skills/ or ~/.config/nib/skills/)");
-            } else {
-                for (n, d, p) in sk {
-                    println!("  {n:<28} {d} ({})", p.display());
-                }
-            }
-        }
-        "/ls" => {
-            if bin_dispatch(root, "ls", &[]).is_none() {
-                cmd_ls(root);
-            }
         }
         "/diff" => {
             let run_git = |args: &[&str]| -> String {
@@ -5375,17 +4837,8 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                 }
             }
         }
-        "/compact" => {
-            let keep: usize = rest.parse().unwrap_or(6);
-            let before_bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
-            let elided = elide_old(&mut agent.msgs, keep);
-            let after_bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
-            agent.event("compacted", json!({"elided": elided, "before": before_bytes, "after": after_bytes, "keep": keep}));
-            agent.save("idle");
-            println!("compacted: elided {elided} stale tool outputs ({before_bytes} -> {after_bytes} B, {} msgs)", agent.msgs.len());
-        }
         "/cost" => {
-            let bytes = serde_json::to_string(&agent.msgs).map(|s| s.len()).unwrap_or(0);
+            let bytes = agent.disk.len();
             let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
             let pct = agent.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
             println!(
@@ -5402,9 +4855,6 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                 agent.start.elapsed().as_secs(),
                 bytes
             );
-            if let Some(ref parent) = agent.parent_chat {
-                println!("parent_chat={parent}");
-            }
             if agent.by_model.len() > 1 {
                 for (m, st) in &agent.by_model {
                     println!(
@@ -5447,80 +4897,26 @@ fn handle_slash(agent: &mut Agent, root: &Path, name: &str, line: &str) -> Slash
                     let new_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
                     if prev_model != new_model {
                         agent.record_model_switch(&prev_model, &new_model, "interactive");
-                        agent.save("idle");
+                        agent.save("running", None);
                     }
                     println!("model -> {new_model}");
                 }
             }
         }
-        "/msg" => {
-            let mut mp = rest.splitn(2, char::is_whitespace);
-            let to = mp.next().unwrap_or("").trim();
-            let text = mp.next().unwrap_or("").trim();
-            if to.is_empty() || text.is_empty() {
-                println!("usage: /msg <NAME|all> <text>");
-            } else {
-                let margs = vec![to.to_string(), text.to_string()];
-                if bin_dispatch(root, "msg", &margs).is_none() {
-                    cmd_msg(root, &margs);
-                }
-            }
-        }
         "/clear" => {
             {
-                let _lock = TranscriptLock::acquire(&agent.dir).ok();
-                let _ = fs::remove_file(agent.dir.join("transcript.json"));
+                let _lock = Flock::acquire(&agent.dir.join("transcript.lock")).ok();
+                let _ = fs::remove_file(agent.dir.join(TRANSCRIPT));
             }
             agent.msgs.clear();
+            agent.pending.clear();
+            agent.disk.clear();
             agent.ctx = 0;
-            agent.last_written.clear();
-            let _ = clear_goal(&agent.dir);
-            agent.save("idle");
+            agent.save("running", None);
             println!("conversation cleared");
         }
-        "/goal" => match parse_goal_cmd(rest) {
-            GoalCmd::Status => println!("{}", format_goal_status(read_goal(&agent.dir).as_ref())),
-            GoalCmd::Clear => {
-                if clear_goal(&agent.dir) {
-                    println!("goal cleared");
-                } else {
-                    println!("no active goal");
-                }
-            }
-            GoalCmd::Pause => {
-                if let Some(mut g) = read_goal(&agent.dir) {
-                    g["status"] = json!("paused");
-                    g["updatedAtMs"] = json!(now_ms() as u64);
-                    write_goal(&agent.dir, &g);
-                    println!("{}", format_goal_status(Some(&g)));
-                } else {
-                    println!("no active goal");
-                }
-            }
-            GoalCmd::Resume => {
-                let Some(mut g) = read_goal(&agent.dir) else {
-                    println!("no active goal to resume");
-                    return SlashAction::Continue;
-                };
-                if g["status"].as_str() == Some("complete") {
-                    println!("goal is already complete; set a new /goal or /goal clear first");
-                    return SlashAction::Continue;
-                }
-                g["status"] = json!("active");
-                g["updatedAtMs"] = json!(now_ms() as u64);
-                write_goal(&agent.dir, &g);
-                agent.event("goal_resume", json!({"objective": g["objective"]}));
-                let _ = run_goal_loop(agent, root, name, None);
-            }
-            GoalCmd::Set { objective, prompt, token_budget } => {
-                let g = new_goal_record(&objective, token_budget);
-                write_goal(&agent.dir, &g);
-                agent.event("goal_set", json!({"objective": objective, "tokenBudget": token_budget}));
-                let _ = run_goal_loop(agent, root, name, Some(&prompt));
-            }
-        },
         "/exit" | "/quit" => {
-            agent.save("done");
+            agent.save("stopped", None);
             return SlashAction::Exit;
         }
         _ => println!("unknown command {cmd} (try /help)"),
@@ -5575,22 +4971,20 @@ fn interactive_resume_notice(agent: &Agent, name: &str) -> Option<String> {
     ))
 }
 
-fn run_interactive_loop(
-    agent: &mut Agent,
-    root: &Path,
-    name: &str,
-    initial_goal: Option<&str>,
-    reader: &mut dyn BufRead,
-) -> i32 {
+fn run_interactive_loop(agent: &mut Agent, root: &Path, name: &str, reader: &mut dyn BufRead) -> i32 {
     let ver = env!("CARGO_PKG_VERSION");
     let mod_s = agent.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
-    let skills = find_skills(root, home_dir().as_deref());
-    if agent.color {
-        println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills (\x1b[36m/skills\x1b[0m)", skills.len());
-        println!("\x1b[2mcommands: /help /goal /skills /ls /diff /model /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
+    let skills = if agent.cfg["skills"].as_str() == Some("off") {
+        vec![]
     } else {
-        println!("nib {ver} · {mod_s} · {} skills (/skills)", skills.len());
-        println!("commands: /help /goal /skills /ls /diff /model /cost /clear /exit · Ctrl+C interrupts turn");
+        find_skills_with(root, home_dir().as_deref(), &agent.cfg["skills"])
+    };
+    if agent.color {
+        println!("\x1b[38;5;208m\x1b[1mnib {ver}\x1b[0m · {mod_s} · {} skills", skills.len());
+        println!("\x1b[2mcommands: /help /diff /model /cost /clear /exit · Ctrl+C interrupts turn\x1b[0m");
+    } else {
+        println!("nib {ver} · {mod_s} · {} skills", skills.len());
+        println!("commands: /help /diff /model /cost /clear /exit · Ctrl+C interrupts turn");
     }
     if let Some(notice) = interactive_resume_notice(agent, name) {
         if agent.color {
@@ -5601,18 +4995,14 @@ fn run_interactive_loop(
     }
 
     let run_prompt = |agent: &mut Agent, prompt_text: &str| {
-        if agent.msgs.is_empty() {
-            let tpath = agent.dir.join("transcript.json");
-            agent.msgs = build_initial_messages(root, &agent.cfg, name, &tpath, prompt_text);
-        } else {
-            agent.msgs.push(json!({"role": "user", "content": prompt_text}));
+        if agent.task.is_empty() {
+            agent.task = truncate(prompt_text, 200).to_string();
         }
+        agent.push_msg(json!({"role": "user", "content": prompt_text}));
         let _ = agent.run();
+        // The session stays open for the next prompt, so it is running again.
+        agent.save("running", None);
     };
-
-    if let Some(g) = initial_goal.map(str::trim).filter(|s| !s.is_empty()) {
-        run_prompt(agent, g);
-    }
 
     loop {
         println!("\n{}", agent.status_bar());
@@ -5630,7 +5020,7 @@ fn run_interactive_loop(
         let input = match read_interactive_input(agent, reader) {
             Ok(None) => {
                 println!();
-                agent.save("done");
+                agent.save("stopped", None);
                 return 0;
             }
             Ok(Some(s)) => s,
@@ -5644,7 +5034,7 @@ fn run_interactive_loop(
             }
             Err(e) => {
                 eprintln!("nib: input error: {e}");
-                agent.save("error");
+                agent.save("errored", Some("input error"));
                 return 1;
             }
         };
@@ -5653,7 +5043,7 @@ fn run_interactive_loop(
             continue;
         }
         if trimmed.starts_with('/') {
-            if handle_slash(agent, root, name, trimmed) == SlashAction::Exit {
+            if handle_slash(agent, root, trimmed) == SlashAction::Exit {
                 return 0;
             }
             continue;
@@ -5677,16 +5067,14 @@ fn run_interactive_loop(
     }
 }
 
-fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
-    let parsed = parse_run_args(args, false).unwrap_or_else(|e| die(&e));
+fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 {
+    let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
-    if parsed.goal.as_deref().is_some_and(|g| g == "-" || g == "@-") {
-        die("stdin goal '-' is for headless mode (use nib -p -)");
-    }
     let dir = agents_dir(root).join(&name);
-    if alive(read_meta(&dir)["pid"].as_i64().unwrap_or(0)) && read_meta(&dir)["status"] == "running" {
-        die(&format!("agent {name} is already running; use nib msg {name} <text>"));
+    if is_running(&root.join(".nib/agents.jsonl"), &name) {
+        die(&format!("agent {name} is already running; nib -n {name} <text> sends it a message"));
     }
     fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
     if parsed.fresh {
@@ -5707,232 +5095,165 @@ fn cmd_interactive(root: &Path, args: &[String]) -> i32 {
         }
     }
     check_model_configured(&cfg);
-    let goal_text = parsed
-        .goal
-        .as_deref()
-        .map(|g| resolve_goal_text(g, &mut io::empty()).unwrap_or_else(|e| die(&e)));
     setup_agent_env(root, &name);
     install_sigint_handler();
-    let mut a = open_agent(dir, cfg, true, true);
+    let mut a = open_agent(root, dir, true, cfg, parent, true, true).unwrap_or_else(|e| die(&e));
+    a.cwd = launch_cwd;
     a.event("start", json!({"model": a.cfg["model"], "interactive": true}));
-    run_interactive_loop(&mut a, root, &name, goal_text.as_deref(), &mut locked)
+    run_interactive_loop(&mut a, root, &name, &mut locked)
 }
 
-fn cmd_ls(root: &Path) {
-    println!("{:<16} {:<8} {:>5} {:>9} {:>7}", "NAME", "STATUS", "TURN", "COST", "MIN");
-    for n in agent_names(root) {
-        let m = read_meta(&agents_dir(root).join(&n));
-        let mut st = m["status"].as_str().unwrap_or("new").to_string();
-        if st == "running" && !alive(m["pid"].as_i64().unwrap_or(0)) {
-            st = "dead".into();
+/// Read the task text: `-` or `@-` is stdin, `@path` is a file, anything else is the text itself.
+fn resolve_task_text(task: &str, stdin: &mut dyn Read) -> Result<String, String> {
+    if task == "-" || task == "@-" {
+        let mut s = String::new();
+        stdin.read_to_string(&mut s).map_err(|e| format!("cannot read stdin: {e}"))?;
+        if s.trim().is_empty() {
+            return Err("empty task on stdin".into());
         }
-        println!(
-            "{:<16} {:<8} {:>5} {:>9} {:>7.1}",
-            n,
-            st,
-            m["turn"].as_u64().unwrap_or(0),
-            format!("${:.4}", m["cost_usd"].as_f64().unwrap_or(0.0)),
-            m["elapsed_s"].as_f64().unwrap_or(0.0) / 60.0
-        );
-    }
-}
-
-fn cmd_msg(root: &Path, args: &[String]) {
-    if args.len() < 2 {
-        die("usage: nib msg <NAME|all> <text>");
-    }
-    let from = env::var("NIB_AGENT").unwrap_or_else(|_| "user".into());
-    let text = format!("[message from {from}] {}", args[1..].join(" "));
-    let targets: Vec<String> = if args[0] == "all" {
-        agent_names(root).into_iter().filter(|n| *n != from).collect()
+        Ok(s)
+    } else if let Some(p) = task.strip_prefix('@') {
+        fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))
     } else {
-        vec![args[0].clone()]
-    };
-    for t in targets {
-        let inbox = agents_dir(root).join(&t).join("inbox");
-        if !inbox.is_dir() {
-            eprintln!("nib: no agent {t}");
-            continue;
-        }
-        let stem = format!("{:020}-{}", now_ms(), process::id());
-        let tmp = inbox.join(format!("{stem}.tmp"));
-        if fs::write(&tmp, &text).and_then(|_| fs::rename(&tmp, inbox.join(format!("{stem}.msg")))).is_ok() {
-            println!("sent to {t}");
-        }
+        Ok(task.to_string())
     }
 }
 
-fn cmd_tail(root: &Path, args: &[String]) {
-    let name = args.first().unwrap_or_else(|| die("usage: nib tail <NAME> [N]"));
-    let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
-    let s = fs::read_to_string(agents_dir(root).join(name).join("events.jsonl")).unwrap_or_else(|_| die("no such agent"));
-    let lines: Vec<&str> = s.lines().collect();
-    for l in &lines[lines.len().saturating_sub(n)..] {
-        println!("{}", truncate(l, 400));
+/// Ping a running agent: append one user message to its transcript under the
+/// lock. The agent reads the file again before its next model step.
+fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
+    let tpath = dir.join(TRANSCRIPT);
+    let why = |e: io::Error| format!("cannot write {}: {e}", tpath.display());
+    let _lock = Flock::acquire(&dir.join("transcript.lock")).map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(&tpath).map_err(why)?;
+    let mut line = String::new();
+    if fs::read_to_string(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with('\n')) {
+        line.push('\n');
     }
+    line.push_str(&json!({"role": "user", "content": text}).to_string());
+    line.push('\n');
+    f.write_all(line.as_bytes()).map_err(why)?;
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "ping", "from": from, "text": truncate(text, 2000)}));
+    }
+    Ok(())
 }
 
-fn cmd_stop(root: &Path, args: &[String]) {
-    let name = args.first().unwrap_or_else(|| die("usage: nib stop <NAME>"));
-    let dir = agents_dir(root).join(name);
-    let mut m = read_meta(&dir);
-    let pid = m["pid"].as_i64().unwrap_or(0);
-    if alive(pid) && m["status"] == "running" {
-        #[cfg(unix)]
+/// A headless run started from an agent's `bash` tool inherits the tool's
+/// pipes, and the tool call cannot return while this process holds them open.
+/// Such a run sends its output to `out/nib.log`, unless the caller already
+/// sent it somewhere that is not a pipe.
+#[cfg(unix)]
+fn detach_output_from_tool(dir: &Path, started_by_agent: bool) {
+    use std::os::unix::io::AsRawFd;
+    if !started_by_agent {
+        return;
+    }
+    let mut st = unsafe { std::mem::zeroed() };
+    let piped = unsafe { libc::fstat(1, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO };
+    if !piped {
+        return;
+    }
+    if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("out").join("nib.log")) {
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::dup2(f.as_raw_fd(), 1);
+            libc::dup2(f.as_raw_fd(), 2);
         }
-        #[cfg(windows)]
-        if let Ok(p) = u32::try_from(pid) {
-            win::terminate(p);
-        }
-        m["status"] = json!("stopped");
-        write_atomic(&dir.join("meta.json"), &m.to_string());
-        println!("stopped {name}");
-    } else {
-        println!("{name} is not running");
     }
+}
+
+/// Run one task and exit when it ends: `nib [-m MODEL] [-n NAME] <task|@file|->`.
+/// A task sent to a running agent is a ping: the text is appended to its
+/// transcript and this command returns at once. A stopped or errored agent
+/// wakes with the text as its next user message.
+fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
+    let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
+    validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
+    let name = parsed.name;
+    let task = match parsed.task.as_deref() {
+        Some(t) => t,
+        None if !io::stdin().is_terminal() => "-",
+        None => die("usage: nib [-m MODEL] [-n NAME] <task|@file|->"),
+    };
+    let task_text = {
+        let mut stdin = io::stdin().lock();
+        resolve_task_text(task, &mut stdin).unwrap_or_else(|e| die(&e))
+    };
+    if task_text.trim().is_empty() {
+        die("empty task");
+    }
+    let dir = agents_dir(root).join(&name);
+    // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
+    if is_running(&root.join(".nib/agents.jsonl"), &name) {
+        if parsed.fresh {
+            die(&format!("agent {name} is already running; --fresh needs a stopped agent"));
+        }
+        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        eprintln!("nib: sent to {name} (running)");
+        return 0;
+    }
+    let mut cfg = load_config(root, &parsed.over);
+    check_model_configured(&cfg);
+    let no_tools = cfg["no_tools"].as_bool() == Some(true);
+    if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
+        cfg["max_turns"] = json!(1);
+    }
+    let ephemeral = no_tools && !parsed.name_explicit;
+    let mut a = if ephemeral {
+        open_ephemeral_agent(root, dir, cfg)
+    } else {
+        fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
+        if parsed.fresh {
+            clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
+        }
+        setup_agent_env(root, &name);
+        #[cfg(unix)]
+        detach_output_from_tool(&dir, parent.is_some());
+        open_agent(root, dir, true, cfg, parent, false, false).unwrap_or_else(|e| die(&e))
+    };
+    a.cwd = launch_cwd;
+    if a.task.is_empty() {
+        a.task = truncate(&task_text, 200).to_string();
+    }
+    a.event("start", json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}));
+    a.push_msg(json!({"role": "user", "content": task_text}));
+    a.run()
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
+    let parent = env::var("NIB_AGENT").ok().filter(|s| !s.trim().is_empty());
     let root = find_root();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                cmd_interactive(&root, &[])
+                cmd_interactive(&root, &[], parent)
             } else {
-                println!("{HELP}");
-                0
+                cmd_task(&root, &[], parent)
             }
         }
-        Some("-h") | Some("--help") | Some("help") => {
+        Some("-h") | Some("--help") => {
             println!("{HELP}");
             0
         }
-        Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..]),
-        Some("-p") | Some("--print") => {
-            let mut rest = args[1..].to_vec();
-            if parse_run_args(&rest, true).is_ok_and(|p| p.goal.is_none()) {
-                if !io::stdin().is_terminal() {
-                    let has_existing_transcript = parse_run_args(&rest, true).is_ok_and(|p| {
-                        !p.fresh
-                            && fs::read_to_string(agents_dir(&root).join(&p.name).join("transcript.json"))
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-                                .is_some_and(|v| !v.is_empty())
-                    });
-                    let mut stdin_peek = String::new();
-                    if io::stdin().read_to_string(&mut stdin_peek).is_ok() && !stdin_peek.trim().is_empty() {
-                        let p = root.join(format!(".nib/.stdin-goal-{}.tmp", process::id()));
-                        let _ = fs::create_dir_all(root.join(".nib"));
-                        if fs::write(&p, &stdin_peek).is_ok() {
-                            rest.push(format!("@{}", p.display()));
-                        } else {
-                            rest.push("-".to_string());
-                        }
-                    } else if !has_existing_transcript {
-                        die("empty goal on stdin");
-                    }
-                } else {
-                    let has_existing_transcript = parse_run_args(&rest, true).is_ok_and(|p| {
-                        !p.fresh
-                            && fs::read_to_string(agents_dir(&root).join(&p.name).join("transcript.json"))
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-                                .is_some_and(|v| !v.is_empty())
-                    });
-                    if !has_existing_transcript {
-                        die("usage: nib -p [-m MODEL] [--fresh] <goal|@file|-> [key=value ...]");
-                    }
-                }
-            }
-            let code = bin_dispatch(&root, "run", &rest).unwrap_or_else(|| cmd_run(&root, &rest));
-            let _ = fs::remove_file(root.join(format!(".nib/.stdin-goal-{}.tmp", process::id())));
-            code
-        }
+        Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..], parent),
+        Some("-p") | Some("--print") => cmd_task(&root, &args[1..], parent),
+        Some("--acp") => cmd_acp(&root),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Some("init") => {
-            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let env_root = env::var("NIB_ROOT").ok();
-            let target = init_root_from(&cwd, env_root.as_deref());
-            cmd_init(&target);
-            0
-        }
-        Some("setup") => cmd_setup(&root, &args[1..]),
-        Some("models") => cmd_models(&root, &args[1..]),
-        Some("acp") => cmd_acp(&root),
-        Some("goal") => cmd_goal(&root, &args[1..]),
-        Some("skills") => {
-            let home = home_dir();
-            for (n, d, p) in find_skills(&root, home.as_deref()) {
-                println!("{n}\t{d}\t{}", p.display());
-            }
-            0
-        }
-        // Reserved kernel commands: always built-in, never dispatched to
-        // .nib/bin/, so scaffold scripts can call back without recursing.
-        Some("_run") => cmd_run(&root, &args[1..]),
-        Some("_edit") => cmd_edit(&root, &args[1..]),
-        Some("_ls") => {
-            cmd_ls(&root);
-            0
-        }
-        Some("_msg") => {
-            cmd_msg(&root, &args[1..]);
-            0
-        }
-        Some("_tail") => {
-            cmd_tail(&root, &args[1..]);
-            0
-        }
-        Some("_stop") => {
-            cmd_stop(&root, &args[1..]);
-            0
-        }
-        Some("say") => bin_dispatch(&root, "say", &args[1..]).unwrap_or_else(|| {
-            eprintln!("nib: no .nib/bin/say; run `nib init` or use `nib -p --no-tools`");
-            2
-        }),
-        // Scaffold commands: run .nib/bin/<cmd> if present, else the built-in.
-        Some(c @ ("run" | "edit" | "ls" | "msg" | "tail" | "stop")) => {
-            if let Some(code) = bin_dispatch(&root, c, &args[1..]) {
-                code
-            } else {
-                match c {
-                    "run" => cmd_run(&root, &args[1..]),
-                    "edit" => cmd_edit(&root, &args[1..]),
-                    "ls" => {
-                        cmd_ls(&root);
-                        0
-                    }
-                    "msg" => {
-                        cmd_msg(&root, &args[1..]);
-                        0
-                    }
-                    "tail" => {
-                        cmd_tail(&root, &args[1..]);
-                        0
-                    }
-                    _ => {
-                        cmd_stop(&root, &args[1..]);
-                        0
-                    }
-                }
-            }
-        }
-        // Bare goal or interactive options without a positional goal.
+        // Interactive when there is no task and a person is at the terminal; otherwise a task run.
         Some(_) => {
-            if parse_run_args(&args, true).is_ok_and(|p| p.goal.is_none() && !p.detach)
+            if parse_run_args(&args).is_ok_and(|p| p.task.is_none())
                 && io::stdin().is_terminal()
                 && io::stdout().is_terminal()
             {
-                cmd_interactive(&root, &args)
+                cmd_interactive(&root, &args, parent)
             } else {
-                bin_dispatch(&root, "run", &args).unwrap_or_else(|| cmd_run(&root, &args))
+                cmd_task(&root, &args, parent)
             }
         }
     };
@@ -5943,6 +5264,8 @@ fn main() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -5958,12 +5281,39 @@ mod tests {
         }
     }
 
+    /// An agent that holds `msgs` as if it had read them from disk.
     fn test_agent(dir: PathBuf, cfg: Value, msgs: Vec<Value>) -> Agent {
+        fs::create_dir_all(&dir).unwrap();
+        let disk = transcript_to_jsonl(&msgs);
+        if !disk.is_empty() {
+            fs::write(dir.join(TRANSCRIPT), &disk).unwrap();
+        }
+        // Under `.nib/agents/<name>` the root is three levels up.
+        let is_nib_agents = dir.parent().and_then(Path::file_name).and_then(|f| f.to_str()) == Some("agents")
+            && dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|f| f.to_str())
+                == Some(".nib");
+        let root = if is_nib_agents {
+            dir.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf)
+        } else {
+            dir.parent().map(Path::to_path_buf)
+        }
+        .unwrap_or_else(|| dir.clone());
+        let cwd = root.clone();
+        let name = dir.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
         Agent {
             dir,
+            root,
+            cwd,
+            name,
+            registry: PathBuf::new(),
             cfg,
             msgs,
-            last_written: String::new(),
+            disk,
+            pending: vec![],
             turn: 0,
             tok_in: 0,
             tok_out: 0,
@@ -5971,7 +5321,10 @@ mod tests {
             empties: 0,
             ctx: 0,
             cost: 0.0,
-            parent_chat: None,
+            parent: None,
+            task: String::new(),
+            started_ms: 0,
+            last_error: String::new(),
             by_model: BTreeMap::new(),
             model_switches: vec![],
             start: Instant::now(),
@@ -6065,23 +5418,6 @@ mod tests {
         let mut ok = m.clone();
         repair_pairs(&mut ok);
         assert_eq!(ok, m);
-    }
-
-    #[test]
-    fn test_elide_old_cuts_only_stale_tool_outputs() {
-        let big = "x".repeat(5000);
-        let mut msgs = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": big.clone()})];
-        for i in 0..10 {
-            msgs.push(json!({"role": "assistant", "content": big.clone()}));
-            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big.clone()}));
-        }
-        let n = elide_old(&mut msgs, 12);
-        assert_eq!(n, 4);
-        assert_eq!(msgs[1]["content"].as_str().unwrap().len(), 5000);
-        assert!(msgs[3]["content"].as_str().unwrap().len() < 500);
-        assert_eq!(msgs[2]["content"].as_str().unwrap().len(), 5000);
-        assert_eq!(msgs[21]["content"].as_str().unwrap().len(), 5000);
-        assert_eq!(elide_old(&mut msgs, 12), 0);
     }
 
     #[test]
@@ -6249,61 +5585,48 @@ mod tests {
     }
 
     #[test]
-    fn test_write_scaffold_no_clobber() {
-        let tmp = TempDir::new("scaffold");
-        cmd_init(&tmp.0);
-        let run_path = tmp.0.join(".nib/bin/run");
-        assert!(run_path.is_file());
-        #[cfg(unix)]
-        assert_ne!(fs::metadata(&run_path).unwrap().permissions().mode() & 0o111, 0);
-
-        fs::write(&run_path, "#!/bin/sh\n# custom\n").unwrap();
-        cmd_init(&tmp.0);
-        assert_eq!(fs::read_to_string(&run_path).unwrap(), "#!/bin/sh\n# custom\n");
-    }
-
-    #[test]
     fn test_write_nib_agents_md_no_clobber() {
         let tmp = TempDir::new("nib-agents-md");
-        cmd_init(&tmp.0);
+        write_nib_agents_md(&tmp.0);
         let p = tmp.0.join(".nib/AGENTS.md");
         assert_eq!(fs::read_to_string(&p).unwrap(), NIB_AGENTS_MD);
         assert!(NIB_AGENTS_MD.contains("## Primitives"));
         assert!(NIB_AGENTS_MD.contains("## Concepts"));
 
         fs::write(&p, "# my rules\n").unwrap();
-        cmd_init(&tmp.0);
+        write_nib_agents_md(&tmp.0);
         assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
     }
 
     #[test]
-    fn test_drain_inbox_and_reload_if_edited() {
-        let tmp = TempDir::new("inbox");
+    fn test_transcript_edit_is_adopted_or_rejected() {
+        let tmp = TempDir::new("transcript-edit");
         let dir = tmp.0.join("agent");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let mut agent = test_agent(dir.clone(), defaults(), vec![json!({"role": "system", "content": "s"})]);
-        agent.save("running");
+        let mut agent = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "first"})]);
+        assert!(agent.save("running", None));
 
-        fs::write(dir.join("inbox/002.msg"), "second").unwrap();
-        fs::write(dir.join("inbox/001.msg"), "first").unwrap();
-        agent.drain_inbox();
-        assert_eq!(agent.msgs.len(), 3);
-        assert_eq!(agent.msgs[1]["content"], "first");
-        assert_eq!(agent.msgs[2]["content"], "second");
-        assert!(dir.join("inbox/delivered/001.msg").is_file());
-
-        fs::write(dir.join("transcript.json"), r#"[{"role":"user","content":"trimmed"}]"#).unwrap();
-        assert!(agent.reload_if_edited().is_none());
+        // An edit made under the lock replaces what nib holds.
+        fs::write(dir.join(TRANSCRIPT), "{\"role\":\"user\",\"content\":\"trimmed\"}\n").unwrap();
+        assert!(agent.save("running", None));
         assert_eq!(agent.msgs.len(), 1);
         assert_eq!(agent.msgs[0]["content"], "trimmed");
 
-        fs::write(dir.join("transcript.json"), "{not-json").unwrap();
-        if let Some(w) = agent.reload_if_edited() {
-            agent.msgs.push(w);
-        }
-        assert_eq!(agent.msgs.len(), 2);
-        assert!(agent.msgs[1]["content"].as_str().unwrap().contains("not a valid JSON list"));
+        // A file that does not parse is left as written: nib keeps its own
+        // view in `transcript.nib.jsonl` and is recorded as `errored`.
+        fs::write(dir.join(TRANSCRIPT), "{not-json").unwrap();
+        assert!(!agent.save("running", None));
+        assert_eq!(read_meta(&dir)["status"], "errored");
+        assert_eq!(read_meta(&dir)["reason"], "invalid_transcript");
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), "{not-json");
+        assert_eq!(fs::read_to_string(dir.join("transcript.nib.jsonl")).unwrap(), transcript_to_jsonl(&agent.msgs));
+        assert_eq!(agent.msgs[0]["content"], "trimmed");
+
+        let kinds: Vec<String> = fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["kind"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(kinds, vec!["transcript_edited".to_string(), "transcript_edit_rejected".to_string()]);
     }
 
     #[test]
@@ -6347,7 +5670,7 @@ mod tests {
         assert_eq!(reqs.len(), 5);
         assert!(reqs[0].0.starts_with("POST /v1/chat/completions"));
         assert!(agent.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("nib_ok")));
-        assert_eq!(read_meta(&dir)["status"], "done");
+        assert_eq!(read_meta(&dir)["status"], "stopped");
     }
 
     #[test]
@@ -6388,7 +5711,7 @@ mod tests {
         assert!(r1.2.to_ascii_lowercase().contains("anthropic-version: 2023-06-01"));
         assert_eq!(r2.1["messages"][2]["content"][0]["type"], "tool_result");
         assert!(r2.1["messages"][2]["content"][0]["content"].as_str().unwrap().contains("anth_ok"));
-        assert_eq!(read_meta(&dir)["status"], "done");
+        assert_eq!(read_meta(&dir)["status"], "stopped");
     }
 
     #[test]
@@ -6398,7 +5721,7 @@ mod tests {
         fs::create_dir_all(dir.join("inbox")).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
 
-        let tpath = dir.join("transcript.json");
+        let tpath = dir.join(TRANSCRIPT);
         let py = test_python();
         let mut hex = String::new();
         for b in tpath.to_string_lossy().as_bytes() {
@@ -6406,7 +5729,7 @@ mod tests {
             let _ = write!(hex, "{b:02x}");
         }
         let edit_cmd = format!(
-            "{py} -c \"import json,pathlib;p=pathlib.Path(bytes.fromhex('{hex}').decode());d=json.loads(p.read_text());p.write_text(json.dumps([d[0],d[1],d[-1]]))\""
+            "{py} -c \"import pathlib;p=pathlib.Path(bytes.fromhex('{hex}').decode());lines=[l for l in p.read_text().splitlines() if l.strip()];p.write_text(lines[0]+'\\n')\""
         );
 
         let (base, rx, handle) = spawn_mock_http(vec![
@@ -6437,7 +5760,7 @@ mod tests {
         let mut agent = test_agent(
             dir.clone(),
             cfg,
-            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "compact"})],
+            vec![json!({"role": "user", "content": "compact"})],
         );
         assert_eq!(agent.run(), 0);
         handle.join().unwrap();
@@ -6519,11 +5842,11 @@ print(json.dumps(out))
         let mut agent = test_agent(
             dir.clone(),
             cfg,
-            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "go"})],
+            vec![json!({"role": "user", "content": "go"})],
         );
         assert_eq!(agent.run(), 0);
         let meta = read_meta(&dir);
-        assert_eq!(meta["status"], "done");
+        assert_eq!(meta["status"], "stopped");
         assert_eq!(meta["tok_cached"], 19);
         assert!(agent.meter().contains("(19 cached)"));
 
@@ -6572,30 +5895,23 @@ print(json.dumps(out))
 
         let req = rx.recv().unwrap();
         assert_eq!(req.1["reasoning_effort"], "medium");
-        assert_eq!(read_meta(&dir)["status"], "done");
+        assert_eq!(read_meta(&dir)["status"], "stopped");
         assert_eq!(read_meta(&dir)["turn"], 1);
     }
 
     #[test]
     fn test_resume_preserves_counters_from_meta() {
         let tmp = TempDir::new("resume-meta");
-        let dir = tmp.0.join("main");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let mut a1 = test_agent(
-            dir.clone(),
-            defaults(),
-            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "first"})],
-        );
+        let mut a1 = test_agent(tmp.0.join("main"), defaults(), vec![json!({"role": "user", "content": "first"})]);
         a1.turn = 3;
         a1.tok_in = 100;
         a1.tok_out = 25;
         a1.tok_cached = 40;
         a1.ctx = 125;
         a1.cost = 0.015;
-        a1.save("done");
+        assert!(a1.save("stopped", None));
 
-        let prev = read_meta(&dir);
+        let prev = read_meta(&a1.dir);
         let (base, _rx, handle) = spawn_mock_http(vec![(
             200,
             json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "resumed ok"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 30}}}),
@@ -6604,42 +5920,17 @@ print(json.dumps(out))
         cfg["model"] = json!("test-model");
         cfg["api_base"] = json!(base);
         cfg["api_format"] = json!("openai");
-        let mut a2 = Agent {
-            dir: dir.clone(),
-            cfg,
-            msgs: vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "follow up"})],
-            last_written: String::new(),
-            turn: prev["turn"].as_u64().unwrap_or(0),
-            tok_in: prev["tok_in"].as_u64().unwrap_or(0),
-            tok_out: prev["tok_out"].as_u64().unwrap_or(0),
-            tok_cached: prev["tok_cached"].as_u64().unwrap_or(0),
-            empties: 0,
-            ctx: prev["ctx"].as_u64().unwrap_or(0),
-            cost: prev["cost_usd"].as_f64().unwrap_or(0.0),
-            parent_chat: None,
-            by_model: BTreeMap::new(),
-            model_switches: vec![],
-            start: Instant::now(),
-            bg: 0,
-            quiet: true,
-            interactive: false,
-            ephemeral: false,
-            color: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            use_global_cancel: false,
-            retry_base_ms: 1,
-            last_cmd: String::new(),
-            repeats: 0,
-            acp_sink: None,
-            work_dir: None,
-        };
+        let mut a2 = open_agent(&tmp.0, a1.dir.clone(), false, cfg, None, false, false).unwrap();
+        a2.quiet = true;
+        a2.push_msg(json!({"role": "user", "content": "follow up"}));
         assert_eq!(a2.run(), 0);
         handle.join().unwrap();
-        let meta = read_meta(&dir);
+        let meta = read_meta(&a1.dir);
         assert_eq!(meta["turn"], 4);
         assert_eq!(meta["tok_in"], 150);
         assert_eq!(meta["tok_out"], 35);
         assert_eq!(meta["tok_cached"], 70);
+        assert_eq!(prev["started"], meta["started"]);
     }
 
     #[test]
@@ -6823,15 +6114,15 @@ print(json.dumps(out))
         let mut agent = test_agent(dir.clone(), cfg, vec![]);
         agent.interactive = true;
 
-        let script = "/help\n/skills\n/ls\nrun echo check\n/cost\n/compact 2\nnow finish up\n/exit\n";
+        let script = "/help\nrun echo check\n/cost\nnow finish up\n/exit\n";
         let mut cursor = io::Cursor::new(script.as_bytes());
-        let rc = run_interactive_loop(&mut agent, root, "main", None, &mut cursor);
+        let rc = run_interactive_loop(&mut agent, root, "main", &mut cursor);
         handle.join().unwrap();
 
         assert_eq!(rc, 0);
         assert_eq!(agent.turn, 3);
         assert_eq!(agent.tok_cached, 90);
-        assert_eq!(read_meta(&dir)["status"], "done");
+        assert_eq!(read_meta(&dir)["status"], "stopped");
         assert!(agent.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("repl_ok")));
     }
 
@@ -6891,7 +6182,7 @@ print(json.dumps(out))
             test_python()
         );
         let mut cursor = io::Cursor::new(script.as_bytes());
-        let rc = run_interactive_loop(&mut agent, root, "main", None, &mut cursor);
+        let rc = run_interactive_loop(&mut agent, root, "main", &mut cursor);
         handle.join().unwrap();
 
         assert_eq!(rc, 0);
@@ -6905,69 +6196,83 @@ print(json.dumps(out))
     #[test]
     fn test_prompt_and_schema_timeout_defaults() {
         let tmp = TempDir::new("timeout-prompt");
-        let tpath = tmp.0.join("transcript.json");
+        let dir = tmp.0.join(".nib/agents/main");
 
-        let cfg = defaults();
-        let msgs = build_initial_messages(&tmp.0, &cfg, "main", &tpath, "check");
+        let agent = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "check"})]);
+        let msgs = agent.request_messages();
+        assert_eq!(msgs[0]["role"], "system");
         let sys = msgs[0]["content"].as_str().unwrap();
         assert!(sys.contains("default timeout is 120s (pass timeout_s up to 3600 or background=true"), "unexpected sys: {sys}");
 
         let mut custom_cfg = defaults();
         custom_cfg["timeout_s"] = json!(180);
         custom_cfg["max_timeout_s"] = json!(7200);
-        let custom_msgs = build_initial_messages(&tmp.0, &custom_cfg, "main", &tpath, "check");
-        let custom_sys = custom_msgs[0]["content"].as_str().unwrap();
+        let custom = test_agent(dir, custom_cfg, vec![json!({"role": "user", "content": "check"})]);
+        let custom_sys = custom.system_message();
         assert!(custom_sys.contains("default timeout is 180s (pass timeout_s up to 7200 or background=true"), "unexpected custom sys: {custom_sys}");
 
         let ant_req = openai_to_anthropic_req("claude-sonnet-5-5", 2048, &msgs, false, false);
         let ant_desc = ant_req["tools"][0]["input_schema"]["properties"]["timeout_s"]["description"].as_str().unwrap();
         assert!(ant_desc.contains("default 120"), "unexpected anthropic schema desc: {ant_desc}");
 
-        let agent = test_agent(tmp.0.clone(), cfg, msgs);
         let oai_req = agent.openai_req_body();
         let oai_desc = oai_req["tools"][0]["function"]["parameters"]["properties"]["timeout_s"]["description"].as_str().unwrap();
         assert!(oai_desc.contains("default 120"), "unexpected openai schema desc: {oai_desc}");
     }
 
     #[test]
-    fn test_parse_run_args_and_resolve_goal() {
+    fn test_parse_run_args_and_resolve_task() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
 
-        let p = parse_run_args(&s(&["-m", "gpt-6.2-astra", "--fresh", "model_extra=1", "fix tests", "-n", "rev"]), true).unwrap();
+        let p = parse_run_args(&s(&["-m", "gpt-6.2-astra", "--fresh", "model_extra=1", "fix tests", "-n", "rev"])).unwrap();
         assert_eq!(
             p,
             ParsedRunArgs {
                 name: "rev".into(),
                 name_explicit: true,
-                detach: false,
                 fresh: true,
-                goal: Some("fix tests".into()),
+                task: Some("fix tests".into()),
                 over: vec![("model".into(), "gpt-6.2-astra".into()), ("model_extra".into(), "1".into())],
             }
         );
 
-        let before = parse_run_args(&s(&["model=gpt-6.2-astra", "fix tests"]), true).unwrap();
-        assert_eq!(before.goal.as_deref(), Some("fix tests"));
+        // No name: the agent is `main`.
+        assert_eq!(
+            parse_run_args(&[]).unwrap(),
+            ParsedRunArgs { name: "main".into(), name_explicit: false, fresh: false, task: None, over: vec![] }
+        );
+
+        let before = parse_run_args(&s(&["model=gpt-6.2-astra", "fix tests"])).unwrap();
+        assert_eq!(before.task.as_deref(), Some("fix tests"));
         assert_eq!(before.over, vec![("model".into(), "gpt-6.2-astra".into())]);
 
-        let dashdash = parse_run_args(&s(&["--model", "claude-sonnet-5-5", "--", "a=b"]), true).unwrap();
-        assert_eq!(dashdash.goal.as_deref(), Some("a=b"));
+        let bare = parse_run_args(&s(&["--no-tools", "-n", "quick", "answer"])).unwrap();
+        assert_eq!(bare.name, "quick");
+        assert_eq!(bare.over, vec![("no_tools".into(), "true".into())]);
+
+        let dashdash = parse_run_args(&s(&["--model", "claude-sonnet-5-5", "--", "a=b"])).unwrap();
+        assert_eq!(dashdash.task.as_deref(), Some("a=b"));
         assert_eq!(dashdash.over, vec![("model".into(), "claude-sonnet-5-5".into())]);
 
-        let leading_dash = parse_run_args(&s(&["--", "-literal-goal"]), true).unwrap();
-        assert_eq!(leading_dash.goal.as_deref(), Some("-literal-goal"));
+        let leading_dash = parse_run_args(&s(&["--", "-literal-task"])).unwrap();
+        assert_eq!(leading_dash.task.as_deref(), Some("-literal-task"));
 
-        assert_eq!(parse_run_args(&s(&["-d", "go"]), false).unwrap_err(), "unexpected argument: -d");
-        assert_eq!(parse_run_args(&s(&["-m"]), true).unwrap_err(), "missing value for -m");
-        assert_eq!(parse_run_args(&s(&["--model"]), true).unwrap_err(), "missing value for --model");
-        assert_eq!(parse_run_args(&s(&["--bogus", "go"]), true).unwrap_err(), "unknown option: --bogus");
+        let with_file = parse_run_args(&s(&["@prompt.md"])).unwrap();
+        assert_eq!(with_file.task.as_deref(), Some("@prompt.md"));
+
+        assert_eq!(parse_run_args(&s(&["-d", "go"])).unwrap_err(), "unknown option: -d");
+        assert_eq!(parse_run_args(&s(&["-m"])).unwrap_err(), "missing value for -m");
+        assert_eq!(parse_run_args(&s(&["--model"])).unwrap_err(), "missing value for --model");
+        assert_eq!(parse_run_args(&s(&["--bogus", "go"])).unwrap_err(), "unknown option: --bogus");
+        assert_eq!(parse_run_args(&s(&["one", "two"])).unwrap_err(), "unexpected argument: two");
 
         let mut pipe = io::Cursor::new(b"summarize diff\n");
-        assert_eq!(resolve_goal_text("-", &mut pipe).unwrap(), "summarize diff\n");
+        assert_eq!(resolve_task_text("-", &mut pipe).unwrap(), "summarize diff\n");
         let mut pipe2 = io::Cursor::new(b"check bug");
-        assert_eq!(resolve_goal_text("@-", &mut pipe2).unwrap(), "check bug");
+        assert_eq!(resolve_task_text("@-", &mut pipe2).unwrap(), "check bug");
         let mut empty_pipe = io::Cursor::new(b"   \n");
-        assert_eq!(resolve_goal_text("-", &mut empty_pipe).unwrap_err(), "empty goal on stdin");
+        assert_eq!(resolve_task_text("-", &mut empty_pipe).unwrap_err(), "empty task on stdin");
+        assert_eq!(resolve_task_text("check bug", &mut empty_pipe).unwrap(), "check bug");
     }
 
     #[test]
@@ -6975,12 +6280,11 @@ print(json.dumps(out))
         let tmp = TempDir::new("resume-fresh");
         let dir = tmp.0.join("main");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("transcript.json"), r#"[{"role":"user","content":"old"}]"#).unwrap();
         fs::write(dir.join("meta.json"), r#"{"turn":3,"ctx":1400}"#).unwrap();
 
-        let p = parse_run_args(&["--fresh".into()], false).unwrap();
+        let p = parse_run_args(&["--fresh".into()]).unwrap();
         assert!(p.fresh);
-        assert!(p.goal.is_none());
+        assert!(p.task.is_none());
 
         let mut agent = test_agent(
             dir.clone(),
@@ -6995,7 +6299,7 @@ print(json.dumps(out))
         assert!(notice.contains("1.4k ctx"));
 
         clear_agent_state(&dir).unwrap();
-        assert!(!dir.join("transcript.json").exists());
+        assert!(!dir.join(TRANSCRIPT).exists());
         assert!(!dir.join("meta.json").exists());
         agent.msgs.clear();
         assert!(interactive_resume_notice(&agent, "main").is_none());
@@ -7052,217 +6356,6 @@ print(json.dumps(out))
             (k == "NIB_MODEL").then(|| "gpt-6.2-astra".into())
         });
         assert_eq!(cli_wins["model"], "cli-model");
-    }
-
-    #[test]
-    fn test_goal_parsing_and_state_lifecycle() {
-        assert_eq!(parse_goal_cmd(""), GoalCmd::Status);
-        assert_eq!(parse_goal_cmd("status"), GoalCmd::Status);
-        assert_eq!(parse_goal_cmd("PAUSE"), GoalCmd::Pause);
-        assert_eq!(parse_goal_cmd("resume"), GoalCmd::Resume);
-        assert_eq!(parse_goal_cmd("clear"), GoalCmd::Clear);
-
-        let set = parse_goal_cmd("ship release --max-tokens 50000\n\nExtra context here");
-        assert_eq!(
-            set,
-            GoalCmd::Set {
-                objective: "ship release".into(),
-                prompt: "ship release\n\nExtra context here".into(),
-                token_budget: Some(50000),
-            }
-        );
-
-        let (budget, cli) = parse_goal_cli_args(
-            &["-n", "worker", "-m", "gpt-6.2-astra", "--max-tokens=2500", "--", "fix = bug"]
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert_eq!(budget, Some(2500));
-        assert_eq!(cli.name, "worker");
-        assert_eq!(cli.goal.as_deref(), Some("fix = bug"));
-        assert_eq!(cli.over, vec![("model".into(), "gpt-6.2-astra".into())]);
-
-        let tmp = TempDir::new("goal-state");
-        let dir = tmp.0.join("main");
-        fs::create_dir_all(&dir).unwrap();
-        assert_eq!(format_goal_status(None), "No active /goal on this agent.");
-        let rec = new_goal_record("finish tests", Some(1000));
-        write_goal(&dir, &rec);
-        let loaded = read_goal(&dir).unwrap();
-        assert_eq!(loaded["objective"], "finish tests");
-        assert_eq!(loaded["status"], "active");
-        assert_eq!(loaded["tokenBudget"], 1000);
-        let status_txt = format_goal_status(Some(&loaded));
-        assert!(status_txt.contains("Goal status: active"));
-        assert!(status_txt.contains("0 / 1000 tokens"));
-        assert!(clear_goal(&dir));
-        assert!(read_goal(&dir).is_none());
-    }
-
-    #[test]
-    fn test_goal_multipass_loop_complete_and_budget_and_cancel() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let replies = [
-                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "pass 1 done"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
-                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": format!("all verified {GOAL_COMPLETE_MARKER}")}}], "usage": {"prompt_tokens": 30, "completion_tokens": 10}}),
-                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "working towards budget"}}], "usage": {"prompt_tokens": 80, "completion_tokens": 30}}),
-                json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": format!("stopped {GOAL_CANCELLED_MARKER}")}}], "usage": {"prompt_tokens": 15, "completion_tokens": 5}}),
-            ];
-            for r in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut buf = vec![0u8; content_len];
-                reader.read_exact(&mut buf).unwrap();
-                let body = serde_json::to_string(&r).unwrap();
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
-        });
-
-        let tmp = TempDir::new("goal-loop");
-        let base_cfg = || {
-            let mut c = defaults();
-            c["model"] = json!("goal-test");
-            c["api_base"] = json!(format!("http://{addr}/v1"));
-            c["api_format"] = json!("openai");
-            c
-        };
-
-        // 1. Multi-pass continuation -> GOAL_COMPLETE
-        let d1 = tmp.0.join(".nib/agents/g1");
-        fs::create_dir_all(d1.join("inbox")).unwrap();
-        fs::create_dir_all(d1.join("out")).unwrap();
-        write_goal(&d1, &new_goal_record("finish 2 passes", None));
-        let mut a1 = test_agent(d1.clone(), base_cfg(), vec![]);
-        assert_eq!(run_goal_loop(&mut a1, &tmp.0, "g1", Some("do work")), 0);
-        let g1 = read_goal(&d1).unwrap();
-        assert_eq!(g1["status"], "complete");
-        assert_eq!(g1["continuations"], 1);
-        assert_eq!(g1["tokensUsed"], 65);
-
-        // 2. --max-tokens budget enforcement -> budgetLimited
-        let d2 = tmp.0.join(".nib/agents/g2");
-        fs::create_dir_all(d2.join("inbox")).unwrap();
-        fs::create_dir_all(d2.join("out")).unwrap();
-        write_goal(&d2, &new_goal_record("respect budget", Some(50)));
-        let mut a2 = test_agent(d2.clone(), base_cfg(), vec![]);
-        assert_eq!(run_goal_loop(&mut a2, &tmp.0, "g2", Some("keep going")), 0);
-        let g2 = read_goal(&d2).unwrap();
-        assert_eq!(g2["status"], "budgetLimited");
-        assert_eq!(g2["tokensUsed"], 110);
-
-        // 3. GOAL_CANCELLED -> clears goal.json
-        let d3 = tmp.0.join(".nib/agents/g3");
-        fs::create_dir_all(d3.join("inbox")).unwrap();
-        fs::create_dir_all(d3.join("out")).unwrap();
-        write_goal(&d3, &new_goal_record("cancel gracefully", None));
-        let mut a3 = test_agent(d3.clone(), base_cfg(), vec![]);
-        assert_eq!(run_goal_loop(&mut a3, &tmp.0, "g3", Some("cancel now")), 0);
-        assert!(read_goal(&d3).is_none());
-
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn test_init_root_targets_cwd_ignoring_ancestor_nib() {
-        let tmp = TempDir::new("init-cwd");
-        let parent = &tmp.0;
-        let child = parent.join("child");
-        fs::create_dir_all(parent.join(".nib")).unwrap();
-        fs::create_dir_all(&child).unwrap();
-
-        let target = init_root_from(&child, None);
-        assert_eq!(target, child);
-        cmd_init(&target);
-        assert!(child.join(".nib/config.json").is_file());
-        assert!(child.join(".nib/bin/run").is_file());
-
-        let override_target = init_root_from(&child, Some("/custom-root"));
-        assert_eq!(override_target, PathBuf::from("/custom-root"));
-    }
-
-    #[test]
-    fn test_detached_spawn_per_agent_model_preserves_parent() {
-        let tmp = TempDir::new("per-agent-model");
-        let root = &tmp.0;
-        cmd_init(root);
-        let mut init_cfg = defaults();
-        init_cfg["model"] = json!("parent-model");
-        fs::write(root.join(".nib/config.json"), serde_json::to_string_pretty(&init_cfg).unwrap()).unwrap();
-
-        let parsed = parse_run_args(
-            &["-d", "-n", "worker", "-m", "worker-model", "child task"]
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(parsed.name, "worker");
-        assert!(parsed.name_explicit);
-        assert!(parsed.detach);
-        assert_eq!(parsed.over, vec![("model".into(), "worker-model".into())]);
-        let argv = build_detached_run_args(&parsed.name, &parsed.over, parsed.goal.as_deref().unwrap());
-        assert_eq!(
-            argv,
-            vec!["_run", "-n", "worker", "model=worker-model", "--", "child task"]
-        );
-
-        let child_parsed = parse_run_args(&argv[1..], true).unwrap();
-        let child_cfg = load_config_env(root, None, &child_parsed.over, &|k| {
-            (k == "NIB_MODEL").then(|| "env-parent-model".into())
-        });
-        assert_eq!(child_cfg["model"], "worker-model");
-
-        let (base, rx, handle) = spawn_mock_http(vec![
-            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "parent done"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})),
-            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "worker done"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 3}})),
-        ]);
-
-        let parent_dir = root.join(".nib/agents/main");
-        fs::create_dir_all(parent_dir.join("inbox")).unwrap();
-        fs::create_dir_all(parent_dir.join("out")).unwrap();
-        let mut p_cfg = load_config_env(root, None, &[], &|_| None);
-        p_cfg["api_base"] = json!(base);
-        p_cfg["api_format"] = json!("openai");
-        let mut p_agent = test_agent(parent_dir.clone(), p_cfg, vec![json!({"role": "user", "content": "parent task"})]);
-        assert_eq!(p_agent.run(), 0);
-
-        let worker_dir = root.join(".nib/agents/worker");
-        fs::create_dir_all(worker_dir.join("inbox")).unwrap();
-        fs::create_dir_all(worker_dir.join("out")).unwrap();
-        let mut w_cfg = child_cfg;
-        w_cfg["api_base"] = json!(base);
-        w_cfg["api_format"] = json!("openai");
-        let mut w_agent = test_agent(worker_dir.clone(), w_cfg, vec![json!({"role": "user", "content": "child task"})]);
-        assert_eq!(w_agent.run(), 0);
-        handle.join().unwrap();
-
-        let p_req = rx.recv().unwrap();
-        let w_req = rx.recv().unwrap();
-        assert_eq!(p_req.1["model"], "parent-model");
-        assert_eq!(w_req.1["model"], "worker-model");
-        assert_eq!(read_meta(&parent_dir)["model"], "parent-model");
-        assert_eq!(read_meta(&worker_dir)["model"], "worker-model");
-        let saved_root_cfg: Value = serde_json::from_str(&fs::read_to_string(root.join(".nib/config.json")).unwrap()).unwrap();
-        assert_eq!(saved_root_cfg["model"], "parent-model");
     }
 
     #[test]
@@ -7328,51 +6421,26 @@ print(json.dumps(out))
         cfg["api_base"] = json!(format!("http://{addr}/v1"));
         cfg["api_format"] = json!("openai");
         let dir_peer = dir.clone();
-        let root_peer = root.to_path_buf();
-        let cfg_peer = cfg.clone();
         let peer = thread::spawn(move || {
             entered_rx.recv().unwrap();
-            let res = edit_transcript(
-                &root_peer,
-                &dir_peer,
-                "main",
-                &cfg_peer,
-                &["append".into(), "user".into(), "peer steer during flight".into()],
-                &mut io::empty(),
-            )
-            .unwrap();
-            assert!(res.contains("appended user to main"));
-            let py = test_python();
-            let cmd = format!(
-                "{py} -c \"import json,sys; d=json.load(sys.stdin); d.append({{'role':'user','content':'second steer'}}); print(json.dumps(d))\""
-            );
-            let res2 = edit_transcript(
-                &root_peer,
-                &dir_peer,
-                "main",
-                &cfg_peer,
-                &["--cmd".into(), cmd],
-                &mut io::empty(),
-            )
-            .unwrap();
-            assert!(res2.contains("edited main via --cmd"));
-            // Invalid JSON edit must leave transcript.json untouched.
-            let bad = edit_transcript(
-                &root_peer,
-                &dir_peer,
-                "main",
-                &cfg_peer,
-                &["--cmd".into(), "echo not-json".into()],
-                &mut io::empty(),
-            );
-            assert!(bad.is_err());
+            send_ping(&dir_peer, Some("boss"), "peer steer during flight").unwrap();
+            // Locked read-modify-write appends a second user turn cleanly.
+            {
+                let _lock = Flock::acquire(&dir_peer.join("transcript.lock")).unwrap();
+                let tpath = dir_peer.join(TRANSCRIPT);
+                let mut cur = parse_transcript(&fs::read_to_string(&tpath).unwrap()).unwrap();
+                cur.push(json!({"role": "user", "content": "second steer"}));
+                write_atomic(&tpath, &transcript_to_jsonl(&cur));
+            }
+            // Invalid JSONL fails to parse and never overwrites a valid transcript under our lock helper.
+            assert!(parse_transcript("not-json\n").is_err());
             release_tx.send(()).unwrap();
         });
 
         let mut agent = test_agent(
             dir.clone(),
             cfg,
-            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "start"})],
+            vec![json!({"role": "user", "content": "start"})],
         );
         assert_eq!(agent.run(), 0);
         peer.join().unwrap();
@@ -7385,61 +6453,48 @@ print(json.dumps(out))
         assert!(msgs2.iter().any(|m| m["content"] == "second steer"));
         assert!(msgs2.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("hi")));
         let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        assert!(evs.contains("\"reconciled\":true"));
+        assert!(evs.contains("\"kind\":\"transcript_edited\""));
     }
 
     #[test]
     fn test_no_tools_openai_and_anthropic_single_reply() {
-        let parsed = parse_run_args(
-            &["-p", "--no-tools", "-m", "writer-model", "write summary"]
-                .iter()
-                .filter(|&&s| s != "-p")
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(parsed.goal.as_deref(), Some("write summary"));
+        let args: Vec<String> = ["-p", "--no-tools", "-m", "writer-model", "write summary"]
+            .iter()
+            .filter(|&&s| s != "-p")
+            .map(|s| (*s).to_string())
+            .collect();
+        let parsed = parse_run_args(&args).unwrap();
+        assert_eq!(parsed.task.as_deref(), Some("write summary"));
         assert!(parsed.over.contains(&("no_tools".into(), "true".into())));
         assert!(!parsed.name_explicit);
 
-        let msgs = build_initial_messages(
-            Path::new("."),
-            &json!({"no_tools": true}),
-            "main",
-            Path::new(".nib/agents/main/transcript.json"),
-            "summarize status",
-        );
-        assert_eq!(msgs[0]["content"], NO_TOOLS_PROMPT);
-        assert_eq!(msgs[1]["content"], "summarize status");
-
-        let ant_no_tools = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &msgs, true, true);
-        assert!(ant_no_tools.get("tools").is_none());
-
+        let tmp = TempDir::new("no-tools");
+        let dir = tmp.0.join(".nib/agents/main");
         let (base, rx, handle) = spawn_mock_http(vec![
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Clean update."}}], "usage": {"prompt_tokens": 15, "completion_tokens": 3}})),
             (200, json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": "Anthropic clean update."}], "usage": {"input_tokens": 14, "output_tokens": 4}})),
         ]);
 
-        let tmp = TempDir::new("no-tools");
-        let dir = tmp.0.join(".nib/agents/main");
         let mut oai_cfg = defaults();
         oai_cfg["model"] = json!("writer-model");
         oai_cfg["api_base"] = json!(base);
         oai_cfg["api_format"] = json!("openai");
         oai_cfg["no_tools"] = json!(true);
-        let mut a1 = open_ephemeral_agent(dir.clone(), oai_cfg);
-        a1.msgs = msgs.clone();
+        let mut a1 = open_ephemeral_agent(&tmp.0, dir.clone(), oai_cfg);
+        a1.push_msg(json!({"role": "user", "content": "summarize status"}));
+        assert_eq!(a1.system_message(), NO_TOOLS_PROMPT);
+        let ant_no_tools = openai_to_anthropic_req("claude-sonnet-5-5", 1024, &a1.request_messages(), true, true);
+        assert!(ant_no_tools.get("tools").is_none());
         assert_eq!(a1.run(), 0);
-        assert!(!dir.join("transcript.json").exists());
+        assert!(!dir.join(TRANSCRIPT).exists());
 
         let mut ant_cfg = defaults();
         ant_cfg["model"] = json!("claude-sonnet-5-5");
         ant_cfg["api_base"] = json!(base);
         ant_cfg["api_format"] = json!("anthropic");
         ant_cfg["no_tools"] = json!(true);
-        let mut a2 = open_ephemeral_agent(dir.clone(), ant_cfg);
-        a2.msgs = msgs;
+        let mut a2 = open_ephemeral_agent(&tmp.0, dir.clone(), ant_cfg);
+        a2.push_msg(json!({"role": "user", "content": "summarize status"}));
         assert_eq!(a2.run(), 0);
         handle.join().unwrap();
 
@@ -7518,6 +6573,46 @@ print(json.dumps(out))
         assert_eq!(cfg_or_m["api_key_env"], "OPENROUTER_API_KEY");
         let cfg_glm = load_config_env(&tmp.0, None, &[("model".into(), "glm-5.4".into())], &env_multi);
         assert_eq!(cfg_glm["api_key_env"], "ZAI_API_KEY");
+    }
+
+    /// Every object in a strict schema names all its properties in `required`
+    /// and allows no others.
+    fn assert_strict_schema(node: &Value) {
+        if node["type"] == "object" {
+            let props = node["properties"].as_object().expect("properties");
+            let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+            let mut required: Vec<&str> = node["required"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            names.sort_unstable();
+            required.sort_unstable();
+            assert_eq!(names, required);
+            assert_eq!(node["additionalProperties"], Value::Bool(false));
+            for p in props.values() {
+                assert_strict_schema(p);
+            }
+        } else if node["type"] == "array" {
+            assert_strict_schema(&node["items"]);
+        }
+    }
+
+    #[test]
+    fn codex_schema_is_strict_and_null_fields_are_dropped() {
+        let schema: Value = serde_json::from_str(CODEX_BASH_TOOL_SCHEMA_JSON).unwrap();
+        assert_strict_schema(&schema);
+        assert_eq!(schema["properties"]["tool_calls"]["items"]["properties"]["timeout_s"]["type"], json!(["integer", "null"]));
+        let call = json!({"name": "bash", "command": "echo hi"});
+        let with_nulls = json!({"content": "", "tool_calls": [call.clone(), {"timeout_s": null, "background": null}]});
+        let args_of = |structured: &Value| {
+            let out = normalize_cli_output(Some(structured), "", false, Value::Null);
+            assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
+            let f = &out["choices"][0]["message"]["tool_calls"][0]["function"];
+            assert_eq!(f["name"], "bash");
+            serde_json::from_str::<Value>(f["arguments"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(args_of(&with_nulls), json!({"command": "echo hi"}));
+        let mut with_values = call.clone();
+        with_values["timeout_s"] = json!(30);
+        with_values["background"] = json!(true);
+        assert_eq!(args_of(&json!({"content": "", "tool_calls": [with_values]})), json!({"command": "echo hi", "timeout_s": 30, "background": true}));
     }
 
     #[test]
@@ -7845,7 +6940,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
                 "tool_calls": []
             }),
         ];
-        canonicalize_transcript_msgs(&mut msgs);
+        canonicalize_transcript_msgs_with(&mut msgs, false);
         assert_eq!(msgs.len(), 3);
         let a0 = &msgs[0];
         assert!(a0.get("reasoning_content").is_none());
@@ -7904,53 +6999,49 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         ds_cfg["api_base"] = json!(base.clone());
         ds_cfg["api_format"] = json!("openai");
         ds_cfg["step_turns"] = json!(1);
-        let mut ds_agent = open_agent(ds_dir.clone(), ds_cfg, false, false);
+        let mut ds_agent = open_agent(root, ds_dir.clone(), false, ds_cfg, None, false, false).unwrap();
         ds_agent.work_dir = Some(root.to_path_buf());
-        let ds_tpath = ds_dir.join("transcript.json");
-        ds_agent.msgs = build_initial_messages(root, &ds_agent.cfg, "ds", &ds_tpath, "write step1 & step2");
+        ds_agent.push_msg(json!({"role": "user", "content": "write step1 & step2"}));
         assert_eq!(ds_agent.run(), 0);
         let ds_meta = read_meta(&ds_dir);
         assert!((ds_meta["cost_usd"].as_f64().unwrap() - 0.0001).abs() < 1e-9);
         assert_eq!(ds_meta["by_model"]["deepseek-v4.1"]["turns"], 1);
 
-        // Step 2: Copy `ds/transcript.json` -> `carb/transcript.json` and run 1 step on Carbon.
+        // Step 2: Copy `ds/transcript.jsonl` -> `carb/transcript.jsonl` and run 1 step on Carbon.
         let carb_dir = agents_dir(root).join("carb");
         fs::create_dir_all(carb_dir.join("inbox")).unwrap();
         fs::create_dir_all(carb_dir.join("out")).unwrap();
-        fs::copy(ds_dir.join("transcript.json"), carb_dir.join("transcript.json")).unwrap();
+        fs::copy(ds_dir.join(TRANSCRIPT), carb_dir.join(TRANSCRIPT)).unwrap();
         let mut carb_cfg = defaults();
         carb_cfg["model"] = json!("gemini-4-carbon");
         carb_cfg["api_base"] = json!(base.clone());
         carb_cfg["api_format"] = json!("openai");
         carb_cfg["step_turns"] = json!(1);
-        let mut carb_agent = open_agent(carb_dir.clone(), carb_cfg, false, false);
+        let mut carb_agent = open_agent(root, carb_dir.clone(), false, carb_cfg, None, false, false).unwrap();
         carb_agent.work_dir = Some(root.to_path_buf());
-        assert_eq!(carb_agent.parent_chat.as_deref(), Some("ds"));
-        assert!(carb_agent.msgs[0]["content"].as_str().unwrap().contains(&carb_dir.join("transcript.json").to_string_lossy().into_owned()));
-        assert!(!carb_agent.msgs[0]["content"].as_str().unwrap().contains(&ds_dir.join("transcript.json").to_string_lossy().into_owned()));
+        let carb_sys = carb_agent.system_message();
+        assert!(carb_sys.contains(&carb_dir.join(TRANSCRIPT).to_string_lossy().into_owned()));
+        assert!(!carb_sys.contains(&ds_dir.join(TRANSCRIPT).to_string_lossy().into_owned()));
         assert_eq!(carb_agent.run(), 0);
         let carb_meta = read_meta(&carb_dir);
-        assert_eq!(carb_meta["parent_chat"], "ds");
         assert_eq!(carb_meta["by_model"]["gemini-4-carbon"]["turns"], 1);
 
-        // Step 3: Copy `carb/transcript.json` -> `qw/transcript.json` and finish on Qwen with model_prices fallback.
+        // Step 3: Copy `carb/transcript.jsonl` -> `qw/transcript.jsonl` and finish on Qwen with model_prices fallback.
         let qw_dir = agents_dir(root).join("qw");
         fs::create_dir_all(qw_dir.join("inbox")).unwrap();
         fs::create_dir_all(qw_dir.join("out")).unwrap();
-        fs::copy(carb_dir.join("transcript.json"), qw_dir.join("transcript.json")).unwrap();
+        fs::copy(carb_dir.join(TRANSCRIPT), qw_dir.join(TRANSCRIPT)).unwrap();
         let mut qw_cfg = defaults();
         qw_cfg["model"] = json!("qwen3.5");
         qw_cfg["api_base"] = json!(base);
         qw_cfg["api_format"] = json!("openai");
         qw_cfg["model_prices"] = json!({"qwen3.5": {"in": 1.0, "out": 2.0}});
-        let mut qw_agent = open_agent(qw_dir.clone(), qw_cfg, false, false);
+        let mut qw_agent = open_agent(root, qw_dir.clone(), false, qw_cfg, None, false, false).unwrap();
         qw_agent.work_dir = Some(root.to_path_buf());
-        assert_eq!(qw_agent.parent_chat.as_deref(), Some("carb"));
         assert_eq!(qw_agent.run(), 0);
         let out_txt = fs::read_to_string(root.join("out.txt")).unwrap();
         assert!(out_txt.contains("step1") && out_txt.contains("step2"), "unexpected out.txt: {out_txt}");
         let qw_meta = read_meta(&qw_dir);
-        assert_eq!(qw_meta["parent_chat"], "carb");
         let expected_qw_cost = 1500.0 * 1.0 / 1e6 + 100.0 * 2.0 / 1e6;
         assert!((qw_meta["cost_usd"].as_f64().unwrap() - expected_qw_cost).abs() < 1e-9);
         assert_eq!(qw_meta["by_model"]["qwen3.5"]["turns"], 1);
@@ -8019,7 +7110,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         fs::create_dir_all(main_dir.join("out")).unwrap();
         fs::write(
             root.join("copy_chat.py"),
-            "import os, shutil\nos.makedirs('.nib/agents/child', exist_ok=True)\nshutil.copy2('.nib/agents/main/transcript.json', '.nib/agents/child/transcript.json')\n",
+            "import os, shutil\nos.makedirs('.nib/agents/child', exist_ok=True)\nshutil.copy2('.nib/agents/main/transcript.jsonl', '.nib/agents/child/transcript.jsonl')\n",
         )
         .unwrap();
 
@@ -8048,7 +7139,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         cfg["model"] = json!("model-a");
         cfg["api_base"] = json!(base.clone());
         cfg["api_format"] = json!("openai");
-        let mut main_agent = open_agent(main_dir.clone(), cfg, true, false);
+        let mut main_agent = open_agent(root, main_dir.clone(), false, cfg, None, true, false).unwrap();
         main_agent.work_dir = Some(root.to_path_buf());
         main_agent.retry_base_ms = 1;
 
@@ -8057,7 +7148,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             test_python()
         );
         let mut cursor = io::Cursor::new(script.as_bytes());
-        assert_eq!(run_interactive_loop(&mut main_agent, root, "main", None, &mut cursor), 0);
+        assert_eq!(run_interactive_loop(&mut main_agent, root, "main", &mut cursor), 0);
 
         let main_meta = read_meta(&main_dir);
         assert_eq!(main_meta["model"], "model-b");
@@ -8079,15 +7170,15 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         child_cfg["model"] = json!("model-c");
         child_cfg["api_base"] = json!(base);
         child_cfg["api_format"] = json!("openai");
-        let mut child_agent = open_agent(child_dir.clone(), child_cfg, true, false);
+        let mut child_agent = open_agent(root, child_dir.clone(), false, child_cfg, Some("main".into()), true, false).unwrap();
         child_agent.work_dir = Some(root.to_path_buf());
         child_agent.retry_base_ms = 1;
-        assert_eq!(child_agent.parent_chat.as_deref(), Some("main"));
-        assert!(child_agent.msgs[0]["content"].as_str().unwrap().contains(&child_dir.join("transcript.json").to_string_lossy().into_owned()));
-        assert!(child_agent.msgs[1]["content"].as_str().unwrap().contains("You are agent \"child\""));
+        let child_sys = child_agent.system_message();
+        assert!(child_sys.contains(&child_dir.join(TRANSCRIPT).to_string_lossy().into_owned()));
+        assert!(child_sys.contains("You are agent \"child\""));
 
         let mut child_cursor = io::Cursor::new(b"continue as child\n/exit\n".as_slice());
-        assert_eq!(run_interactive_loop(&mut child_agent, root, "child", None, &mut child_cursor), 0);
+        assert_eq!(run_interactive_loop(&mut child_agent, root, "child", &mut child_cursor), 0);
         handle.join().unwrap();
 
         let r1 = req_rx.recv().unwrap();
@@ -8098,43 +7189,24 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         assert_eq!(r3["model"], "model-c");
 
         let child_meta = read_meta(&child_dir);
-        assert_eq!(child_meta["parent_chat"], "main");
+        assert_eq!(child_meta["parent"], "main");
         assert!((child_meta["cost_usd"].as_f64().unwrap() - 0.00005).abs() < 1e-9);
         assert_eq!(child_meta["by_model"]["model-c"]["turns"], 1);
     }
 
     #[test]
-    fn test_interactive_slash_msg_goal_compact_clear_and_ls_skills() {
+    fn test_interactive_slash_commands_diff_cost_clear_and_unknown() {
         let tmp = TempDir::new("repl-parity");
         let root = &tmp.0;
         let main_dir = agents_dir(root).join("main");
-        let worker_dir = agents_dir(root).join("worker");
         fs::create_dir_all(main_dir.join("inbox")).unwrap();
         fs::create_dir_all(main_dir.join("out")).unwrap();
-        fs::create_dir_all(worker_dir.join("inbox")).unwrap();
-        fs::create_dir_all(worker_dir.join("out")).unwrap();
-        fs::create_dir_all(root.join(".nib/skills/demo")).unwrap();
-        fs::write(root.join(".nib/skills/demo/SKILL.md"), "---\nname: demo\ndescription: Demo skill.\n---\nBody\n").unwrap();
-
-        let (base, req_rx, handle) = spawn_mock_sse(vec![
-            format!(
-                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"All checks passed. {GOAL_COMPLETE_MARKER}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":60,\"completion_tokens\":10,\"cost_usd\":0.00002}}}}\n\ndata: [DONE]\n\n"
-            ),
-        ]);
 
         let mut cfg = defaults();
         cfg["model"] = json!("parity-model");
-        cfg["api_base"] = json!(base);
-        cfg["api_format"] = json!("openai");
-        let big_out = "O".repeat(800);
         let initial_msgs = vec![
-            json!({"role": "system", "content": "sys"}),
             json!({"role": "user", "content": "initial task"}),
-            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo big\"}"}}]}),
-            json!({"role": "tool", "tool_call_id": "c1", "content": big_out}),
             json!({"role": "assistant", "content": "done step 1"}),
-            json!({"role": "user", "content": "step 2"}),
-            json!({"role": "assistant", "content": "done step 2"}),
         ];
         let mut agent = test_agent(main_dir.clone(), cfg, initial_msgs);
         agent.interactive = true;
@@ -8142,40 +7214,15 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         agent.retry_base_ms = 1;
         agent.ctx = 1234;
 
-        let script = "/skills\n/ls\n/diff\n/msg worker hello from repl\n/compact 2\n/goal status\n/goal Finish check\n/exit\n";
+        let script = "/help\n/diff\n/cost\n/goal status\n/compact 2\n/exit\n";
         let mut cursor = io::Cursor::new(script.as_bytes());
-        assert_eq!(run_interactive_loop(&mut agent, root, "main", None, &mut cursor), 0);
-        let req = req_rx.recv().unwrap();
-        handle.join().unwrap();
+        assert_eq!(run_interactive_loop(&mut agent, root, "main", &mut cursor), 0);
+        assert_eq!(read_meta(&main_dir)["status"], "stopped");
 
-        // Compact truncated stale tool output before sending to model and logged compacted event
-        assert!(req["messages"][3]["content"].as_str().unwrap().contains("older output cut to save context"));
-        let evs = fs::read_to_string(main_dir.join("events.jsonl")).unwrap();
-        assert!(evs.contains("\"kind\":\"compacted\""));
-        assert!(evs.contains("\"elided\":1"));
-        assert!(evs.contains("\"kind\":\"goal_complete\""));
-
-        // /msg delivered inbox file to sibling worker
-        let inbox_files: Vec<_> = fs::read_dir(worker_dir.join("inbox")).unwrap().filter_map(Result::ok).collect();
-        assert_eq!(inbox_files.len(), 1);
-        let msg_txt = fs::read_to_string(inbox_files[0].path()).unwrap();
-        assert!(msg_txt.contains("hello from repl"));
-
-        // /goal completed, now verify /goal pause and /goal clear lifecycle via handle_slash
-        assert_eq!(read_goal(&main_dir).unwrap()["status"], "complete");
-        assert!(matches!(handle_slash(&mut agent, root, "main", "/goal clear"), SlashAction::Continue));
-        assert!(read_goal(&main_dir).is_none());
-
-        write_goal(&main_dir, &new_goal_record("Pause lifecycle", None));
-        assert!(matches!(handle_slash(&mut agent, root, "main", "/goal pause"), SlashAction::Continue));
-        assert_eq!(read_goal(&main_dir).unwrap()["status"], "paused");
-
-        // /clear resets transcript to empty array, ctx, and active goal
-        assert!(main_dir.join("transcript.json").is_file());
-        assert!(matches!(handle_slash(&mut agent, root, "main", "/clear"), SlashAction::Continue));
-        let cleared_msgs: Vec<Value> = serde_json::from_str(&fs::read_to_string(main_dir.join("transcript.json")).unwrap()).unwrap();
-        assert!(cleared_msgs.is_empty());
-        assert!(read_goal(&main_dir).is_none());
+        // /clear deletes transcript.jsonl, clears in-memory history, and resets ctx to 0.
+        assert!(main_dir.join(TRANSCRIPT).is_file());
+        assert!(matches!(handle_slash(&mut agent, root, "/clear"), SlashAction::Continue));
+        assert!(!main_dir.join(TRANSCRIPT).exists());
         assert!(agent.msgs.is_empty());
         assert_eq!(agent.ctx, 0);
     }
@@ -8234,49 +7281,45 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         ds_cfg["api_base"] = json!(sse_base);
         ds_cfg["api_format"] = json!("openai");
         ds_cfg["stream"] = json!(true);
-        let mut ds_agent = open_agent(ds_dir.clone(), ds_cfg.clone(), false, false);
+        let mut ds_agent = open_agent(root, ds_dir.clone(), false, ds_cfg.clone(), None, false, false).unwrap();
         ds_agent.work_dir = Some(root.to_path_buf());
-        let ds_tpath = ds_dir.join("transcript.json");
-        ds_agent.msgs = build_initial_messages(root, &ds_agent.cfg, "ds_sse", &ds_tpath, "check reasoning retention");
+        ds_agent.push_msg(json!({"role": "user", "content": "check reasoning retention"}));
         assert_eq!(ds_agent.run(), 0);
         let _r1 = sse_rx.recv().unwrap();
         let r2 = sse_rx.recv().unwrap();
         sse_handle.join().unwrap();
         assert_eq!(r2["messages"][2]["reasoning_content"], "check files");
-        assert_eq!(ds_agent.msgs[2]["reasoning_content"], "check files");
-        assert_eq!(ds_agent.msgs[4]["reasoning_content"], "verified");
+        assert_eq!(ds_agent.msgs[1]["reasoning_content"], "check files");
+        assert_eq!(ds_agent.msgs[3]["reasoning_content"], "verified");
 
-        // Re-opening same DeepSeek agent preserves reasoning_content; cross-chat copy strips it, and fill_empty supplies "".
-        let resumed = open_agent(ds_dir.clone(), ds_cfg.clone(), false, false);
-        assert_eq!(resumed.msgs[2]["reasoning_content"], "check files");
+        // Re-opening same DeepSeek agent preserves reasoning_content; cross-chat copy keeps disk JSONL and fill_empty supplies "".
+        let resumed = open_agent(root, ds_dir.clone(), false, ds_cfg.clone(), None, false, false).unwrap();
+        assert_eq!(resumed.msgs[1]["reasoning_content"], "check files");
 
         let copy_dir = agents_dir(root).join("ds_copy");
         fs::create_dir_all(copy_dir.join("inbox")).unwrap();
         fs::create_dir_all(copy_dir.join("out")).unwrap();
-        fs::copy(ds_dir.join("transcript.json"), copy_dir.join("transcript.json")).unwrap();
-        let copied = open_agent(copy_dir, ds_cfg.clone(), false, false);
-        assert!(copied.msgs[2].get("reasoning_content").is_none());
+        fs::copy(ds_dir.join(TRANSCRIPT), copy_dir.join(TRANSCRIPT)).unwrap();
+        let copied = open_agent(root, copy_dir, false, ds_cfg.clone(), None, false, false).unwrap();
         let copied_req = copied.openai_req_body();
-        assert_eq!(copied_req["messages"][2]["reasoning_content"], "");
+        assert_eq!(copied_req["messages"][2]["reasoning_content"], "check files");
 
-        // elide_old clears older assistant reasoning_content without changing elided tool count; fill_empty restores "" on send.
-        let big = "y".repeat(900);
-        let mut elide_msgs = vec![
-            json!({"role": "system", "content": "sys"}),
+        // Edited transcript without reasoning_content fills "" on DeepSeek send.
+        let edited_msgs = vec![
             json!({"role": "user", "content": "task"}),
-            json!({"role": "assistant", "content": "", "reasoning_content": "old thought", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo 0\"}"}}]}),
-            json!({"role": "tool", "tool_call_id": "c0", "content": big}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo 0\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "ok"}),
             json!({"role": "assistant", "content": "recent"}),
         ];
-        assert_eq!(elide_old(&mut elide_msgs, 1), 1);
-        assert!(elide_msgs[2].get("reasoning_content").is_none());
-        let mut elide_ag = test_agent(ds_dir.clone(), ds_cfg, elide_msgs);
-        assert_eq!(elide_ag.openai_req_body()["messages"][2]["reasoning_content"], "");
+        let mut edit_ag = test_agent(ds_dir.clone(), ds_cfg, edited_msgs);
+        assert_eq!(edit_ag.openai_req_body()["messages"][2]["reasoning_content"], "");
 
-        // Switching to a non-reasoning model strips reasoning_content from transcript and request body.
-        elide_ag.msgs[2]["reasoning_content"] = json!("before switch");
-        elide_ag.record_model_switch("deepseek-v4.1-flash-1017", "gpt-5", "interactive");
-        assert!(elide_ag.msgs[2].get("reasoning_content").is_none());
+        // Switching to a non-reasoning model strips reasoning_content from request body while keeping transcript intact.
+        edit_ag.msgs[1]["reasoning_content"] = json!("before switch");
+        edit_ag.cfg["model"] = json!("gpt-5");
+        edit_ag.record_model_switch("deepseek-v4.1-flash-1017", "gpt-5", "interactive");
+        assert!(edit_ag.openai_req_body()["messages"][2].get("reasoning_content").is_none());
+        assert_eq!(edit_ag.msgs[1]["reasoning_content"], "before switch");
 
         // Non-reasoning model (gpt-5) strips stray/returned reasoning across turns.
         let gpt_dir = agents_dir(root).join("gpt5");
@@ -8302,7 +7345,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         let mut gpt_ag = test_agent(
             gpt_dir,
             gpt_cfg,
-            vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"})],
+            vec![json!({"role": "user", "content": "hi"})],
         );
         gpt_ag.work_dir = Some(root.to_path_buf());
         assert_eq!(gpt_ag.run(), 0);
@@ -8352,5 +7395,165 @@ print(json.dumps({{"result": "429 recovered ok", "usage": {{"input_tokens": 10, 
         assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "4");
         let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert_eq!(evs.lines().filter(|l| l.contains("\"kind\":\"model_error\"")).count(), 3);
+    }
+
+    #[test]
+    fn test_agents_standard_fixture_tree() {
+        let tmp = TempDir::new("agents-standard");
+        let home = tmp.0.join("home");
+        let above = tmp.0.join("above");
+        let root = above.join("project");
+        let mid = root.join("packages");
+        let deep = mid.join("core");
+        let agent_dir = root.join(".nib/agents/worker");
+        fs::create_dir_all(home.join(".agents/skills/global-skill")).unwrap();
+        fs::create_dir_all(root.join(".agents/skills/cat/nested-skill")).unwrap();
+        fs::create_dir_all(root.join(".claude/skills/claude-skill")).unwrap();
+        fs::create_dir_all(home.join(".nib/skills/home-nib-skill")).unwrap();
+        fs::create_dir_all(root.join("extra-skills/ext")).unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(root.join(".nib")).unwrap();
+
+        fs::write(above.join("AGENTS.md"), "ABOVE_ROOT_FORBIDDEN").unwrap();
+        fs::write(home.join(".agents/AGENTS.md"), "TIER1_HOME").unwrap();
+        fs::write(root.join("llms.txt"), "TIER2_LLMS").unwrap();
+        fs::write(root.join(".agents/AGENTS.md"), "TIER3_ROOT_DOTAGENTS").unwrap();
+        fs::write(root.join("CLAUDE.md"), "TIER4_ROOT_CLAUDE_FALLBACK").unwrap();
+        fs::write(mid.join("AGENTS.md"), "TIER_MID_SUBDIR").unwrap();
+        fs::write(deep.join("CLAUDE.md"), "TIER5_CWD_CLAUDE_FALLBACK").unwrap();
+        fs::write(root.join(".nib/AGENTS.md"), "TIER6_NIB_INTRO").unwrap();
+        fs::write(agent_dir.join("AGENTS.md"), "TIER7_AGENT_ROLE").unwrap();
+
+        // AGENTS_ROOT wins over cwd walk; NIB_ROOT wins over AGENTS_ROOT.
+        assert_eq!(
+            find_root_with(&deep, &|k| (k == "AGENTS_ROOT").then(|| root.to_string_lossy().into_owned())),
+            root
+        );
+        assert_eq!(
+            find_root_with(&deep, &|k| match k {
+                "NIB_ROOT" => Some(mid.to_string_lossy().into_owned()),
+                "AGENTS_ROOT" => Some(root.to_string_lossy().into_owned()),
+                _ => None,
+            }),
+            mid
+        );
+
+        let d1 = agents_md_block_with(&root, &deep, &agent_dir, Some(&home), 1);
+        assert!(d1.contains("TIER1_HOME"));
+        assert!(!d1.contains("TIER2_LLMS"));
+        assert!(!d1.contains("TIER4_ROOT_CLAUDE_FALLBACK"));
+        assert!(d1.contains("TIER6_NIB_INTRO"));
+        assert!(d1.contains("TIER7_AGENT_ROLE"));
+
+        let d2 = agents_md_block_with(&root, &deep, &agent_dir, Some(&home), 2);
+        assert!(d2.contains("TIER2_LLMS") && d2.contains("TIER3_ROOT_DOTAGENTS"));
+        assert!(!d2.contains("TIER4_ROOT_CLAUDE_FALLBACK"));
+
+        let d3 = agents_md_block_with(&root, &deep, &agent_dir, Some(&home), 3);
+        let order3 = [
+            d3.find("TIER1_HOME").unwrap(),
+            d3.find("TIER2_LLMS").unwrap(),
+            d3.find("TIER3_ROOT_DOTAGENTS").unwrap(),
+            d3.find("TIER4_ROOT_CLAUDE_FALLBACK").unwrap(),
+            d3.find("TIER5_CWD_CLAUDE_FALLBACK").unwrap(),
+            d3.find("TIER6_NIB_INTRO").unwrap(),
+            d3.find("TIER7_AGENT_ROLE").unwrap(),
+        ];
+        assert!(order3.windows(2).all(|w| w[0] < w[1]), "unexpected order: {d3}");
+        assert!(!d3.contains("TIER_MID_SUBDIR"));
+        assert!(!d3.contains("ABOVE_ROOT_FORBIDDEN"));
+
+        let d4 = agents_md_block_with(&root, &deep, &agent_dir, Some(&home), 4);
+        assert!(d4.contains("TIER_MID_SUBDIR"));
+        assert!(d4.find("TIER4_ROOT_CLAUDE_FALLBACK").unwrap() < d4.find("TIER_MID_SUBDIR").unwrap());
+        assert!(d4.find("TIER_MID_SUBDIR").unwrap() < d4.find("TIER5_CWD_CLAUDE_FALLBACK").unwrap());
+
+        // Reload reflects edits immediately; cwd outside root never leaks parent rules.
+        fs::write(agent_dir.join("AGENTS.md"), "TIER7_UPDATED").unwrap();
+        let reloaded = agents_md_block_with(&root, &above, &agent_dir, Some(&home), 3);
+        assert!(reloaded.contains("TIER7_UPDATED"));
+        assert!(!reloaded.contains("ABOVE_ROOT_FORBIDDEN"));
+
+        // Nested **/SKILL.md across standard & extra directories.
+        fs::write(home.join(".agents/skills/global-skill/SKILL.md"), "---\nname: shared-sk\ndescription: from home\n---\n").unwrap();
+        fs::write(root.join(".agents/skills/cat/nested-skill/SKILL.md"), "---\nname: shared-sk\ndescription: from project agents\n---\n").unwrap();
+        fs::write(root.join(".claude/skills/claude-skill/SKILL.md"), "---\nname: claude-sk\ndescription: from claude\n---\n").unwrap();
+        fs::write(home.join(".nib/skills/home-nib-skill/SKILL.md"), "---\nname: nib-sk\ndescription: from home nib\n---\n").unwrap();
+        fs::write(root.join("extra-skills/ext/SKILL.md"), "---\nname: ext-sk\ndescription: extra\n---\n").unwrap();
+
+        let skills = find_skills_with(&root, Some(&home), &json!("extra-skills"));
+        let by_name: HashMap<&str, &str> = skills.iter().map(|s| (s.0.as_str(), s.1.as_str())).collect();
+        assert_eq!(by_name.get("shared-sk"), Some(&"from project agents"));
+        assert_eq!(by_name.get("claude-sk"), Some(&"from claude"));
+        assert_eq!(by_name.get("nib-sk"), Some(&"from home nib"));
+        assert_eq!(by_name.get("ext-sk"), Some(&"extra"));
+
+        // ~/.agents/providers.txt routing.
+        fs::write(
+            home.join(".agents/providers.txt"),
+            "# comment\ntogether https://api.together.xyz/v1 TOGETHER_API_KEY\ncustom-ant https://proxy.anthropic.example/v1 CUSTOM_ANT_KEY anthropic\nlocalproxy http://127.0.0.1:9999/v1 none openai\n",
+        )
+        .unwrap();
+        let cfg_tog = load_config_env(&root, Some(&home), &[("model".into(), "together/qwen".into())], &|k| {
+            (k == "TOGETHER_API_KEY").then(|| "tok".into())
+        });
+        assert_eq!(cfg_tog["api_base"], "https://api.together.xyz/v1");
+        assert_eq!(cfg_tog["api_key_env"], "TOGETHER_API_KEY");
+        assert_eq!(cfg_tog["api_format"], "openai");
+
+        let cfg_loc = load_config_env(&root, Some(&home), &[("model".into(), "localproxy/dev".into())], &|_| None);
+        assert_eq!(cfg_loc["api_base"], "http://127.0.0.1:9999/v1");
+        assert_eq!(cfg_loc["api_key_env"], "");
+    }
+
+    #[test]
+    fn test_registry_lifecycle_ping_bad_transcript_and_context_overflow() {
+        let tmp = TempDir::new("registry-lifecycle");
+        let root = &tmp.0;
+        let reg = root.join(".nib/agents.jsonl");
+        let wdir = agents_dir(root).join("worker");
+        fs::create_dir_all(wdir.join("inbox")).unwrap();
+        fs::create_dir_all(wdir.join("out")).unwrap();
+
+        // Stale PID recorded as running resolves to errored(reason=died).
+        registry_set(
+            &reg,
+            &json!({"name": "ghost", "pid": 99999999, "parent": null, "task": "old", "status": "running", "reason": null, "started": 1, "meter": ".nib/agents/ghost/meta.json"}),
+        );
+        let ghost = registry_entry(&reg, "ghost").unwrap();
+        assert_eq!(ghost["status"], "errored");
+        assert_eq!(ghost["reason"], "died");
+        assert!(!is_running(&reg, "ghost"));
+
+        // Running -> context_overflow sets status=errored, reason=context_overflow in meta.json & agents.jsonl.
+        let (base, _rx, handle) = spawn_mock_http(vec![(
+            400,
+            json!({"error": {"message": "maximum context length exceeded"}}),
+        )]);
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut ag = open_agent(root, wdir.clone(), true, cfg, Some("boss".into()), false, false).unwrap();
+        ag.task = "big job".into();
+        ag.retry_base_ms = 1;
+        ag.push_msg(json!({"role": "user", "content": "go"}));
+        assert_eq!(ag.run(), 1);
+        handle.join().unwrap();
+        assert_eq!(read_meta(&wdir)["status"], "errored");
+        assert_eq!(read_meta(&wdir)["reason"], "context_overflow");
+        let reg_worker = registry_entry(&reg, "worker").unwrap();
+        assert_eq!(reg_worker["status"], "errored");
+        assert_eq!(reg_worker["reason"], "context_overflow");
+        assert_eq!(reg_worker["parent"], "boss");
+
+        // Corrupt JSONL transcript stops with status=errored, reason=invalid_transcript, preserving corrupt file & writing transcript.nib.jsonl.
+        fs::write(wdir.join(TRANSCRIPT), "{bad json line\n").unwrap();
+        assert!(!ag.save("running", None));
+        assert_eq!(read_meta(&wdir)["status"], "errored");
+        assert_eq!(read_meta(&wdir)["reason"], "invalid_transcript");
+        assert!(wdir.join("transcript.nib.jsonl").is_file());
+        assert_eq!(fs::read_to_string(wdir.join(TRANSCRIPT)).unwrap(), "{bad json line\n");
     }
 }
