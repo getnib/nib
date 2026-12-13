@@ -267,18 +267,18 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
     ("ZAI_API_KEY", "https://api.z.ai/api/coding/paas/v4", "openai"),
 ];
 
-const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands to execute next in the workspace. Every bash/python command you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string","description":"Exact shell command to execute via bash."},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 /// The same schema in the strict form `codex exec --output-schema` enforces: every
 /// property is required and allows no others, so the optional ones are nullable.
-const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]}},"required":["name","command","timeout_s","background"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands to execute next in the workspace. Every bash/python command you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string","description":"Exact shell command to execute via bash."},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]}},"required":["name","command","timeout_s","background"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
-const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay with zero built-in workspace, file, or shell tools. Never invoke any native workspace, file, shell, or web tools. Follow the caller's prompt and JSON output schema strictly.\n";
+const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay with zero built-in workspace, file, or shell tools. Never invoke any native workspace, file, shell, or web tools. Follow the caller's prompt and JSON output schema strictly. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
 
 const AGY_PLAIN_AGENT_MD: &str = "---\nname: nib-plain\ndescription: Stateless non-agentic model relay with zero built-in tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\nYou are a stateless non-agentic model relay with zero built-in tools. Respond directly to the user prompt.\n";
 
@@ -2709,15 +2709,121 @@ fn strip_code_fence(s: &str) -> &str {
     t
 }
 
+fn is_cli_schema_obj(v: &Value) -> bool {
+    v.is_object()
+        && (v.get("tool_calls").and_then(|x| x.as_array()).is_some()
+            || v.get("content").and_then(|x| x.as_str()).is_some())
+}
+
+fn extract_cli_schema_json(text: &str) -> Option<Value> {
+    let trimmed = strip_code_fence(text);
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if is_cli_schema_obj(&v) {
+            return Some(v);
+        }
+    }
+    // Recover a trailing/embedded JSON object (e.g. echoed text before `{"content":...,"tool_calls":...}`).
+    let bytes = text.as_bytes();
+    let mut best: Option<Value> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text[i..=j]) {
+                                    if is_cli_schema_obj(&v) {
+                                        best = Some(v);
+                                    }
+                                }
+                                i = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Detect when a model accidentally places a raw shell command or script in plain `content`
+/// instead of invoking the `bash` tool (e.g. `python3 -c "..."` or `python3 - << 'EOF'`).
+fn looks_like_unrun_command(content: &str) -> bool {
+    let s = content.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let first = s.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return false;
+    }
+    if first.starts_with("#!/") || first == "set -e" || first.starts_with("set -eu") {
+        return true;
+    }
+    const DIRECT_PREFIXES: &[&str] = &[
+        "python3 -c ", "python3 -c\"", "python3 -c'",
+        "python -c ", "python -c\"", "python -c'",
+        "python3 - <<", "python3 <<", "python - <<", "python <<",
+        "bash -c ", "bash -c\"", "bash -c'", "bash -lc ",
+        "sh -c ", "sh -c\"", "sh -c'", "zsh -c ",
+        "node -e ", "perl -e ", "ruby -e ",
+    ];
+    if DIRECT_PREFIXES.iter().any(|p| first.starts_with(p)) {
+        return true;
+    }
+    let first_word = first.split_whitespace().next().unwrap_or("");
+    const HEREDOC_CMDS: &[&str] = &["cat", "tee", "bash", "sh", "python", "python3", "perl", "ruby", "node", "awk", "sed"];
+    if HEREDOC_CMDS.contains(&first_word) && first.contains("<<") {
+        if let Some((_, after)) = first.split_once("<<") {
+            let tok = after.trim_start_matches('-').trim_start().trim_start_matches(['\'', '"']);
+            if tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                return true;
+            }
+        }
+    }
+    if matches!(first, "```bash" | "```sh" | "```shell" | "```zsh") {
+        let all_lines: Vec<&str> = s.lines().collect();
+        if all_lines.len() >= 3
+            && all_lines.last().is_some_and(|l| l.trim() == "```")
+            && all_lines.iter().filter(|l| l.trim().starts_with("```")).count() == 2
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, usage: Value) -> Value {
-    let parsed_text = if !no_tools && structured.is_none() {
-        serde_json::from_str::<Value>(strip_code_fence(text))
-            .ok()
-            .filter(|v| v.is_object() && (v.get("tool_calls").and_then(|x| x.as_array()).is_some() || v.get("content").is_some()))
+    let valid_structured = structured.filter(|v| is_cli_schema_obj(v));
+    let parsed_text = if !no_tools && valid_structured.is_none() {
+        extract_cli_schema_json(text)
     } else {
         None
     };
-    let obj = structured.or(parsed_text.as_ref());
+    let obj = valid_structured.or(parsed_text.as_ref());
     let mut final_text = text.to_string();
     let mut calls = Vec::new();
     if let Some(o) = obj {
@@ -2755,13 +2861,22 @@ fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, 
                     }
                 }
             }
+            if !calls.is_empty() && o.get("content").is_none() {
+                final_text.clear();
+            }
         }
     }
     let mut msg = json!({"role": "assistant", "content": final_text});
     if !calls.is_empty() {
         msg["tool_calls"] = json!(calls);
     }
-    let finish = if !calls.is_empty() { "tool_calls" } else { "stop" };
+    let finish = if !calls.is_empty() {
+        "tool_calls"
+    } else if !no_tools && obj.is_none() && !final_text.trim().is_empty() {
+        "unstructured"
+    } else {
+        "stop"
+    };
     json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage})
 }
 
@@ -3077,6 +3192,8 @@ struct Agent {
     tok_cached: u64,
     tok_cache_write: u64,
     empties: u64,
+    schema_nudges: u64,
+    unrun_cmd_nudges: u64,
     ctx: u64,
     cost: f64,
     api_cost: f64,
@@ -5034,6 +5151,20 @@ impl Agent {
                 continue;
             }
             self.empties = 0;
+            if !no_tools && calls.is_empty() && finish == "unstructured" && self.schema_nudges < 2 {
+                self.schema_nudges += 1;
+                self.event("unstructured_reply", json!({"n": self.schema_nudges}));
+                self.push_msg(json!({"role": "user", "content":
+                    "Your last reply did not follow the required JSON tool-call schema, so nothing ran. To run a shell command, return tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] with content: \"\". If the task is done, return your final answer in content with tool_calls: []."}));
+                continue;
+            }
+            if !no_tools && calls.is_empty() && looks_like_unrun_command(&content) && self.unrun_cmd_nudges < 1 {
+                self.unrun_cmd_nudges += 1;
+                self.event("unrun_command", json!({"n": self.unrun_cmd_nudges}));
+                self.push_msg(json!({"role": "user", "content":
+                    "Your last reply put a shell command in plain text instead of a bash tool call, so nothing ran. Call the bash tool to execute it, or reply briefly in plain text if the task is already finished."}));
+                continue;
+            }
             if calls.is_empty() {
                 self.event("stop", json!({"reason": "done"}));
                 if self.acp_sink.is_some() {
@@ -5054,6 +5185,8 @@ impl Agent {
                 self.save("stopped", None);
                 return 0;
             }
+            self.schema_nudges = 0;
+            self.unrun_cmd_nudges = 0;
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
@@ -5629,6 +5762,8 @@ fn open_agent(
         tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
         tok_cache_write: prev_meta["tok_cache_write"].as_u64().unwrap_or(0),
         empties: 0,
+        schema_nudges: 0,
+        unrun_cmd_nudges: 0,
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
         api_cost: prev_meta["api_cost_usd"].as_f64().unwrap_or_else(|| prev_meta["cost_usd"].as_f64().unwrap_or(0.0)),
@@ -5692,6 +5827,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         tok_cached: 0,
         tok_cache_write: 0,
         empties: 0,
+        schema_nudges: 0,
+        unrun_cmd_nudges: 0,
         ctx: 0,
         cost: 0.0,
         api_cost: 0.0,
@@ -7471,6 +7608,8 @@ mod tests {
             tok_cached: 0,
             tok_cache_write: 0,
             empties: 0,
+        schema_nudges: 0,
+        unrun_cmd_nudges: 0,
             ctx: 0,
             cost: 0.0,
             api_cost: 0.0,
@@ -10908,5 +11047,94 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let resp_sse = "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"codex-sse-1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
         let (rv, _) = parse_responses_sse(io::Cursor::new(resp_sse.as_bytes()), &|| false, |_| {}, |_| {}).unwrap();
         assert_eq!(rv["model"], "codex-sse-1");
+    }
+
+    #[test]
+    fn test_cli_schema_descriptions_and_extract_unstructured() {
+        for raw in [BASH_TOOL_SCHEMA_JSON, CODEX_BASH_TOOL_SCHEMA_JSON] {
+            let s: Value = serde_json::from_str(raw).unwrap();
+            assert!(s["properties"]["content"]["description"].as_str().is_some_and(|d| d.contains("Never put a bash")));
+            assert!(s["properties"]["tool_calls"]["description"].as_str().is_some_and(|d| d.contains("Shell commands")));
+            assert!(s["properties"]["tool_calls"]["items"]["properties"]["command"]["description"].as_str().is_some());
+        }
+        assert!(AGY_BRIDGE_AGENT_MD.contains("tool_calls"));
+
+        // Non-JSON text when !no_tools must NOT silently become finish_reason="stop".
+        let unstr = normalize_cli_output(None, "python3 -c \"print(1)\"", false, Value::Null);
+        assert_eq!(unstr["choices"][0]["finish_reason"], "unstructured");
+        assert_eq!(unstr["choices"][0]["message"]["content"], "python3 -c \"print(1)\"");
+
+        // Non-JSON text when no_tools=true stays finish_reason="stop".
+        let plain = normalize_cli_output(None, "python3 -c \"print(1)\"", true, Value::Null);
+        assert_eq!(plain["choices"][0]["finish_reason"], "stop");
+
+        // Embedded JSON after stray text recovers tool_calls directly.
+        let mixed = "python3 -c \"print(1)\"\n{\"content\":\"\",\"tool_calls\":[{\"name\":\"bash\",\"command\":\"echo recovered\"}]}\n";
+        let rec = normalize_cli_output(None, mixed, false, Value::Null);
+        assert_eq!(rec["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(rec["choices"][0]["message"]["content"], "");
+        assert!(rec["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("echo recovered"));
+    }
+
+    #[test]
+    fn test_looks_like_unrun_command() {
+        assert!(looks_like_unrun_command("python3 -c \"\nimport numpy as np\nprint(1)\n\""));
+        assert!(looks_like_unrun_command("python3 - << 'EOF'\nfrom PIL import Image\nEOF\n"));
+        assert!(looks_like_unrun_command("cat << 'EOF' > /tmp/x.py\nprint(1)\nEOF"));
+        assert!(looks_like_unrun_command("#!/usr/bin/env bash\nset -e\necho hi"));
+        assert!(looks_like_unrun_command("```bash\npython3 /app/solve.py\n```"));
+
+        assert!(!looks_like_unrun_command(""));
+        assert!(!looks_like_unrun_command("Completed the task and wrote `/app/score.musicxml`."));
+        assert!(!looks_like_unrun_command("Run the script with:\n```bash\npython3 /app/solve.py\n```"));
+        assert!(!looks_like_unrun_command("Fixed the bug in `python3 -c` handling and verified tests."));
+    }
+
+    #[test]
+    fn test_agent_recovers_from_unstructured_and_unrun_command() {
+        let tmp = TempDir::new("recover-unrun");
+        let root = tmp.0.clone();
+        let dir = root.join(".nib/agents/a1");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        // 1) Unstructured reply -> nudged -> raw python3 command in content -> nudged once -> bash runs -> done.
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({"choices": [{"finish_reason": "unstructured", "message": {"role": "assistant", "content": "raw non-json text"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "python3 -c \"print(42)\""}}], "usage": {"prompt_tokens": 20, "completion_tokens": 6}})),
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf recovered_42\"}"}}]}}], "usage": {"prompt_tokens": 30, "completion_tokens": 8}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "All done: recovered_42."}}], "usage": {"prompt_tokens": 40, "completion_tokens": 5}})),
+        ]);
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_key"] = json!("test-key");
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "solve"})]);
+        assert_eq!(ag.run(), 0);
+        handle.join().unwrap();
+        let reqs: Vec<_> = req_rx.try_iter().collect();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(ag.msgs.last().unwrap()["content"], "All done: recovered_42.");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"unstructured_reply\""));
+        assert!(evs.contains("\"kind\":\"unrun_command\""));
+        assert!(ag.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("recovered_42")));
+
+        // 2) Legitimate command-only final answer: nudged at most once, then stops cleanly without looping.
+        let dir2 = root.join(".nib/agents/a2");
+        fs::create_dir_all(dir2.join("inbox")).unwrap();
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let (base2, req_rx2, handle2) = spawn_mock_http(vec![
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "python3 -c \"print(1)\""}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "python3 -c \"print(1)\""}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})),
+        ]);
+        cfg["api_base"] = json!(base2);
+        let mut ag2 = test_agent(dir2, cfg, vec![json!({"role": "user", "content": "print a python one-liner"})]);
+        assert_eq!(ag2.run(), 0);
+        handle2.join().unwrap();
+        assert_eq!(req_rx2.try_iter().count(), 2);
+        assert_eq!(ag2.msgs.last().unwrap()["content"], "python3 -c \"print(1)\"");
     }
 }
