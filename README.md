@@ -97,8 +97,8 @@ In an interactive session `nib` streams the reply, prints each command before it
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
 | 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
 | 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
-| 4 | **Meter** | `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit. Anyone can read it. |
-| 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step, so the agent, another agent or a person can edit it. One editor at a time, under a lock. |
+| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs context limit, `cost_usd`, and transcript `edit_count` / `edit_history`. Anyone can read it. |
+| 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
 | 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Follows [agentsstandard.com](https://agentsstandard.com). |
 | 7 | **Skills** | Every `SKILL.md` under the skill folders adds its name and description to the system message. The agent reads the body when a task needs it. [agentskills.io](https://agentskills.io) format. |
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
@@ -131,7 +131,7 @@ Concepts are files and conventions. None of them is a command.
 - **Stop.** Kill the pid from the registry.
 - **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake.
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
-- **Goal.** The agent keeps the goal in its own transcript, for example as the first user message, and restates it when it compacts.
+- **Goal.** The agent keeps the goal in its own transcript, for example as the first user message, and restates it when it compacts. When a goal changes, the caller or orchestrator pings the running or stopped agent (`nib -n <name> "Goal updated: ..."`) so it re-reads and updates its context immediately.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
 - **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid.
@@ -148,12 +148,23 @@ Each one uses these primitives and files:
 | Stop | registry |
 | Compaction | editable transcript, meter |
 | Fork and rewind | `agents/<name>/` |
-| Goal | editable transcript |
+| Goal | editable transcript, ping |
 | Roles | AGENTS.md |
 | Swarms | nib, ping, registry, meter |
 | Budgets | meter |
 | Crons | ping, bash |
 | Plugins | skills, AGENTS.md, MCP |
+
+## Difference vs other CLIs
+
+Other coding CLIs hide session telemetry, compaction history, and prompt-cache state inside private runtime memory or display-only terminal bars. You cannot inspect why a run slowed down or cleanly rewrite history mid-flight.
+
+| Property | Closed / other CLIs | `nib` |
+| --- | --- | --- |
+| **Session status & age** | Ephemeral UI widgets or opaque internal state | Plain `.nib/agents/<name>/meta.json` updated every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
+| **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
+| **Transcript edit history** | Hidden auto-compaction mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
+| **Benchmarks & integrity** | Unaudited summaries | Cheat Bench integrity audit first, pre-registered cohorts & list-cost accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 
