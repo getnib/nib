@@ -406,6 +406,69 @@ fn provider_hint_env(model: &str) -> Option<&'static str> {
     }
 }
 
+const MAX_EDIT_HISTORY: usize = 20;
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut buf = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in buf.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (word, slot) in chunk.as_chunks::<4>().0.iter().zip(w.iter_mut()) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (&k, &wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (hi, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
@@ -2155,6 +2218,8 @@ struct Agent {
     last_error: String,
     by_model: BTreeMap<String, ModelStats>,
     model_switches: Vec<Value>,
+    edit_count: u64,
+    edit_history: Vec<Value>,
     start: Instant,
     bg: u64,
     quiet: bool,
@@ -2210,6 +2275,31 @@ impl Agent {
         1
     }
 
+    fn age_s(&self) -> u64 {
+        if self.started_ms == 0 {
+            self.start.elapsed().as_secs()
+        } else {
+            (now_ms() as u64).saturating_sub(self.started_ms) / 1000
+        }
+    }
+
+    fn ctx_pct(&self) -> f64 {
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+        if win == 0 {
+            0.0
+        } else {
+            (((self.ctx as f64) * 100.0 / (win as f64)) * 100.0).round() / 100.0
+        }
+    }
+
+    fn cache_hit_pct(&self) -> f64 {
+        if self.tok_in == 0 {
+            0.0
+        } else {
+            (((self.tok_cached as f64) * 100.0 / (self.tok_in as f64)) * 100.0).round() / 100.0
+        }
+    }
+
     /// Under the lock: read the transcript file again, adopt an edit made by
     /// someone else, then append the messages added since the last sync. An
     /// edit is adopted only when every line parses; otherwise nib leaves the
@@ -2221,7 +2311,41 @@ impl Agent {
         let readable = match read_transcript(&tpath, &self.disk) {
             Ok(None) => true,
             Ok(Some((raw, disk))) => {
-                self.event("transcript_edited", json!({"before": base, "after": disk.len()}));
+                let after_msgs = disk.len();
+                let before_bytes = self.disk.len();
+                let after_bytes = raw.len();
+                let before_sha = sha256_hex(self.disk.as_bytes());
+                let after_sha = sha256_hex(raw.as_bytes());
+                let t = now_ms() as u64;
+                let rec = json!({
+                    "t": t,
+                    "turn": self.turn,
+                    "before_msgs": base,
+                    "after_msgs": after_msgs,
+                    "before_bytes": before_bytes,
+                    "after_bytes": after_bytes,
+                    "before_sha": before_sha,
+                    "after_sha": after_sha
+                });
+                self.edit_count = self.edit_count.saturating_add(1);
+                self.edit_history.push(rec);
+                if self.edit_history.len() > MAX_EDIT_HISTORY {
+                    let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
+                    self.edit_history.drain(..excess);
+                }
+                self.event(
+                    "transcript_edited",
+                    json!({
+                        "before": base,
+                        "after": after_msgs,
+                        "before_msgs": base,
+                        "after_msgs": after_msgs,
+                        "before_bytes": before_bytes,
+                        "after_bytes": after_bytes,
+                        "before_sha": before_sha,
+                        "after_sha": after_sha
+                    }),
+                );
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
                 true
@@ -2270,9 +2394,11 @@ impl Agent {
         let mut meta = json!({
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
             "tok_cached": self.tok_cached, "ctx": self.ctx, "context_window": self.cfg["context_window"],
-            "cost_usd": self.cost, "elapsed_s": self.start.elapsed().as_secs(), "model": self.cfg["model"],
-            "pid": process::id(), "parent": self.parent.as_deref(), "started": self.started_ms,
-            "updated_ms": now_ms() as u64,
+            "cost_usd": self.cost, "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
+            "ctx_pct": self.ctx_pct(), "cache_hit_pct": self.cache_hit_pct(),
+            "edit_count": self.edit_count, "edit_history": self.edit_history,
+            "model": self.cfg["model"], "pid": process::id(), "parent": self.parent.as_deref(),
+            "started": self.started_ms, "updated_ms": now_ms() as u64,
             "by_model": Value::Object(by_model_json)
         });
         if !self.model_switches.is_empty() {
@@ -2303,25 +2429,40 @@ impl Agent {
     fn status_bar(&self) -> String {
         let model = self.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
-        let pct = self.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
         let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         let line = format!(
-            "─ {} · turn {} · ctx {}/{} ({}%) · tok {}{}/{} · ${:.4} ─",
-            model, self.turn, fmt_k(self.ctx), fmt_k(win), pct, fmt_k(self.tok_in), cached, fmt_k(self.tok_out), self.cost
+            "─ {} · turn {} · age {} · ctx {}/{} ({:.0}%) · tok {}{}/{} · cached {:.0}% · edits {} · ${:.4} ─",
+            model,
+            self.turn,
+            fmt_age(self.age_s()),
+            fmt_k(self.ctx),
+            fmt_k(win),
+            self.ctx_pct(),
+            fmt_k(self.tok_in),
+            cached,
+            fmt_k(self.tok_out),
+            self.cache_hit_pct(),
+            self.edit_count,
+            self.cost
         );
         if self.color { format!("\x1b[2m{line}\x1b[0m") } else { line }
     }
 
     fn meter(&self) -> String {
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         format!(
-            "[turn {} | ctx {}/{} | tok {}{} in {} out | ${:.4} | {}s]",
+            "[turn {} | age {} | ctx {}/{} ({:.0}%) | tok {}{} in {} out | cached {:.0}% | edits {} | ${:.4} | {}s]",
             self.turn,
+            fmt_age(self.age_s()),
             fmt_k(self.ctx),
-            fmt_k(self.cfg["context_window"].as_u64().unwrap_or(0)),
+            fmt_k(win),
+            self.ctx_pct(),
             fmt_k(self.tok_in),
             cached,
             fmt_k(self.tok_out),
+            self.cache_hit_pct(),
+            self.edit_count,
             self.cost,
             self.start.elapsed().as_secs()
         )
@@ -4086,6 +4227,12 @@ fn open_agent(
         }
     }
     let model_switches = prev_meta["model_switches"].as_array().cloned().unwrap_or_default();
+    let mut edit_history = prev_meta["edit_history"].as_array().cloned().unwrap_or_default();
+    if edit_history.len() > MAX_EDIT_HISTORY {
+        let excess = edit_history.len() - MAX_EDIT_HISTORY;
+        edit_history.drain(..excess);
+    }
+    let edit_count = prev_meta["edit_count"].as_u64().unwrap_or(edit_history.len() as u64);
     let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
     let quiet = !interactive && env::var("NIB_QUIET").is_ok();
     let mcp = if cfg["no_tools"].as_bool() == Some(true) || cfg["mcp"].as_str() == Some("off") {
@@ -4113,10 +4260,12 @@ fn open_agent(
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
         parent,
         task: prev_task,
-        started_ms: prev_meta["started"].as_u64().unwrap_or_else(|| now_ms() as u64),
+        started_ms: prev_meta["started"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| now_ms() as u64),
         last_error: String::new(),
         by_model,
         model_switches,
+        edit_count,
+        edit_history,
         start: Instant::now(),
         bg: 0,
         quiet,
@@ -4168,6 +4317,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         last_error: String::new(),
         by_model: BTreeMap::new(),
         model_switches: vec![],
+        edit_count: 0,
+        edit_history: vec![],
         start: Instant::now(),
         bg: 0,
         quiet,
@@ -5028,6 +5179,16 @@ fn fmt_k(n: u64) -> String {
     if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
 }
 
+fn fmt_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 fn is_kv_override(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
@@ -5171,17 +5332,19 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
         "/cost" => {
             let bytes = agent.disk.len();
             let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
-            let pct = agent.ctx.saturating_mul(100).checked_div(win).unwrap_or(0);
             println!(
-                "model={} turn={} ctx={}/{} ({}%) tok_in={} cached={} tok_out={} cost=${:.4} elapsed={}s transcript={}B",
+                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) tok_out={} edits={} cost=${:.4} elapsed={}s transcript={}B",
                 agent.cfg["model"].as_str().unwrap_or(""),
                 agent.turn,
+                fmt_age(agent.age_s()),
                 agent.ctx,
                 win,
-                pct,
+                agent.ctx_pct(),
                 agent.tok_in,
                 agent.tok_cached,
+                agent.cache_hit_pct(),
                 agent.tok_out,
+                agent.edit_count,
                 agent.cost,
                 agent.start.elapsed().as_secs(),
                 bytes
@@ -5655,10 +5818,12 @@ mod tests {
             cost: 0.0,
             parent: None,
             task: String::new(),
-            started_ms: 0,
+            started_ms: now_ms() as u64,
             last_error: String::new(),
             by_model: BTreeMap::new(),
             model_switches: vec![],
+            edit_count: 0,
+            edit_history: vec![],
             start: Instant::now(),
             bg: 0,
             quiet: true,
@@ -8284,5 +8449,142 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
         let body1 = st1["message"]["content"].as_str().unwrap();
         assert!(body1.contains("agy delta 2"));
         assert!(!body1.contains("agy turn 1"));
+    }
+
+    #[test]
+    fn test_observability_meta_meter_status_bar_edit_history_and_resume() {
+        // 1. Standard NIST SHA-256 test vectors.
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // 2. Age formatting helpers.
+        assert_eq!(fmt_age(0), "0s");
+        assert_eq!(fmt_age(59), "59s");
+        assert_eq!(fmt_age(125), "2m5s");
+        assert_eq!(fmt_age(3665), "1h1m");
+
+        // 3. Zero-denominator safety for ctx_pct and cache_hit_pct.
+        let tmp = TempDir::new("obs-meta");
+        let dir = tmp.0.join(".nib/agents/main");
+        let mut zero_cfg = defaults();
+        zero_cfg["context_window"] = json!(0);
+        let zero_ag = test_agent(dir.join("zero"), zero_cfg, vec![]);
+        assert!(zero_ag.ctx_pct().abs() < 1e-6);
+        assert!(zero_ag.cache_hit_pct().abs() < 1e-6);
+
+        // 4. Live agent observability & external transcript edit tracking.
+        let mut cfg = defaults();
+        cfg["model"] = json!("obs-model");
+        cfg["context_window"] = json!(200_000);
+        let initial_msgs = vec![
+            json!({"role": "user", "content": "one"}),
+            json!({"role": "assistant", "content": "two"}),
+            json!({"role": "user", "content": "three"}),
+        ];
+        let mut ag = test_agent(dir.clone(), cfg.clone(), initial_msgs);
+        let fixed_started = (now_ms() as u64).saturating_sub(125_000);
+        ag.started_ms = fixed_started;
+        ag.turn = 4;
+        ag.ctx = 50_000;
+        ag.tok_in = 800;
+        ag.tok_cached = 600;
+        ag.tok_out = 120;
+        ag.cost = 0.0123;
+
+        let before_raw = ag.disk.clone();
+        let before_bytes = before_raw.len();
+        let before_sha = sha256_hex(before_raw.as_bytes());
+        let compacted_msgs = vec![json!({"role": "user", "content": "compacted summary 1"})];
+        let after_raw_1 = transcript_to_jsonl(&compacted_msgs);
+        let after_bytes_1 = after_raw_1.len();
+        let after_sha_1 = sha256_hex(after_raw_1.as_bytes());
+        assert_ne!(before_sha, after_sha_1);
+        fs::write(dir.join(TRANSCRIPT), &after_raw_1).unwrap();
+        assert!(ag.save("stopped", None));
+
+        let meta1 = read_meta(&dir);
+        assert!(meta1["age_s"].as_u64().unwrap() >= 124);
+        assert!((meta1["ctx_pct"].as_f64().unwrap() - 25.0).abs() < 1e-6);
+        assert!((meta1["cache_hit_pct"].as_f64().unwrap() - 75.0).abs() < 1e-6);
+        assert_eq!(meta1["edit_count"], 1);
+        let hist1 = meta1["edit_history"].as_array().unwrap();
+        assert_eq!(hist1.len(), 1);
+        let h0 = &hist1[0];
+        assert!(h0["t"].as_u64().unwrap() > 0);
+        assert_eq!(h0["turn"], 4);
+        assert_eq!(h0["before_msgs"], 3);
+        assert_eq!(h0["after_msgs"], 1);
+        assert_eq!(h0["before_bytes"], before_bytes);
+        assert_eq!(h0["after_bytes"], after_bytes_1);
+        assert_eq!(h0["before_sha"], before_sha);
+        assert_eq!(h0["after_sha"], after_sha_1);
+
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let edited_ev: Value = evs
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .rfind(|v| v["kind"] == "transcript_edited")
+            .unwrap();
+        assert_eq!(edited_ev["before"], 3);
+        assert_eq!(edited_ev["after"], 1);
+        assert_eq!(edited_ev["before_msgs"], 3);
+        assert_eq!(edited_ev["after_msgs"], 1);
+        assert_eq!(edited_ev["before_bytes"], before_bytes);
+        assert_eq!(edited_ev["after_bytes"], after_bytes_1);
+        assert_eq!(edited_ev["before_sha"], before_sha);
+        assert_eq!(edited_ev["after_sha"], after_sha_1);
+
+        let meter_s = ag.meter();
+        assert!(meter_s.contains("age 2m"));
+        assert!(meter_s.contains("(25%)"));
+        assert!(meter_s.contains("(600 cached)"));
+        assert!(meter_s.contains("cached 75%"));
+        assert!(meter_s.contains("edits 1"));
+
+        let bar_s = ag.status_bar();
+        assert!(bar_s.contains("age 2m"));
+        assert!(bar_s.contains("(25%)"));
+        assert!(bar_s.contains("cached 75%"));
+        assert!(bar_s.contains("edits 1"));
+
+        // 5. Bounded edit_history cap (MAX_EDIT_HISTORY = 20 across 25 total edits).
+        let mut last_sha = after_sha_1;
+        for i in 2..=25 {
+            let raw = transcript_to_jsonl(&[json!({"role": "user", "content": format!("edit #{i}")})]);
+            last_sha = sha256_hex(raw.as_bytes());
+            fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+            assert!(ag.save("stopped", None));
+        }
+        let meta25 = read_meta(&dir);
+        assert_eq!(meta25["edit_count"], 25);
+        let hist25 = meta25["edit_history"].as_array().unwrap();
+        assert_eq!(hist25.len(), MAX_EDIT_HISTORY);
+        assert_eq!(hist25.last().unwrap()["after_sha"], last_sha);
+
+        // 6. Resume persistence via open_agent preserves started, age_s, edit_count, and bounded edit_history.
+        let mut resumed = open_agent(&tmp.0, dir.clone(), false, cfg, None, false, false).unwrap();
+        assert_eq!(resumed.started_ms, fixed_started);
+        assert!(resumed.age_s() >= 124);
+        assert_eq!(resumed.edit_count, 25);
+        assert_eq!(resumed.edit_history.len(), MAX_EDIT_HISTORY);
+        assert!((resumed.ctx_pct() - 25.0).abs() < 1e-6);
+        assert!((resumed.cache_hit_pct() - 75.0).abs() < 1e-6);
+
+        let raw26 = transcript_to_jsonl(&[json!({"role": "user", "content": "edit #26 post-resume"})]);
+        let sha26 = sha256_hex(raw26.as_bytes());
+        fs::write(dir.join(TRANSCRIPT), &raw26).unwrap();
+        assert!(resumed.save("stopped", None));
+
+        let meta26 = read_meta(&dir);
+        assert_eq!(meta26["started"], fixed_started);
+        assert!(meta26["age_s"].as_u64().unwrap() >= 124);
+        assert_eq!(meta26["edit_count"], 26);
+        let hist26 = meta26["edit_history"].as_array().unwrap();
+        assert_eq!(hist26.len(), MAX_EDIT_HISTORY);
+        assert_eq!(hist26.last().unwrap()["after_sha"], sha26);
     }
 }
