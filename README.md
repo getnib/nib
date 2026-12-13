@@ -129,12 +129,12 @@ Concepts are files and conventions. None of them is a command.
 - **Inbox.** `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.
 - **Idle is stopped.** An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.
 - **Stop.** Kill the pid from the registry.
-- **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake.
+- **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
 - **Goal.** The agent keeps the goal in its own transcript, for example as the first user message, and restates it when it compacts. When a goal changes, the caller or orchestrator pings the running or stopped agent (`nib -n <name> "Goal updated: ..."`) so it re-reads and updates its context immediately.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
-- **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid.
+- **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
 - **Crons.** Write a small script that runs every few minutes—under `cron`, a systemd timer, or a background loop from bash—and pings an agent with `nib -n <name> "tick"`.
 - **Plugins.** A folder of skills, an `AGENTS.md` and an `mcp.json`. See [getnib/plugins](https://github.com/getnib/plugins).
 
