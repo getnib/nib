@@ -135,6 +135,7 @@ Concepts are files and conventions. None of them is a command.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
 - **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid.
+- **Crons.** Write a small script that runs every few minutes—under `cron`, a systemd timer, or a background loop from bash—and pings an agent with `nib -n <name> "tick"`.
 - **Plugins.** A folder of skills, an `AGENTS.md` and an `mcp.json`. See [getnib/plugins](https://github.com/getnib/plugins).
 
 Each one uses these primitives and files:
@@ -151,6 +152,7 @@ Each one uses these primitives and files:
 | Roles | AGENTS.md |
 | Swarms | nib, ping, registry, meter |
 | Budgets | meter |
+| Crons | ping, bash |
 | Plugins | skills, AGENTS.md, MCP |
 
 ## Agents Standard
