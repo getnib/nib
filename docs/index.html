@@ -389,8 +389,8 @@ jq -c . .nib/agents.jsonl
           <tr><td>1</td><td><strong>nib</strong></td><td>The agent itself. <code>nib -n &lt;name&gt; "task" &amp;</code> starts an agent in the background from bash.</td></tr>
           <tr><td>2</td><td><strong>Ping</strong></td><td><code>nib -n &lt;existing-name&gt; "msg"</code>. A running agent gets the message before its next model step. A stopped agent resumes its transcript with the message as the new user turn.</td></tr>
           <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is <code>running</code>, <code>stopped</code> or <code>errored</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
-          <tr><td>4</td><td><strong>Meter</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit.</td></tr>
-          <tr><td>5</td><td><strong>Editable transcript</strong></td><td><code>.nib/agents/&lt;name&gt;/transcript.jsonl</code>, one OpenAI chat-completions message per line. <code>nib</code> reads it again before every model step, so anyone can edit it. One editor at a time, under a lock.</td></tr>
+          <tr><td>4</td><td><strong>Meter &amp; status</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: age since start (<code>age_s</code>), turn, status, tokens, <code>cache_hit_pct</code>, <code>ctx_pct</code> vs limit, cost, and transcript <code>edit_count</code> / <code>edit_history</code>.</td></tr>
+          <tr><td>5</td><td><strong>Editable transcript</strong></td><td><code>.nib/agents/&lt;name&gt;/transcript.jsonl</code>, one OpenAI chat-completions message per line. <code>nib</code> reads it again before every model step and logs edits to <code>events.jsonl</code> and <code>meta.json</code>.</td></tr>
           <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first, and reload every step. Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
           <tr><td>7</td><td><strong>Skills</strong></td><td>Every <code>SKILL.md</code> adds its name and description to the system message. The agent reads the body when a task needs it. <a href="https://agentskills.io">agentskills.io</a> format.</td></tr>
           <tr><td>8</td><td><strong>MCP</strong></td><td><code>nib</code> connects to the servers in your MCP settings and offers their tools next to <code>bash</code>. <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>.</td></tr>
@@ -430,12 +430,30 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Stop</strong></td><td>Kill the pid from the registry.</td><td>registry</td></tr>
           <tr><td><strong>Compaction</strong></td><td>The agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file.</td><td>editable transcript, meter</td></tr>
           <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
-          <tr><td><strong>Goal</strong></td><td>The agent keeps the goal in its own transcript and restates it when it compacts.</td><td>editable transcript</td></tr>
+          <tr><td><strong>Goal</strong></td><td>The agent keeps the goal in its own transcript and restates it when it compacts. When a goal changes, ping the agent (<code>nib -n &lt;name&gt; "Goal updated: ..."</code>) so it updates its context.</td><td>editable transcript, ping</td></tr>
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
           <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
           <tr><td><strong>Crons</strong></td><td>A script runs every few minutes (via <code>cron</code>, a timer, or a background loop) and calls <code>nib -n &lt;name&gt; "tick"</code> to ping the agent.</td><td>ping, bash</td></tr>
           <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="difference">Difference vs other CLIs</h2>
+    <p class="sublead">
+      Other coding CLIs hide session telemetry, compaction rewrites, and prompt-cache state inside private runtime memory.
+      <code>nib</code> exposes all of it in plain files on disk so another agent or script can inspect or edit a live run, and gates benchmarks with <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">Cheat Bench first, then pre-registered honest evals</a>.
+    </p>
+    <div class="table-wrap glass-card">
+      <table>
+        <thead>
+          <tr><th>Property</th><th>Other CLIs</th><th>nib</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Session status &amp; age</strong></td><td>Ephemeral UI widgets or hidden memory</td><td>Atomic <code>meta.json</code> per step (<code>age_s</code>, <code>turn</code>, <code>status</code>, <code>pid</code>, per-model breakdown)</td></tr>
+          <tr><td><strong>Context &amp; cache</strong></td><td>Summary at exit only</td><td>Per-step <code>ctx</code>, <code>ctx_pct</code>, <code>tok_cached</code>, <code>cache_hit_pct</code> in <code>meta.json</code> and status bar</td></tr>
+          <tr><td><strong>Editing history</strong></td><td>Silent auto-compaction</td><td><code>events.jsonl</code> + <code>meta.json</code> <code>edit_count</code> / <code>edit_history</code> (counts, bytes, hashes) under <code>transcript.lock</code></td></tr>
         </tbody>
       </table>
     </div>
@@ -573,8 +591,12 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "  \"tok_out\": 1203,",
         "  \"ctx\": 10615,",
         "  \"context_window\": 200000,",
+        "  \"ctx_pct\": 5.3,",
+        "  \"cache_hit_pct\": 64.8,",
         "  \"cost_usd\": 0.0442,",
-        "  \"elapsed_s\": 19,",
+        "  \"age_s\": 19,",
+        "  \"edit_count\": 1,",
+        "  \"edit_history\": [{\"turn\": 1, \"before_msgs\": 6, \"after_msgs\": 4}],",
         "  \"model\": \"claude/claude-sonnet-5-5\",",
         "  \"pid\": 41872",
         "}",
