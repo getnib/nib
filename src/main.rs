@@ -229,11 +229,11 @@ Concepts are files and conventions. None of them is a command.
 - **Idle is stopped**: exit when your turn is done. You cost nothing while stopped, and a ping wakes you with your transcript intact. Do not wait in a loop.
 - **Crons**: run a script or timer every few minutes that calls `nib -n <name> "tick"` to ping the agent.
 - **Stop**: kill the pid from the registry.
-- **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake.
+- **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake. See `docs/context-and-swarms.md` for compaction and subagent patterns.
 - **Fork and rewind**: copy files. `cp transcript.jsonl` keeps a point to return to, and `cp -r` of the agent folder forks it.
 - **Roles**: an agent's rules live in `.nib/agents/<name>/AGENTS.md`, and team rules in the project `AGENTS.md`. Write a new agent's `AGENTS.md` before you spawn it.
 - **Swarms**: start agents with `nib ... &`, read the registry and their meters, and ping them.
-- **Budgets**: watch the meters of the agents you started, and stop them by pid.
+- **Budgets**: watch the meters of the agents you started, and stop them by pid. See `docs/pricing-and-caching.md` for list rates and prompt caching.
 - **Plugins**: a folder of skills, an `AGENTS.md` and an `mcp.json`.
 
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
@@ -306,6 +306,9 @@ const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":
 const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string"},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]}},"required":["name","command","timeout_s","background"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
 const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay with zero built-in workspace, file, or shell tools. Never invoke any native workspace, file, shell, or web tools. Follow the caller's prompt and JSON output schema strictly.\n";
 
@@ -510,6 +513,23 @@ impl Drop for Flock {
 }
 
 const TRANSCRIPT: &str = "transcript.jsonl";
+const LAST_GOOD_TRANSCRIPT: &str = "transcript.last_good.jsonl";
+
+fn new_uuid_v4(seed: &Path) -> String {
+    let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hex = sha256_hex(format!("{}:{}:{seq}:{}", now_ms(), process::id(), seed.display()).as_bytes());
+    let mut bytes = [0u8; 16];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
 
 fn transcript_to_jsonl(msgs: &[Value]) -> String {
     let mut s = String::new();
@@ -613,6 +633,66 @@ fn parse_model_cmd(val: &Value) -> Option<Vec<String>> {
     }
 }
 
+fn normalize_model_slug(model: &str) -> (String, String) {
+    let raw = model.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    let top_prefix = raw.split('/').next().unwrap_or("").to_string();
+    let after_slash = raw.rsplit('/').next().unwrap_or(&raw);
+    let no_tag = after_slash.split('@').next().unwrap_or(after_slash);
+    let no_auto = no_tag.strip_prefix("auto:").unwrap_or(no_tag);
+    let mut slug = no_auto.split(':').next().unwrap_or(no_auto).to_string();
+    loop {
+        let trimmed = slug
+            .strip_suffix("-xhigh")
+            .or_else(|| slug.strip_suffix("-high"))
+            .or_else(|| slug.strip_suffix("-medium"))
+            .or_else(|| slug.strip_suffix("-low"))
+            .or_else(|| slug.strip_suffix("-thinking"));
+        match trimmed {
+            Some(next) if !next.is_empty() => slug = next.to_string(),
+            _ => break,
+        }
+    }
+    (top_prefix, slug)
+}
+
+fn inferred_context_window(model: &str) -> u64 {
+    let (_top, slug) = normalize_model_slug(model);
+    if slug.is_empty() {
+        return 200_000;
+    }
+    if slug.starts_with("gpt-6")
+        || slug.starts_with("gpt-5")
+        || slug.contains("astra")
+        || slug.contains("sol")
+        || slug == "codex"
+        || slug.starts_with("codex-")
+    {
+        1_050_000
+    } else if slug.contains("fable")
+        || slug.contains("opus-5")
+        || slug.contains("sonnet-5")
+        || slug.contains("4-6")
+        || slug.contains("4.6")
+        || slug.contains("4-7")
+        || slug.contains("4.7")
+    {
+        1_000_000
+    } else if slug.starts_with("gemini-4")
+        || slug.starts_with("gemini-3")
+        || slug.starts_with("gemini-2.5")
+        || slug.contains("neon")
+        || slug.contains("carbon")
+        || slug.contains("argon")
+    {
+        1_048_576
+    } else {
+        200_000
+    }
+}
+
 fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
     json!({
         "model": get_env("NIB_MODEL").unwrap_or_default(),
@@ -630,7 +710,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "max_minutes": 0.0,
         "timeout_s": 120,
         "max_timeout_s": 3600,
-        "output_max_chars": 20000,
+        "output_max_chars": 40000,
         "price_in_per_m": 0.0,
         "price_out_per_m": 0.0,
         "request_timeout_s": 600
@@ -821,10 +901,21 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
         files.push(h.join(".config/nib/config.json"));
     }
     files.push(root.join(".nib/config.json"));
+    let mut ctx_win_explicit = false;
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
             match serde_json::from_str::<Value>(&s) {
-                Ok(v) => merge_config(&mut c, &v, &defs),
+                Ok(v) => {
+                    if let Some(o) = v.as_object() {
+                        let is_init = defs
+                            .as_object()
+                            .is_some_and(|d| o.keys().filter(|k| d.contains_key(*k)).count() >= 12);
+                        if o.contains_key("context_window") && !(is_init && defs.get("context_window") == o.get("context_window")) {
+                            ctx_win_explicit = true;
+                        }
+                    }
+                    merge_config(&mut c, &v, &defs);
+                }
                 Err(e) => eprintln!("nib: ignoring {}: {e}", f.display()),
             }
         }
@@ -844,11 +935,18 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
         c["model_cmd"] = mc;
     }
     for (k, v) in overrides {
+        if k == "context_window" {
+            ctx_win_explicit = true;
+        }
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
     }
     let custom_providers = load_providers_txt(home);
     resolve_provider_with(&mut c, &|k| get_env(k).is_some_and(|v| !v.is_empty()), &custom_providers);
+    if !ctx_win_explicit {
+        let model_s = c["model"].as_str().unwrap_or("");
+        c["context_window"] = json!(inferred_context_window(model_s));
+    }
     c
 }
 
@@ -933,69 +1031,161 @@ struct ModelStats {
     turns: u64,
     tok_in: u64,
     tok_cached: u64,
+    tok_cache_write: u64,
     tok_out: u64,
     cost_usd: f64,
     api_cost_usd: f64,
 }
 
-/// Public list prices (`in`, `cached_in`, `out` USD per 1M tokens) for equivalent API cost metering.
-fn builtin_api_price_triple(model: &str) -> Option<(f64, f64, f64)> {
-    let raw = model.trim().to_ascii_lowercase();
-    if raw.is_empty() {
-        return None;
-    }
-    let top_prefix = raw.split('/').next().unwrap_or("");
-    let after_slash = raw.rsplit('/').next().unwrap_or(&raw);
-    let no_tag = after_slash.split('@').next().unwrap_or(after_slash);
-    let no_auto = no_tag.strip_prefix("auto:").unwrap_or(no_tag);
-    let mut slug = no_auto.split(':').next().unwrap_or(no_auto).to_string();
-    loop {
-        let trimmed = slug
-            .strip_suffix("-xhigh")
-            .or_else(|| slug.strip_suffix("-high"))
-            .or_else(|| slug.strip_suffix("-medium"))
-            .or_else(|| slug.strip_suffix("-low"))
-            .or_else(|| slug.strip_suffix("-thinking"));
-        match trimmed {
-            Some(next) if !next.is_empty() => slug = next.to_string(),
-            _ => break,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModelPricing {
+    input: f64,
+    cached: f64,
+    write_5m: f64,
+    write_1h: f64,
+    output: f64,
+    long_threshold: u64,
+    long_input: f64,
+    long_cached: f64,
+    long_output: f64,
+}
+
+impl ModelPricing {
+    const fn flat(input: f64, cached: f64, write_5m: f64, write_1h: f64, output: f64) -> Self {
+        Self {
+            input,
+            cached,
+            write_5m,
+            write_1h,
+            output,
+            long_threshold: 0,
+            long_input: input,
+            long_cached: cached,
+            long_output: output,
         }
     }
-    if slug.contains("fable") || slug.contains("opus") {
-        Some((5.0, 0.5, 25.0))
+
+    const fn tiered(
+        input: f64,
+        cached: f64,
+        output: f64,
+        long_threshold: u64,
+        long_input: f64,
+        long_cached: f64,
+        long_output: f64,
+    ) -> Self {
+        Self {
+            input,
+            cached,
+            write_5m: input,
+            write_1h: input,
+            output,
+            long_threshold,
+            long_input,
+            long_cached,
+            long_output,
+        }
+    }
+}
+
+/// Public list prices (`$ / 1M tokens`) verified against `docs/pricing-and-caching.md`.
+fn builtin_api_pricing(model: &str) -> Option<ModelPricing> {
+    let (top_prefix, slug) = normalize_model_slug(model);
+    if slug.is_empty() {
+        return None;
+    }
+    if slug.contains("fable") {
+        Some(ModelPricing::flat(8.0, 0.20, 10.0, 16.0, 40.0))
+    } else if slug.contains("opus-5-5") || slug.contains("opus-5.5") {
+        Some(ModelPricing::flat(4.0, 0.20, 5.0, 8.0, 20.0))
+    } else if slug.contains("opus") {
+        Some(ModelPricing::flat(5.0, 0.50, 6.25, 10.0, 25.0))
+    } else if slug.contains("sonnet-5") {
+        Some(ModelPricing::flat(2.0, 0.20, 2.50, 4.0, 10.0))
     } else if slug.contains("sonnet") {
-        Some((3.0, 0.3, 15.0))
+        Some(ModelPricing::flat(3.0, 0.30, 3.75, 6.0, 15.0))
     } else if slug.contains("haiku") {
-        Some((1.0, 0.1, 5.0))
-    } else if slug.starts_with("gpt-6")
-        || slug.starts_with("gpt-5")
-        || slug.contains("astra")
-        || slug.contains("sol")
-        || slug == "codex"
-        || slug.starts_with("codex-")
-    {
-        Some((2.5, 0.25, 15.0))
-    } else if slug.starts_with("gemini-4")
-        || slug.starts_with("gemini-3")
-        || slug.starts_with("gemini-2.5-pro")
-        || slug.contains("neon")
-        || slug.contains("carbon")
-    {
-        Some((1.25, 0.125, 10.0))
+        Some(ModelPricing::flat(1.0, 0.10, 1.25, 2.0, 5.0))
+    } else if slug == "gpt-6-astra" || slug.starts_with("gpt-6-astra-") {
+        Some(ModelPricing::tiered(10.0, 1.0, 50.0, 272_000, 20.0, 2.0, 75.0))
+    } else if slug.starts_with("gpt-6") || slug.contains("astra") || slug.contains("sol") || slug == "codex" || slug.starts_with("codex-") {
+        Some(ModelPricing::tiered(8.0, 0.40, 40.0, 272_000, 16.0, 0.80, 60.0))
+    } else if slug.starts_with("gpt-5") {
+        Some(ModelPricing::flat(2.50, 0.25, 2.50, 2.50, 15.0))
+    } else if slug.contains("neon") {
+        Some(ModelPricing::flat(3.0, 0.15, 3.0, 3.0, 15.0))
+    } else if slug.contains("carbon") || slug.contains("argon") {
+        Some(ModelPricing::flat(2.0, 0.10, 2.0, 2.0, 10.0))
+    } else if slug.starts_with("gemini-2.5-pro") {
+        Some(ModelPricing::tiered(1.25, 0.125, 10.0, 200_000, 2.50, 0.25, 15.0))
+    } else if slug.starts_with("gemini-4") || slug.starts_with("gemini-3") {
+        Some(ModelPricing::flat(1.25, 0.125, 1.25, 1.25, 10.0))
     } else if slug.contains("deepseek") {
-        Some((0.28, 0.028, 0.42))
+        Some(ModelPricing::flat(0.28, 0.028, 0.28, 0.28, 0.42))
     } else if slug.starts_with("glm") || top_prefix == "glm" {
-        Some((0.5, 0.05, 2.0))
+        Some(ModelPricing::flat(0.50, 0.05, 0.50, 0.50, 2.0))
     } else {
         None
     }
 }
 
-fn compute_api_list_cost(model: &str, pi: u64, pc: u64, po: u64) -> Option<f64> {
-    let (pin, pcached, pout) = builtin_api_price_triple(model)?;
+fn usage_cache_write_breakdown(u: &Value) -> (u64, u64, u64) {
+    let ptd = &u["prompt_tokens_details"];
+    let d_cw = ptd["cache_write_tokens"].as_u64().unwrap_or(0);
+    let d_5m = ptd["cache_write_5m_tokens"].as_u64().unwrap_or(0);
+    let d_1h = ptd["cache_write_1h_tokens"].as_u64().unwrap_or(0);
+    if d_cw > 0 || d_5m > 0 || d_1h > 0 {
+        let total = d_cw.max(d_5m + d_1h);
+        let w1h = d_1h.min(total);
+        let w5m = if d_5m > 0 || d_1h > 0 {
+            d_5m.min(total.saturating_sub(w1h))
+        } else {
+            total
+        };
+        return (total, w5m, w1h);
+    }
+    let cc = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let w5 = u["cache_creation"]["ephemeral_5m_input_tokens"].as_u64().unwrap_or(0);
+    let w1h = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0);
+    let total = cc.max(w5 + w1h);
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let eff_1h = w1h.min(total);
+    let eff_5m = if w5 > 0 || w1h > 0 {
+        total.saturating_sub(eff_1h)
+    } else {
+        total
+    };
+    (total, eff_5m, eff_1h)
+}
+
+fn compute_api_list_cost_detailed(model: &str, pi: u64, pc: u64, cw: u64, cw5: u64, cw1h: u64, po: u64) -> Option<f64> {
+    let p = builtin_api_pricing(model)?;
+    let is_long = p.long_threshold > 0 && pi > p.long_threshold;
+    let (r_in, r_cached, r_w5, r_w1h, r_out) = if is_long {
+        (p.long_input, p.long_cached, p.long_input, p.long_input, p.long_output)
+    } else {
+        (p.input, p.cached, p.write_5m, p.write_1h, p.output)
+    };
     let cached = pc.min(pi);
-    let uncached = pi.saturating_sub(cached);
-    Some((uncached as f64) * pin / 1e6 + (cached as f64) * pcached / 1e6 + (po as f64) * pout / 1e6)
+    let rem_after_cached = pi.saturating_sub(cached);
+    let w1h = cw1h.min(rem_after_cached);
+    let rem_after_1h = rem_after_cached.saturating_sub(w1h);
+    let w5 = if cw5 > 0 || cw1h > 0 { cw5.min(rem_after_1h) } else { cw.min(rem_after_1h) };
+    let uncached = rem_after_1h.saturating_sub(w5);
+    Some(
+        (uncached as f64) * r_in / 1e6
+            + (cached as f64) * r_cached / 1e6
+            + (w5 as f64) * r_w5 / 1e6
+            + (w1h as f64) * r_w1h / 1e6
+            + (po as f64) * r_out / 1e6,
+    )
+}
+
+#[cfg(test)]
+fn compute_api_list_cost(model: &str, pi: u64, pc: u64, po: u64) -> Option<f64> {
+    compute_api_list_cost_detailed(model, pi, pc, 0, 0, 0, po)
 }
 
 fn model_price_triple(cfg: &Value, model: &str) -> Option<(f64, f64, f64)> {
@@ -1030,7 +1220,8 @@ fn model_price_triple(cfg: &Value, model: &str) -> Option<(f64, f64, f64)> {
 }
 
 fn compute_turn_cost_with_basis(cfg: &Value, model: &str, usage: &Value, pi: u64, pc: u64, po: u64) -> (f64, f64, &'static str) {
-    let api_list = compute_api_list_cost(model, pi, pc, po);
+    let (cw, cw5, cw1h) = usage_cache_write_breakdown(usage);
+    let api_list = compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po);
     if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
         if c.is_finite() && c >= 0.0 {
             return (c, api_list.unwrap_or(c), "provider");
@@ -1246,6 +1437,19 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
                     if let Some(r) = rc {
                         msg["reasoning_content"] = json!(r);
                     }
+                    if let Some(rr) = m["responses_reasoning"].as_array() {
+                        let valid: Vec<Value> = rr
+                            .iter()
+                            .filter(|item| {
+                                item["type"].as_str() == Some("reasoning")
+                                    && item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                            })
+                            .cloned()
+                            .collect();
+                        if !valid.is_empty() {
+                            msg["responses_reasoning"] = json!(valid);
+                        }
+                    }
                 }
                 if let Some(arr) = m["tool_calls"].as_array() {
                     let mut clean_tcs = Vec::new();
@@ -1427,10 +1631,40 @@ fn openai_to_anthropic_req_with_mcp(
             _ => {}
         }
     }
+    let used_non_msg = (!systems.is_empty() as usize) + ((!no_tools) as usize);
     if prompt_cache {
-        if let Some(last_user) = converted.iter_mut().rev().find(|m| m["role"].as_str() == Some("user")) {
-            if let Some(last_block) = last_user["content"].as_array_mut().and_then(|arr| arr.last_mut()) {
-                last_block["cache_control"] = json!({"type": "ephemeral"});
+        let max_msg_bps = 4usize.saturating_sub(used_non_msg);
+        let cacheable_users: Vec<usize> = converted
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                if m["role"].as_str() != Some("user") {
+                    return None;
+                }
+                let arr = m["content"].as_array()?;
+                let last = arr.last()?;
+                let bt = last["type"].as_str().unwrap_or("");
+                let empty_text = bt == "text" && last["text"].as_str().unwrap_or("").is_empty();
+                let skip = bt == "thinking" || bt == "redacted_thinking" || empty_text || last.get("cache_control").is_some();
+                (!skip).then_some(idx)
+            })
+            .collect();
+        if let Some(&last_idx) = cacheable_users.last() {
+            let mut chosen = Vec::new();
+            let extra_cap = max_msg_bps.saturating_sub(1);
+            if extra_cap > 0 && cacheable_users.len() > 1 {
+                let earlier = &cacheable_users[..cacheable_users.len() - 1];
+                let stride_pos = ((earlier.len() - 1) / 4) * 4;
+                if extra_cap >= 2 && stride_pos > 0 {
+                    chosen.push(earlier[0]);
+                }
+                chosen.push(earlier[stride_pos]);
+            }
+            chosen.push(last_idx);
+            for idx in chosen {
+                if let Some(last_block) = converted[idx]["content"].as_array_mut().and_then(|arr| arr.last_mut()) {
+                    last_block["cache_control"] = json!({"type": "ephemeral"});
+                }
             }
         }
     }
@@ -1529,16 +1763,20 @@ fn anthropic_to_openai_resp(resp: &Value) -> Value {
     }
     let u = &resp["usage"];
     let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    let pi = u["input_tokens"].as_u64().unwrap_or(0)
-        + u["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-        + cache_read;
+    let (cache_write, cw5, cw1h) = usage_cache_write_breakdown(u);
+    let pi = u["input_tokens"].as_u64().unwrap_or(0) + cache_write + cache_read;
     let po = u["output_tokens"].as_u64().unwrap_or(0);
     json!({
         "choices": [{"finish_reason": finish, "message": message}],
         "usage": {
             "prompt_tokens": pi,
             "completion_tokens": po,
-            "prompt_tokens_details": {"cached_tokens": cache_read}
+            "prompt_tokens_details": {
+                "cached_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "cache_write_5m_tokens": cw5,
+                "cache_write_1h_tokens": cw1h
+            }
         }
     })
 }
@@ -1788,7 +2026,7 @@ fn parse_anthropic_sse<R: BufRead>(
     let mut text = String::new();
     let mut blocks: Vec<(String, String, String, String)> = vec![];
     let mut stop_reason = String::new();
-    let (mut in_tok, mut cache_create, mut cache_read, mut out_tok) = (0u64, 0u64, 0u64, 0u64);
+    let (mut in_tok, mut cache_create, mut cw5, mut cw1h, mut cache_read, mut out_tok) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut was_cancelled = false;
     let mut line = String::new();
     loop {
@@ -1827,8 +2065,13 @@ fn parse_anthropic_sse<R: BufRead>(
             "message_start" => {
                 let u = &v["message"]["usage"];
                 in_tok = u["input_tokens"].as_u64().unwrap_or(in_tok);
-                cache_create = u["cache_creation_input_tokens"].as_u64().unwrap_or(cache_create);
                 cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(cache_read);
+                let (cwt, w5, w1h) = usage_cache_write_breakdown(u);
+                if cwt > 0 {
+                    cache_create = cwt;
+                    cw5 = w5;
+                    cw1h = w1h;
+                }
                 out_tok = u["output_tokens"].as_u64().unwrap_or(out_tok);
             }
             "content_block_start" => {
@@ -1890,7 +2133,20 @@ fn parse_anthropic_sse<R: BufRead>(
                 if let Some(sr) = v["delta"]["stop_reason"].as_str() {
                     stop_reason = sr.to_string();
                 }
-                if let Some(ot) = v["usage"]["output_tokens"].as_u64() {
+                let u = &v["usage"];
+                if let Some(it) = u["input_tokens"].as_u64() {
+                    in_tok = it;
+                }
+                if let Some(cr) = u["cache_read_input_tokens"].as_u64() {
+                    cache_read = cr;
+                }
+                let (cwt, w5, w1h) = usage_cache_write_breakdown(u);
+                if cwt > 0 {
+                    cache_create = cwt;
+                    cw5 = w5;
+                    cw1h = w1h;
+                }
+                if let Some(ot) = u["output_tokens"].as_u64() {
                     out_tok = ot;
                 }
             }
@@ -1923,10 +2179,199 @@ fn parse_anthropic_sse<R: BufRead>(
             "usage": {
                 "prompt_tokens": pi,
                 "completion_tokens": out_tok,
-                "prompt_tokens_details": {"cached_tokens": cache_read}
+                "prompt_tokens_details": {
+                    "cached_tokens": cache_read,
+                    "cache_write_tokens": cache_create,
+                    "cache_write_5m_tokens": cw5,
+                    "cache_write_1h_tokens": cw1h
+                }
             }
         }),
         was_cancelled,
+    ))
+}
+
+fn parse_responses_sse<R: BufRead>(
+    mut reader: R,
+    cancelled: &dyn Fn() -> bool,
+    mut on_text: impl FnMut(&str),
+    mut on_thinking: impl FnMut(&str),
+) -> Result<(Value, bool), String> {
+    let mut items_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut fallback_text = String::new();
+    let mut completed: Option<Value> = None;
+    let mut was_cancelled = false;
+    let mut line = String::new();
+    loop {
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                return Err(format!("stream read: {e}"));
+            }
+        }
+        if cancelled() {
+            was_cancelled = true;
+            break;
+        }
+        let s = line.trim_end_matches(['\r', '\n']);
+        let Some(data) = s.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                    on_text(d);
+                    fallback_text.push_str(d);
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                    on_thinking(d);
+                }
+            }
+            "response.output_item.done" => {
+                if v["item"].is_object() {
+                    let idx = v["output_index"].as_u64().unwrap_or(items_by_idx.len() as u64) as usize;
+                    items_by_idx.insert(idx, v["item"].clone());
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                completed = Some(if v["response"].is_object() { v["response"].clone() } else { v.clone() });
+            }
+            "response.failed" => {
+                let err = &v["response"]["error"];
+                let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+                return Err(format!("model error: {}", truncate(&msg, 600)));
+            }
+            "error" => {
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["message"].as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| v.to_string());
+                return Err(format!("model error: {}", truncate(&msg, 600)));
+            }
+            _ => {}
+        }
+    }
+    if was_cancelled {
+        return Ok((Value::Null, true));
+    }
+    let Some(resp_obj) = completed else {
+        return Err("responses stream ended before response.completed".into());
+    };
+    let output_items: Vec<Value> = if !items_by_idx.is_empty() {
+        items_by_idx.into_values().collect()
+    } else {
+        resp_obj["output"].as_array().cloned().unwrap_or_default()
+    };
+    let mut texts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut reasoning_items = Vec::new();
+    for item in &output_items {
+        match item["type"].as_str().unwrap_or("") {
+            "reasoning" => {
+                if item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty()) {
+                    let mut clean = item.clone();
+                    if let Some(obj) = clean.as_object_mut() {
+                        obj.remove("id");
+                    }
+                    reasoning_items.push(clean);
+                }
+            }
+            "message" => {
+                if let Some(parts) = item["content"].as_array() {
+                    for p in parts {
+                        if matches!(p["type"].as_str(), Some("output_text") | Some("text") | None) {
+                            if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                                texts.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "function_call" => {
+                let cid = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("fc_{}", tool_calls.len()));
+                let name = item["name"].as_str().unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let args = match &item["arguments"] {
+                    Value::String(s) if !s.is_empty() => s.clone(),
+                    v if v.is_object() => v.to_string(),
+                    _ => "{}".into(),
+                };
+                tool_calls.push(json!({
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args}
+                }));
+            }
+            _ => {}
+        }
+    }
+    let final_text = if texts.is_empty() { fallback_text } else { texts.concat() };
+    let finish = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else if resp_obj["status"].as_str() == Some("incomplete") {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut msg = json!({"role": "assistant", "content": final_text});
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    if !reasoning_items.is_empty() {
+        msg["responses_reasoning"] = json!(reasoning_items);
+    }
+    let u = &resp_obj["usage"];
+    let pi = u["input_tokens"].as_u64().unwrap_or(0);
+    let cached = u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let cw_raw = u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
+    let cw_ttl = u["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"].as_u64().unwrap_or(0)
+        + u["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"].as_u64().unwrap_or(0);
+    let cw = cw_raw.max(cw_ttl);
+    let po = u["output_tokens"].as_u64().unwrap_or(0);
+    let prompt_tok = pi.max(cached);
+    Ok((
+        json!({
+            "choices": [{"finish_reason": finish, "message": msg}],
+            "usage": {
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": po,
+                "total_tokens": prompt_tok + po,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached,
+                    "cache_write_tokens": cw,
+                    "cache_write_5m_tokens": 0,
+                    "cache_write_1h_tokens": 0
+                }
+            }
+        }),
+        false,
     ))
 }
 
@@ -2053,11 +2498,17 @@ fn normalize_cli_usage(raw: &Value, backend: Option<SubBackend>) -> Value {
         let pt = raw["prompt_tokens"].as_u64().unwrap_or(0);
         let ct = raw["completion_tokens"].as_u64().unwrap_or(0);
         let cr = raw["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        let (cw, cw5, cw1h) = usage_cache_write_breakdown(raw);
         return json!({
             "prompt_tokens": pt,
             "completion_tokens": ct,
             "total_tokens": pt + ct,
-            "prompt_tokens_details": {"cached_tokens": cr}
+            "prompt_tokens_details": {
+                "cached_tokens": cr,
+                "cache_write_tokens": cw,
+                "cache_write_5m_tokens": cw5,
+                "cache_write_1h_tokens": cw1h
+            }
         });
     }
     let cached = raw["cache_read_input_tokens"]
@@ -2066,7 +2517,7 @@ fn normalize_cli_usage(raw: &Value, backend: Option<SubBackend>) -> Value {
         .or_else(|| raw["cached_input_tokens"].as_u64())
         .unwrap_or(0);
     let inp = raw["input_tokens"].as_u64().unwrap_or(0);
-    let cache_create = raw["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let (cache_create, cw5, cw1h) = usage_cache_write_breakdown(raw);
     let out = raw["output_tokens"].as_u64().unwrap_or(0);
     let prompt_tok = if matches!(backend, Some(SubBackend::Claude | SubBackend::Agy))
         || raw.get("cache_read_input_tokens").is_some()
@@ -2081,7 +2532,12 @@ fn normalize_cli_usage(raw: &Value, backend: Option<SubBackend>) -> Value {
         "prompt_tokens": prompt_tok,
         "completion_tokens": out,
         "total_tokens": prompt_tok + out,
-        "prompt_tokens_details": {"cached_tokens": cached}
+        "prompt_tokens_details": {
+            "cached_tokens": cached,
+            "cache_write_tokens": cache_create,
+            "cache_write_5m_tokens": cw5,
+            "cache_write_1h_tokens": cw1h
+        }
     })
 }
 
@@ -2319,6 +2775,126 @@ impl AcpSink {
     }
 }
 
+struct ThinkingIndicator {
+    active: std::cell::Cell<bool>,
+    reasoning_chars: std::cell::Cell<usize>,
+    started: Instant,
+    last_draw: std::cell::Cell<Option<Instant>>,
+}
+
+impl ThinkingIndicator {
+    fn show(active: bool) -> Self {
+        if active {
+            print!("\r\x1b[2m· thinking...\x1b[0m");
+            let _ = io::stdout().flush();
+        }
+        Self {
+            active: std::cell::Cell::new(active),
+            reasoning_chars: std::cell::Cell::new(0),
+            started: Instant::now(),
+            last_draw: std::cell::Cell::new(None),
+        }
+    }
+
+    fn pulse_thinking(&self, chunk: &str) {
+        if !self.active.get() {
+            return;
+        }
+        let chars = self.reasoning_chars.get() + chunk.chars().count();
+        self.reasoning_chars.set(chars);
+        let should_draw = match self.last_draw.get() {
+            None => true,
+            Some(prev) => prev.elapsed() >= Duration::from_millis(100),
+        };
+        if should_draw {
+            let secs = self.started.elapsed().as_secs_f64();
+            print!("\r\x1b[2K\x1b[2m· thinking ({secs:.1}s, {chars} chars)...\x1b[0m");
+            let _ = io::stdout().flush();
+            self.last_draw.set(Some(Instant::now()));
+        }
+    }
+
+    fn clear(&self) {
+        if self.active.get() {
+            print!("\r\x1b[2K");
+            let _ = io::stdout().flush();
+            self.active.set(false);
+        }
+    }
+}
+
+impl Drop for ThinkingIndicator {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn stream_text_delta(
+    acp_sink: Option<&AcpSink>,
+    interactive: bool,
+    indicator: &ThinkingIndicator,
+    streamed: &mut bool,
+    chunk: &str,
+) {
+    if let Some(sink) = acp_sink {
+        sink.emit(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
+        *streamed = true;
+    } else if interactive {
+        indicator.clear();
+        print!("{chunk}");
+        let _ = io::stdout().flush();
+        *streamed = true;
+    }
+}
+
+struct CodexAuth {
+    access_token: String,
+    account_id: Option<String>,
+}
+
+fn load_codex_auth_with(cfg: &Value, get_env: &dyn Fn(&str) -> Option<String>, home: Option<PathBuf>) -> Option<CodexAuth> {
+    let path = cfg["codex_auth_json_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| get_env("CODEX_AUTH_JSON_PATH").filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| get_env("CODEX_HOME").filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join("auth.json")))
+        .or_else(|| home.map(|h| h.join(".codex/auth.json")))?;
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let access_token = v["tokens"]["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = v["tokens"]["account_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(CodexAuth { access_token, account_id })
+}
+
+fn load_codex_auth(cfg: &Value) -> Option<CodexAuth> {
+    load_codex_auth_with(cfg, &|k| env::var(k).ok(), home_dir())
+}
+
+enum CodexDirectErr {
+    Fallback(String),
+    Fatal(String),
+}
+
+struct TurnUsage {
+    pi: u64,
+    pc: u64,
+    cw: u64,
+    po: u64,
+    cost: f64,
+    api_cost: f64,
+    basis: &'static str,
+}
+
 struct Agent {
     /// This agent's folder, `.nib/agents/<name>`.
     dir: PathBuf,
@@ -2340,6 +2916,7 @@ struct Agent {
     tok_in: u64,
     tok_out: u64,
     tok_cached: u64,
+    tok_cache_write: u64,
     empties: u64,
     ctx: u64,
     cost: f64,
@@ -2372,6 +2949,8 @@ struct Agent {
     work_dir: Option<PathBuf>,
     mcp: mcp::McpManager,
     sub_session: Option<SubCliSession>,
+    codex_session_id: String,
+    codex_turn_state: Option<String>,
 }
 
 impl Agent {
@@ -2522,6 +3101,7 @@ impl Agent {
                         "turns": st.turns,
                         "tok_in": st.tok_in,
                         "tok_cached": st.tok_cached,
+                        "tok_cache_write": st.tok_cache_write,
                         "tok_out": st.tok_out,
                         "cost_usd": st.cost_usd,
                         "api_cost_usd": st.api_cost_usd
@@ -2532,7 +3112,7 @@ impl Agent {
         let cost_basis = if self.cost_basis.is_empty() { "unknown" } else { self.cost_basis.as_str() };
         let mut meta = json!({
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
-            "tok_cached": self.tok_cached, "ctx": self.ctx, "context_window": self.cfg["context_window"],
+            "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
             "cost_usd": self.cost, "api_cost_usd": self.api_cost, "cost_basis": cost_basis,
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
             "ctx_pct": self.ctx_pct(), "cache_hit_pct": self.cache_hit_pct(),
@@ -2541,6 +3121,11 @@ impl Agent {
             "started": self.started_ms, "updated_ms": now_ms() as u64,
             "by_model": Value::Object(by_model_json)
         });
+        if !self.codex_session_id.is_empty()
+            && parse_subscription_model(self.cfg["model"].as_str().unwrap_or("")).is_some_and(|(b, _)| b == SubBackend::Codex)
+        {
+            meta["codex_session_id"] = json!(self.codex_session_id);
+        }
         if !self.model_switches.is_empty() {
             meta["model_switches"] = json!(self.model_switches);
         }
@@ -2722,7 +3307,7 @@ impl Agent {
             flush_preview_lines(&[], &mut partial, &mut shown_lines, &mut skipped_lines, color, true);
         }
         let raw = fs::read(&out_path).unwrap_or_default();
-        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
+        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(40000) as usize;
         let mut res = format_truncated_tool_output(&raw, max, &out_path);
         if raw.len() <= max {
             let _ = fs::remove_file(&out_path);
@@ -2766,37 +3351,35 @@ impl Agent {
         res
     }
 
-    /// The system message for the next model call. It is built every time from
-    /// the prompt, the AGENTS.md files and the skills, so an edit to any of
-    /// them takes effect at the next step. It is not stored in the transcript.
-    fn system_message(&self) -> String {
+    /// Split invariant base instructions from dynamic repo/skills/identity developer context.
+    fn system_message_parts(&self) -> (String, String) {
         if self.cfg["no_tools"].as_bool() == Some(true) {
-            return NO_TOOLS_PROMPT.to_string();
+            return (NO_TOOLS_PROMPT.to_string(), String::new());
         }
         let custom = fs::read_to_string(self.root.join(".nib/prompt.md")).ok();
         let default_t = self.cfg["timeout_s"].as_u64().unwrap_or(120);
         let max_t = self.cfg["max_timeout_s"].as_u64().unwrap_or(3600);
-        let prompt = custom
+        let instructions = custom
             .as_deref()
             .unwrap_or(PROMPT)
             .replace("{transcript}", &self.dir.join(TRANSCRIPT).to_string_lossy())
             .replace("{nibdir}", &self.root.join(".nib").to_string_lossy())
             .replace("{timeout_s}", &default_t.to_string())
             .replace("{max_timeout_s}", &max_t.to_string());
-        let mut parts = vec![prompt];
+        let mut dev_parts = Vec::new();
         let rules_cwd = self.work_dir.as_deref().unwrap_or(&self.cwd);
         let rules = agents_md_block_with(&self.root, rules_cwd, &self.dir, home_dir().as_deref(), agents_depth_from_env());
         if !rules.is_empty() {
-            parts.push(rules);
+            dev_parts.push(rules);
         }
         if self.cfg["skills"].as_str() != Some("off") {
             let sb = skills_block(&find_skills_with(&self.root, home_dir().as_deref(), &self.cfg["skills"]));
             if !sb.is_empty() {
-                parts.push(sb);
+                dev_parts.push(sb);
             }
             if !self.mcp.tools().is_empty() {
                 let names: Vec<&str> = self.mcp.tools().iter().map(|t| t.exposed_name.as_str()).collect();
-                parts.push(format!("MCP tools available: {}", names.join(", ")));
+                dev_parts.push(format!("MCP tools available: {}", names.join(", ")));
             }
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
@@ -2805,8 +3388,20 @@ impl Agent {
         } else {
             format!("You are agent \"{}\".", self.name)
         };
-        parts.push(who);
-        parts.join("\n\n")
+        dev_parts.push(who);
+        (instructions, dev_parts.join("\n\n"))
+    }
+
+    /// The system message for the next model call. It is built every time from
+    /// the prompt, the AGENTS.md files and the skills, so an edit to any of
+    /// them takes effect at the next step. It is not stored in the transcript.
+    fn system_message(&self) -> String {
+        let (instructions, dev_context) = self.system_message_parts();
+        if dev_context.is_empty() {
+            instructions
+        } else {
+            format!("{instructions}\n\n{dev_context}")
+        }
     }
 
     /// What goes to the model: the system message, then the conversation in
@@ -2822,6 +3417,32 @@ impl Agent {
         msgs
     }
 
+    fn openai_tools(&self) -> Vec<Value> {
+        if self.cfg["no_tools"].as_bool() == Some(true) {
+            return vec![];
+        }
+        let mut tools = vec![
+            json!({"type": "function", "function": {
+                "name": "bash",
+                "description": "Run a bash command. Returns stdout and stderr.",
+                "parameters": {"type": "object", "properties": {
+                    "command": {"type": "string"},
+                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
+                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                }, "required": ["command"]}
+            }}),
+            json!({"type": "function", "function": {
+                "name": "view_image",
+                "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
+                "parameters": {"type": "object", "properties": {
+                    "path": {"type": "string"}
+                }, "required": ["path"]}
+            }}),
+        ];
+        tools.extend(self.mcp.openai_tools());
+        tools
+    }
+
     fn openai_req_body(&self) -> Value {
         let msgs = self.request_messages();
         let (send_reasoning, fill_empty) = reasoning_history_policy(&self.cfg);
@@ -2833,6 +3454,7 @@ impl Agent {
                 }
                 let mut out = m.clone();
                 if let Some(obj) = out.as_object_mut() {
+                    obj.remove("responses_reasoning");
                     if !send_reasoning {
                         obj.remove("reasoning_content");
                         obj.remove("reasoning");
@@ -2864,26 +3486,8 @@ impl Agent {
             "messages": messages,
             "max_tokens": self.cfg["max_output_tokens"]
         });
-        if self.cfg["no_tools"].as_bool() != Some(true) {
-            let mut tools = vec![
-                json!({"type": "function", "function": {
-                    "name": "bash",
-                    "description": "Run a bash command. Returns stdout and stderr.",
-                    "parameters": {"type": "object", "properties": {
-                        "command": {"type": "string"},
-                        "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
-                        "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
-                    }, "required": ["command"]}
-                }}),
-                json!({"type": "function", "function": {
-                    "name": "view_image",
-                    "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
-                    "parameters": {"type": "object", "properties": {
-                        "path": {"type": "string"}
-                    }, "required": ["path"]}
-                }}),
-            ];
-            tools.extend(self.mcp.openai_tools());
+        let tools = self.openai_tools();
+        if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
         if let Some(eff) = self.cfg["reasoning_effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3001,7 +3605,8 @@ impl Agent {
     }
 
     fn call_subscription_cli(&mut self, backend: SubBackend, sub_model: &str) -> Result<(Value, bool), String> {
-        self.call_subscription_cli_with(backend, sub_model, None)
+        let ovr = parse_model_cmd(&self.cfg["sub_cli_cmd"]);
+        self.call_subscription_cli_with(backend, sub_model, ovr.as_deref())
     }
 
     fn call_subscription_cli_with(&mut self, backend: SubBackend, sub_model: &str, cmd_override: Option<&[String]>) -> Result<(Value, bool), String> {
@@ -3454,6 +4059,7 @@ impl Agent {
             return;
         }
         self.sub_session = None;
+        self.codex_turn_state = None;
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -3462,6 +4068,7 @@ impl Agent {
             "source": source,
             "tok_in": self.tok_in,
             "tok_cached": self.tok_cached,
+            "tok_cache_write": self.tok_cache_write,
             "tok_out": self.tok_out,
             "cost_usd": self.cost,
             "api_cost_usd": self.api_cost
@@ -3470,57 +4077,316 @@ impl Agent {
         self.event("model_switch", rec);
     }
 
-    fn call_model(&mut self) -> Result<(Value, bool), String> {
-        struct ThinkingIndicator {
-            active: std::cell::Cell<bool>,
-            reasoning_chars: std::cell::Cell<usize>,
-            started: Instant,
-            last_draw: std::cell::Cell<Option<Instant>>,
+    fn codex_direct_enabled(&self) -> bool {
+        match &self.cfg["codex_direct"] {
+            Value::Bool(b) => return *b,
+            Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") => return false,
+            Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") => return true,
+            _ => {}
         }
-        impl ThinkingIndicator {
-            fn show(active: bool) -> Self {
-                if active {
-                    print!("\r\x1b[2m· thinking...\x1b[0m");
-                    let _ = io::stdout().flush();
+        !matches!(
+            env::var("NIB_CODEX_DIRECT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    }
+
+    fn should_trigger_transcript_revert(&self) -> bool {
+        if self.ephemeral {
+            return false;
+        }
+        let Ok(good) = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)) else {
+            return false;
+        };
+        good != self.disk
+    }
+
+    fn build_responses_tools(&self) -> Vec<Value> {
+        self.openai_tools()
+            .into_iter()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                let name = f["name"].as_str()?;
+                Some(json!({
+                    "type": "function",
+                    "name": name,
+                    "description": f["description"],
+                    "parameters": f["parameters"],
+                    "strict": false
+                }))
+            })
+            .collect()
+    }
+
+    fn build_responses_input(&self) -> (String, Vec<Value>) {
+        let (instructions, dev_context) = self.system_message_parts();
+        let mut input = Vec::new();
+        if !dev_context.is_empty() {
+            input.push(json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": dev_context}]
+            }));
+        }
+        let mut msgs = self.msgs.clone();
+        canonicalize_transcript_msgs_with(&mut msgs, true);
+        for m in msgs {
+            let role = m["role"].as_str().unwrap_or("");
+            match role {
+                "system" | "developer" => {
+                    let text = value_content_to_string(&m["content"]);
+                    if !text.is_empty() {
+                        input.push(json!({
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": text}]
+                        }));
+                    }
                 }
-                Self {
-                    active: std::cell::Cell::new(active),
-                    reasoning_chars: std::cell::Cell::new(0),
-                    started: Instant::now(),
-                    last_draw: std::cell::Cell::new(None),
+                "user" => {
+                    let content_parts = match &m["content"] {
+                        Value::Array(arr) => {
+                            let mut parts = Vec::with_capacity(arr.len());
+                            for part in arr {
+                                if part["type"].as_str() == Some("image_url") {
+                                    if let Some(url) = part["image_url"]["url"]
+                                        .as_str()
+                                        .or_else(|| part["image_url"].as_str())
+                                        .filter(|u| !u.is_empty())
+                                    {
+                                        parts.push(json!({"type": "input_image", "image_url": url}));
+                                    }
+                                } else {
+                                    let t = part.as_str().or_else(|| part["text"].as_str()).unwrap_or("");
+                                    if !t.is_empty() {
+                                        parts.push(json!({"type": "input_text", "text": t}));
+                                    }
+                                }
+                            }
+                            if parts.is_empty() {
+                                parts.push(json!({"type": "input_text", "text": ""}));
+                            }
+                            parts
+                        }
+                        v => vec![json!({"type": "input_text", "text": value_content_to_string(v)})],
+                    };
+                    input.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content_parts
+                    }));
                 }
-            }
-            fn pulse_thinking(&self, chunk: &str) {
-                if !self.active.get() {
-                    return;
+                "assistant" => {
+                    if let Some(rr) = m["responses_reasoning"].as_array() {
+                        for r in rr {
+                            if r["type"].as_str() == Some("reasoning")
+                                && r["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                            {
+                                let mut clean = r.clone();
+                                if let Some(obj) = clean.as_object_mut() {
+                                    obj.remove("id");
+                                }
+                                input.push(clean);
+                            }
+                        }
+                    }
+                    let text = value_content_to_string(&m["content"]);
+                    if !text.is_empty() {
+                        input.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}]
+                        }));
+                    }
+                    if let Some(tcs) = m["tool_calls"].as_array() {
+                        for tc in tcs {
+                            let f = if tc["function"].is_object() { &tc["function"] } else { tc };
+                            let name = f["name"].as_str().unwrap_or("");
+                            let cid = tc["id"].as_str().unwrap_or("");
+                            if name.is_empty() || cid.is_empty() {
+                                continue;
+                            }
+                            let args = match &f["arguments"] {
+                                Value::String(s) => s.clone(),
+                                Value::Null => "{}".into(),
+                                v => v.to_string(),
+                            };
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": cid,
+                                "name": name,
+                                "arguments": args
+                            }));
+                        }
+                    }
                 }
-                let chars = self.reasoning_chars.get() + chunk.chars().count();
-                self.reasoning_chars.set(chars);
-                let should_draw = match self.last_draw.get() {
-                    None => true,
-                    Some(prev) => prev.elapsed() >= Duration::from_millis(100),
-                };
-                if should_draw {
-                    let secs = self.started.elapsed().as_secs_f64();
-                    print!("\r\x1b[2K\x1b[2m· thinking ({secs:.1}s, {chars} chars)...\x1b[0m");
-                    let _ = io::stdout().flush();
-                    self.last_draw.set(Some(Instant::now()));
+                "tool" => {
+                    let cid = m["tool_call_id"].as_str().unwrap_or("");
+                    if !cid.is_empty() {
+                        input.push(json!({
+                            "type": "function_call_output",
+                            "call_id": cid,
+                            "output": value_content_to_string(&m["content"])
+                        }));
+                    }
                 }
-            }
-            fn clear(&self) {
-                if self.active.get() {
-                    print!("\r\x1b[2K");
-                    let _ = io::stdout().flush();
-                    self.active.set(false);
-                }
+                _ => {}
             }
         }
-        impl Drop for ThinkingIndicator {
-            fn drop(&mut self) {
-                self.clear();
-            }
+        (instructions, input)
+    }
+
+    fn call_codex_responses_with(&mut self, sub_model: &str, indicator: &mut ThinkingIndicator) -> Result<(Value, bool), CodexDirectErr> {
+        if self.codex_session_id.is_empty() {
+            self.codex_session_id = new_uuid_v4(&self.dir);
+        }
+        let auth = load_codex_auth(&self.cfg).ok_or_else(|| CodexDirectErr::Fallback("missing_or_invalid_codex_auth".into()))?;
+        let url = self.cfg["codex_responses_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| env::var("NIB_CODEX_RESPONSES_URL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| DEFAULT_CODEX_RESPONSES_URL.into());
+        let (instructions, input) = self.build_responses_input();
+        let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
+        let effort = self.cfg["reasoning_effort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("medium");
+        let mut body = json!({
+            "model": sub_model,
+            "instructions": instructions,
+            "input": input,
+            "reasoning": {"effort": effort},
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "stream": true,
+            "prompt_cache_key": self.codex_session_id,
+        });
+        if !no_tools {
+            body["tools"] = Value::Array(self.build_responses_tools());
+            body["parallel_tool_calls"] = json!(true);
         }
 
+        let mut last = String::new();
+        let mut limited = false;
+        let mut retry_after_s: Option<u64> = None;
+        let mut attempt = 0u64;
+        loop {
+            if self.cancelled() {
+                return Err(CodexDirectErr::Fatal("interrupted by user".into()));
+            }
+            let max_attempts = if limited { 5 } else { 3 };
+            if attempt >= max_attempts {
+                break;
+            }
+            if attempt > 0 {
+                let s = if let Some(ra) = retry_after_s.take() {
+                    ra
+                } else if limited {
+                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
+                } else {
+                    2u64.pow(attempt as u32)
+                };
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                }) {
+                    return Err(CodexDirectErr::Fatal("interrupted by user".into()));
+                }
+                *indicator = ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
+            }
+            let Some(req_timeout) = self.request_timeout_for_budget() else {
+                return Err(CodexDirectErr::Fatal("max_minutes budget exhausted during model request".into()));
+            };
+            let client = ureq::AgentBuilder::new().timeout(req_timeout).build();
+            let mut req = client
+                .post(&url)
+                .set("Authorization", &format!("Bearer {}", auth.access_token))
+                .set("User-Agent", "codex_cli_rs/0.177.3")
+                .set("originator", "codex_cli_rs")
+                .set("session_id", &self.codex_session_id)
+                .set("Accept", "text/event-stream");
+            if let Some(ref acct) = auth.account_id {
+                req = req.set("ChatGPT-Account-Id", acct);
+            }
+            if let Some(ref ts) = self.codex_turn_state {
+                req = req.set("x-codex-turn-state", ts);
+            }
+            match req.send_json(&body) {
+                Ok(r) => {
+                    if let Some(ts) = r.header("x-codex-turn-state").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) {
+                        self.codex_turn_state = Some(ts);
+                    }
+                    let ctype = r.content_type().to_ascii_lowercase();
+                    if ctype.contains("application/json") {
+                        match r.into_json::<Value>() {
+                            Ok(v) => {
+                                let msg = v["error"]["message"]
+                                    .as_str()
+                                    .or_else(|| v["message"].as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| v.to_string());
+                                last = format!("model error: {}", truncate(&msg, 600));
+                                if failure_reason(&last) == "context_overflow" {
+                                    return Err(CodexDirectErr::Fatal(last));
+                                }
+                            }
+                            Err(e) => last = format!("bad response body: {e}"),
+                        }
+                    } else {
+                        let interactive = self.interactive;
+                        let mut streamed = false;
+                        let cancel_flag = self.cancel.clone();
+                        let use_global = self.use_global_cancel;
+                        let is_canc = || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
+                        let acp_sink = self.acp_sink.clone();
+                        match parse_responses_sse(
+                            BufReader::new(r.into_reader()),
+                            &is_canc,
+                            |chunk| stream_text_delta(acp_sink.as_ref(), interactive, indicator, &mut streamed, chunk),
+                            |chunk| indicator.pulse_thinking(chunk),
+                        ) {
+                            Ok((_, true)) => return Err(CodexDirectErr::Fatal("interrupted by user".into())),
+                            Ok((v, false)) => return Ok((v, streamed)),
+                            Err(e) => {
+                                if failure_reason(&e) == "context_overflow" {
+                                    return Err(CodexDirectErr::Fatal(e));
+                                }
+                                last = e;
+                            }
+                        }
+                    }
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    retry_after_s = if code == 429 { parse_retry_after(r.header("retry-after")) } else { None };
+                    let t = r.into_string().unwrap_or_default();
+                    last = format!("HTTP {code}: {}", truncate(&t, 600));
+                    if (code == 400 || code == 422) && self.should_trigger_transcript_revert() {
+                        return Err(CodexDirectErr::Fatal(last));
+                    }
+                    if failure_reason(&last) == "context_overflow" {
+                        return Err(CodexDirectErr::Fatal(last));
+                    }
+                    limited = code == 429;
+                    if code < 500 && code != 429 && code != 408 {
+                        return Err(CodexDirectErr::Fallback(last));
+                    }
+                }
+                Err(e) => {
+                    retry_after_s = None;
+                    last = format!("{e}");
+                }
+            }
+            self.event("model_error", json!({"attempt": attempt, "error": last}));
+            attempt += 1;
+        }
+        Err(CodexDirectErr::Fallback(last))
+    }
+
+    fn call_model(&mut self) -> Result<(Value, bool), String> {
         let mut indicator = ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
@@ -3530,6 +4396,21 @@ impl Agent {
         }
         let req_model = self.cfg["model"].as_str().unwrap_or("").to_string();
         if let Some((backend, sub_model)) = parse_subscription_model(&req_model) {
+            if backend == SubBackend::Codex && self.codex_direct_enabled() {
+                match self.call_codex_responses_with(&sub_model, &mut indicator) {
+                    Ok(res) => {
+                        indicator.clear();
+                        return Ok(res);
+                    }
+                    Err(CodexDirectErr::Fatal(e)) => {
+                        indicator.clear();
+                        return Err(e);
+                    }
+                    Err(CodexDirectErr::Fallback(reason)) => {
+                        self.event("codex_direct_fallback", json!({"model": sub_model, "reason": truncate(&reason, 200)}));
+                    }
+                }
+            }
             let res = self.call_subscription_cli(backend, &sub_model);
             indicator.clear();
             return res;
@@ -3634,34 +4515,14 @@ impl Agent {
                             parse_anthropic_sse(
                                 reader,
                                 &is_canc,
-                                |chunk| {
-                                    if let Some(ref sink) = acp_sink {
-                                        sink.emit(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
-                                        streamed = true;
-                                    } else if interactive {
-                                        indicator.clear();
-                                        print!("{chunk}");
-                                        let _ = io::stdout().flush();
-                                        streamed = true;
-                                    }
-                                },
+                                |chunk| stream_text_delta(acp_sink.as_ref(), interactive, &indicator, &mut streamed, chunk),
                                 |chunk| indicator.pulse_thinking(chunk),
                             )
                         } else {
                             parse_openai_sse(
                                 reader,
                                 &is_canc,
-                                |chunk| {
-                                    if let Some(ref sink) = acp_sink {
-                                        sink.emit(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
-                                        streamed = true;
-                                    } else if interactive {
-                                        indicator.clear();
-                                        print!("{chunk}");
-                                        let _ = io::stdout().flush();
-                                        streamed = true;
-                                    }
-                                },
+                                |chunk| stream_text_delta(acp_sink.as_ref(), interactive, &indicator, &mut streamed, chunk),
                                 |chunk| indicator.pulse_thinking(chunk),
                             )
                         };
@@ -3740,13 +4601,15 @@ impl Agent {
         budget_request_timeout(base, max_min, self.start.elapsed().as_secs_f64())
     }
 
-    fn record_usage(&mut self, cur_model: &str, u: &Value) -> (u64, u64, u64, f64, f64, &'static str) {
+    fn record_usage(&mut self, cur_model: &str, u: &Value) -> TurnUsage {
         let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
         let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        let (cw, _, _) = usage_cache_write_breakdown(u);
         let (turn_cost, turn_api_cost, turn_basis) = compute_turn_cost_with_basis(&self.cfg, cur_model, u, pi, pc, po);
         self.tok_in += pi;
         self.tok_out += po;
         self.tok_cached += pc;
+        self.tok_cache_write += cw;
         self.ctx = pi + po;
         self.cost += turn_cost;
         self.api_cost += turn_api_cost;
@@ -3757,10 +4620,19 @@ impl Agent {
         entry.turns += 1;
         entry.tok_in += pi;
         entry.tok_cached += pc;
+        entry.tok_cache_write += cw;
         entry.tok_out += po;
         entry.cost_usd += turn_cost;
         entry.api_cost_usd += turn_api_cost;
-        (pi, pc, po, turn_cost, turn_api_cost, turn_basis)
+        TurnUsage {
+            pi,
+            pc,
+            cw,
+            po,
+            cost: turn_cost,
+            api_cost: turn_api_cost,
+            basis: turn_basis,
+        }
     }
 
     fn run(&mut self) -> i32 {
@@ -3770,6 +4642,7 @@ impl Agent {
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
         let (start_turn, start_cost) = (self.turn, self.cost);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
+        let mut reverted_edit = false;
         loop {
             if self.handle_interrupt() {
                 return 130;
@@ -3802,12 +4675,46 @@ impl Agent {
             }
             self.turn += 1;
             let (resp, streamed) = match self.call_model() {
-                Ok(v) => v,
+                Ok(v) => {
+                    reverted_edit = false;
+                    if !self.ephemeral {
+                        write_atomic(&self.dir.join(LAST_GOOD_TRANSCRIPT), &self.disk);
+                    }
+                    v
+                }
                 Err(e) => {
                     if self.handle_interrupt() {
                         return 130;
                     }
                     let reason = failure_reason(&e);
+                    let is_api_400 = e.starts_with("HTTP 400:") || e.starts_with("HTTP 422:");
+                    if !reverted_edit
+                        && is_api_400
+                        && reason != "context_overflow"
+                        && self.should_trigger_transcript_revert()
+                    {
+                        if let Ok(good_raw) = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)) {
+                            if let Ok(good_msgs) = parse_transcript(&good_raw) {
+                                reverted_edit = true;
+                                {
+                                    let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+                                    write_atomic(&self.dir.join(TRANSCRIPT), &good_raw);
+                                }
+                                self.msgs = good_msgs;
+                                self.disk = good_raw;
+                                self.pending.clear();
+                                self.sub_session = None;
+                                self.codex_turn_state = None;
+                                self.turn = self.turn.saturating_sub(1);
+                                self.event("transcript_edit_reverted", json!({"error": truncate(&e, 400)}));
+                                self.push_msg(json!({
+                                    "role": "user",
+                                    "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(&e, 400))
+                                }));
+                                continue;
+                            }
+                        }
+                    }
                     self.last_error = truncate(&e, 500).to_string();
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
                     // An overflow stops the agent in both modes. Any other failure leaves an
@@ -3823,7 +4730,7 @@ impl Agent {
             }
             let u = &resp["usage"];
             let cur_model = self.cfg["model"].as_str().unwrap_or("").to_string();
-            let (pi, pc, po, turn_cost, turn_api_cost, turn_basis) = self.record_usage(&cur_model, u);
+            let tu = self.record_usage(&cur_model, u);
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
@@ -3850,6 +4757,9 @@ impl Agent {
             {
                 am["reasoning_content"] = json!(r);
             }
+            if let Some(rr) = m["responses_reasoning"].as_array().filter(|a| !a.is_empty()) {
+                am["responses_reasoning"] = json!(rr);
+            }
             if !calls.is_empty() {
                 am["tool_calls"] = json!(calls);
             }
@@ -3857,8 +4767,8 @@ impl Agent {
             self.push_msg(am);
             self.event("assistant", json!({
                 "model": cur_model, "content": content, "calls": calls.len(),
-                "in": pi, "cached": pc, "out": po,
-                "cost_usd": turn_cost, "api_cost_usd": turn_api_cost, "cost_basis": turn_basis
+                "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
+                "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
             }));
             if calls.is_empty() && textual {
                 self.push_msg(json!({"role": "user", "content":
@@ -3987,7 +4897,7 @@ impl Agent {
                             Ok(s) => s,
                             Err(e) => format!("error: {e}"),
                         };
-                        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
+                        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(40000) as usize;
                         if raw_out.len() > max {
                             self.bg += 1;
                             let out_path = self.dir.join("out").join(format!("{}-{}.log", self.turn, self.bg));
@@ -4417,6 +5327,7 @@ fn open_agent(
                     turns: v["turns"].as_u64().unwrap_or(0),
                     tok_in: v["tok_in"].as_u64().unwrap_or(0),
                     tok_cached: v["tok_cached"].as_u64().unwrap_or(0),
+                    tok_cache_write: v["tok_cache_write"].as_u64().unwrap_or(0),
                     tok_out: v["tok_out"].as_u64().unwrap_or(0),
                     cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
                     api_cost_usd: v["api_cost_usd"].as_f64().unwrap_or_else(|| v["cost_usd"].as_f64().unwrap_or(0.0)),
@@ -4439,6 +5350,12 @@ fn open_agent(
         let timeout = Duration::from_secs(cfg["request_timeout_s"].as_u64().unwrap_or(60).clamp(1, 60));
         mcp::McpManager::from_env(root, home_dir().as_deref(), timeout)
     };
+    let codex_session_id = prev_meta["codex_session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| new_uuid_v4(&dir));
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
@@ -4453,6 +5370,7 @@ fn open_agent(
         tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
         tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
         tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
+        tok_cache_write: prev_meta["tok_cache_write"].as_u64().unwrap_or(0),
         empties: 0,
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
@@ -4481,6 +5399,8 @@ fn open_agent(
         work_dir: None,
         mcp,
         sub_session: None,
+        codex_session_id,
+        codex_turn_state: None,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
     let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
@@ -4508,6 +5428,7 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         tok_in: 0,
         tok_out: 0,
         tok_cached: 0,
+        tok_cache_write: 0,
         empties: 0,
         ctx: 0,
         cost: 0.0,
@@ -4536,6 +5457,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         work_dir: None,
         mcp: mcp::McpManager::default(),
         sub_session: None,
+        codex_session_id: String::new(),
+        codex_turn_state: None,
     }
 }
 
@@ -4884,7 +5807,11 @@ fn ready_models(providers: &[DetectedProvider]) -> Vec<DetectedModel> {
 }
 
 fn apply_model_choice(cfg: &mut Value, choice: &DetectedModel) {
+    let prev = cfg["model"].as_str().unwrap_or("").to_string();
     cfg["model"] = json!(choice.id);
+    if cfg["context_window"].as_u64() == Some(inferred_context_window(&prev)) {
+        cfg["context_window"] = json!(inferred_context_window(&choice.id));
+    }
     if parse_subscription_model(&choice.id).is_some() {
         cfg["api_base"] = json!(DEFAULT_API_BASE);
         cfg["api_key_env"] = json!(DEFAULT_API_KEY_ENV);
@@ -5404,7 +6331,7 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    for fname in [TRANSCRIPT, "meta.json"] {
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -5536,7 +6463,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
             let basis = if agent.cost_basis.is_empty() { "unknown" } else { agent.cost_basis.as_str() };
             println!(
-                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) tok_out={} edits={} cost=${:.4} api_cost=${:.4} basis={} elapsed={}s transcript={}B",
+                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) cache_write={} tok_out={} edits={} cost=${:.4} api_cost=${:.4} basis={} elapsed={}s transcript={}B",
                 agent.cfg["model"].as_str().unwrap_or(""),
                 agent.turn,
                 fmt_age(agent.age_s()),
@@ -5546,6 +6473,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 agent.tok_in,
                 agent.tok_cached,
                 agent.cache_hit_pct(),
+                agent.tok_cache_write,
                 agent.tok_out,
                 agent.edit_count,
                 agent.cost,
@@ -5557,8 +6485,8 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             if agent.by_model.len() > 1 {
                 for (m, st) in &agent.by_model {
                     println!(
-                        "  model={} turns={} in={} cached={} out={} cost=${:.6} api_cost=${:.6}",
-                        m, st.turns, st.tok_in, st.tok_cached, st.tok_out, st.cost_usd, st.api_cost_usd
+                        "  model={} turns={} in={} cached={} cache_write={} out={} cost=${:.6} api_cost=${:.6}",
+                        m, st.turns, st.tok_in, st.tok_cached, st.tok_cache_write, st.tok_out, st.cost_usd, st.api_cost_usd
                     );
                 }
             }
@@ -5606,11 +6534,14 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             {
                 let _lock = Flock::acquire(&agent.dir.join("transcript.lock")).ok();
                 let _ = fs::remove_file(agent.dir.join(TRANSCRIPT));
+                let _ = fs::remove_file(agent.dir.join(LAST_GOOD_TRANSCRIPT));
             }
             agent.msgs.clear();
             agent.pending.clear();
             agent.disk.clear();
             agent.sub_session = None;
+            agent.codex_session_id = new_uuid_v4(&agent.dir);
+            agent.codex_turn_state = None;
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
@@ -6004,6 +6935,7 @@ mod tests {
         .unwrap_or_else(|| dir.clone());
         let cwd = root.clone();
         let name = dir.file_name().and_then(|f| f.to_str()).unwrap_or("").to_string();
+        let codex_session_id = new_uuid_v4(&dir);
         Agent {
             dir,
             root,
@@ -6018,6 +6950,7 @@ mod tests {
             tok_in: 0,
             tok_out: 0,
             tok_cached: 0,
+            tok_cache_write: 0,
             empties: 0,
             ctx: 0,
             cost: 0.0,
@@ -6046,6 +6979,8 @@ mod tests {
             work_dir: None,
             mcp: mcp::McpManager::default(),
             sub_session: None,
+            codex_session_id,
+            codex_turn_state: None,
         }
     }
 
@@ -8828,32 +9763,55 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
 
     #[test]
     fn test_builtin_api_list_pricing_and_subscription_meter() {
-        // 1. Built-in list-price triples across all 6 frontier families + unknown model.
-        assert_eq!(builtin_api_price_triple("claude-fable-5-2"), Some((5.0, 0.5, 25.0)));
-        assert_eq!(builtin_api_price_triple("claude-ultra/fable"), Some((5.0, 0.5, 25.0)));
-        assert_eq!(builtin_api_price_triple("claude/claude-opus-5-5"), Some((5.0, 0.5, 25.0)));
-        assert_eq!(builtin_api_price_triple("claude/claude-sonnet-5-5"), Some((3.0, 0.3, 15.0)));
-        assert_eq!(builtin_api_price_triple("codex/gpt-6.3-astra"), Some((2.5, 0.25, 15.0)));
-        assert_eq!(builtin_api_price_triple("gpt-6.2-astra"), Some((2.5, 0.25, 15.0)));
-        assert_eq!(builtin_api_price_triple("gpt-6.2-sol"), Some((2.5, 0.25, 15.0)));
-        assert_eq!(builtin_api_price_triple("agy/gemini-4-neon-medium"), Some((1.25, 0.125, 10.0)));
-        assert_eq!(builtin_api_price_triple("agy/gemini-pro-orchestrator-neon"), Some((1.25, 0.125, 10.0)));
-        assert_eq!(builtin_api_price_triple("gemini-4-carbon"), Some((1.25, 0.125, 10.0)));
-        assert_eq!(builtin_api_price_triple("deepseek/deepseek-v4.1-flash-1017"), Some((0.28, 0.028, 0.42)));
-        assert_eq!(builtin_api_price_triple("glm/auto:glm-5.4"), Some((0.5, 0.05, 2.0)));
-        assert_eq!(builtin_api_price_triple("local-llama"), None);
+        // 1. Built-in list-pricing table across all frontier families, long-context tiers, & cache writes.
+        let p_fable = builtin_api_pricing("claude-fable-5-2").unwrap();
+        assert_eq!((p_fable.input, p_fable.cached, p_fable.write_5m, p_fable.write_1h, p_fable.output), (8.0, 0.20, 10.0, 16.0, 40.0));
+        assert_eq!(builtin_api_pricing("claude-ultra/fable"), Some(p_fable));
 
-        // 2. Cache-read 0.1x discount calculation: 200k uncached * $5 + 800k cached * $0.5 + 100k out * $25 = $3.90.
+        let p_opus55 = builtin_api_pricing("claude/claude-opus-5-5").unwrap();
+        assert_eq!((p_opus55.input, p_opus55.cached, p_opus55.write_5m, p_opus55.write_1h, p_opus55.output), (4.0, 0.20, 5.0, 8.0, 20.0));
+
+        let p_sonnet55 = builtin_api_pricing("claude/claude-sonnet-5-5").unwrap();
+        assert_eq!((p_sonnet55.input, p_sonnet55.cached, p_sonnet55.write_5m, p_sonnet55.write_1h, p_sonnet55.output), (2.0, 0.20, 2.50, 4.0, 10.0));
+
+        let p_gpt63 = builtin_api_pricing("codex/gpt-6.3-astra").unwrap();
+        assert_eq!((p_gpt63.input, p_gpt63.cached, p_gpt63.output, p_gpt63.long_threshold, p_gpt63.long_input, p_gpt63.long_cached, p_gpt63.long_output), (8.0, 0.40, 40.0, 272_000, 16.0, 0.80, 60.0));
+        assert_eq!(builtin_api_pricing("gpt-6.2-astra"), Some(p_gpt63));
+        assert_eq!(builtin_api_pricing("gpt-6.2-sol"), Some(p_gpt63));
+
+        let p_gpt6 = builtin_api_pricing("gpt-6-astra").unwrap();
+        assert_eq!((p_gpt6.input, p_gpt6.cached, p_gpt6.output, p_gpt6.long_threshold, p_gpt6.long_input, p_gpt6.long_cached, p_gpt6.long_output), (10.0, 1.0, 50.0, 272_000, 20.0, 2.0, 75.0));
+
+        let p_neon = builtin_api_pricing("agy/gemini-4-neon-medium").unwrap();
+        assert_eq!((p_neon.input, p_neon.cached, p_neon.output), (3.0, 0.15, 15.0));
+        assert_eq!(builtin_api_pricing("agy/gemini-pro-orchestrator-neon"), Some(p_neon));
+
+        let p_carbon = builtin_api_pricing("gemini-4-carbon").unwrap();
+        assert_eq!((p_carbon.input, p_carbon.cached, p_carbon.output), (2.0, 0.10, 10.0));
+        assert_eq!(builtin_api_pricing("deepseek/deepseek-v4.1-flash-1017").map(|p| (p.input, p.cached, p.output)), Some((0.28, 0.028, 0.42)));
+        assert_eq!(builtin_api_pricing("glm/auto:glm-5.4").map(|p| (p.input, p.cached, p.output)), Some((0.5, 0.05, 2.0)));
+        assert_eq!(builtin_api_pricing("local-llama"), None);
+
+        // 2. Cache-read & 5m/1h cache-write math without double-counting:
+        // claude-opus-5-5: 200k uncached * $4 + 800k cached * $0.20 + 100k out * $20 = $0.80 + $0.16 + $2.00 = $2.96
         let list_cost = compute_api_list_cost("claude/claude-opus-5-5", 1_000_000, 800_000, 100_000).unwrap();
-        assert!((list_cost - 3.90).abs() < 1e-9, "unexpected list_cost: {list_cost}");
+        assert!((list_cost - 2.96).abs() < 1e-9, "unexpected list_cost: {list_cost}");
+        // claude-fable-5-2: 500k total in = 100k cached ($0.02) + 200k 1h-write ($3.20) + 100k 5m-write ($1.00) + 100k uncached ($0.80) + 50k out ($2.00) = $7.02
+        let fable_cost = compute_api_list_cost_detailed("claude/claude-fable-5-2", 500_000, 100_000, 300_000, 100_000, 200_000, 50_000).unwrap();
+        assert!((fable_cost - 7.02).abs() < 1e-9, "unexpected fable_cost: {fable_cost}");
 
-        // 3. Precedence: provider usage.cost_usd -> config price overrides -> built-in list table.
+        // 3. Long-context tier (>272K) & precedence (provider -> config -> built-in list):
         let base_cfg = defaults();
         let empty_u = json!({});
+        // <=272K on gpt-6.3-astra: 50k * $8 + 150k * $0.40 + 10k * $40 = 0.40 + 0.06 + 0.40 = $0.86
+        let (c_std, api_std, b_std) = compute_turn_cost_with_basis(&base_cfg, "codex/gpt-6.3-astra", &empty_u, 200_000, 150_000, 10_000);
+        assert!((c_std - 0.86).abs() < 1e-9);
+        assert!((api_std - 0.86).abs() < 1e-9);
+        assert_eq!(b_std, "api_equivalent");
+        // >272K on gpt-6.3-astra: 100k * $16 + 900k * $0.80 + 10k * $60 = 1.60 + 0.72 + 0.60 = $2.92
         let (c_sub, api_sub, b_sub) = compute_turn_cost_with_basis(&base_cfg, "codex/gpt-6.3-astra", &empty_u, 1_000_000, 900_000, 10_000);
-        // 100k * 2.5 + 900k * 0.25 + 10k * 15 = 0.25 + 0.225 + 0.15 = 0.625
-        assert!((c_sub - 0.625).abs() < 1e-9);
-        assert!((api_sub - 0.625).abs() < 1e-9);
+        assert!((c_sub - 2.92).abs() < 1e-9);
+        assert!((api_sub - 2.92).abs() < 1e-9);
         assert_eq!(b_sub, "api_equivalent");
 
         let mut ovr_cfg = defaults();
@@ -8861,17 +9819,18 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
         ovr_cfg["price_out_per_m"] = json!(2.0);
         let (c_cfg, api_cfg, b_cfg) = compute_turn_cost_with_basis(&ovr_cfg, "codex/gpt-6.3-astra", &empty_u, 1_000_000, 900_000, 10_000);
         assert!((c_cfg - 1.02).abs() < 1e-9);
-        assert!((api_cfg - 0.625).abs() < 1e-9);
+        assert!((api_cfg - 2.92).abs() < 1e-9);
         assert_eq!(b_cfg, "config");
 
         let zero_u = json!({"cost_usd": 0.0});
+        // agy/gemini-4-neon: 1M uncached * $3 + 100k out * $15 = $4.50
         let (c_prov, api_prov, b_prov) = compute_turn_cost_with_basis(&base_cfg, "agy/gemini-4-neon", &zero_u, 1_000_000, 0, 100_000);
         assert_eq!(c_prov, 0.0);
-        assert!((api_prov - 2.25).abs() < 1e-9);
+        assert!((api_prov - 4.50).abs() < 1e-9);
         assert_eq!(b_prov, "provider");
 
         // 4. End-to-end subscription CLI run populates meta.json (cost_usd, api_cost_usd, cost_basis,
-        // by_model), meter(), status_bar(), and persists across open_agent resume.
+        // tok_cache_write, by_model), meter(), status_bar(), and persists across open_agent resume.
         let tmp = TempDir::new("sub-api-cost");
         let root = &tmp.0;
         let py = test_python();
@@ -8883,7 +9842,7 @@ s = sys.stdin.read()
 if "step1_ok" in s:
     print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "all done", "tool_calls": []}, "usage": {"input_tokens": 100000, "cache_read_input_tokens": 900000, "output_tokens": 20000}}))
 else:
-    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "", "tool_calls": [{"name": "bash", "command": "echo step1_ok"}]}, "usage": {"input_tokens": 500000, "cache_read_input_tokens": 0, "output_tokens": 10000}}))
+    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "", "tool_calls": [{"name": "bash", "command": "echo step1_ok"}]}, "usage": {"input_tokens": 400000, "cache_creation_input_tokens": 100000, "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100000}, "cache_read_input_tokens": 0, "output_tokens": 10000}}))
 "#,
         )
         .unwrap();
@@ -8909,21 +9868,333 @@ else:
         ag.push_msg(r2["choices"][0]["message"].clone());
         assert!(ag.save("stopped", None));
 
-        // Turn 1: 500k uncached * $5 + 10k out * $25 = 2.50 + 0.25 = 2.75
-        // Turn 2: 100k uncached * $5 + 900k cached * $0.5 + 20k out * $25 = 0.50 + 0.45 + 0.50 = 1.45
-        // Total = $4.20
+        // Turn 1: 400k uncached * $4 ($1.60) + 100k 1h-write * $8 ($0.80) + 10k out * $20 ($0.20) = $2.60
+        // Turn 2: 100k uncached * $4 ($0.40) + 900k cached * $0.20 ($0.18) + 20k out * $20 ($0.40) = $0.98
+        // Total = $3.58
         let meta = read_meta(&dir);
-        assert!((meta["cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6, "meta={meta}");
-        assert!((meta["api_cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6);
+        assert!((meta["cost_usd"].as_f64().unwrap() - 3.58).abs() < 1e-6, "meta={meta}");
+        assert!((meta["api_cost_usd"].as_f64().unwrap() - 3.58).abs() < 1e-6);
+        assert_eq!(meta["tok_cache_write"], 100_000);
         assert_eq!(meta["cost_basis"], "api_equivalent");
-        assert!((meta["by_model"]["claude/claude-opus-5-5"]["api_cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6);
-        assert!(ag.meter().contains("$4.2000 api-eq"), "meter={}", ag.meter());
-        assert!(ag.status_bar().contains("$4.2000 api-eq"), "bar={}", ag.status_bar());
+        assert!((meta["by_model"]["claude/claude-opus-5-5"]["api_cost_usd"].as_f64().unwrap() - 3.58).abs() < 1e-6);
+        assert_eq!(meta["by_model"]["claude/claude-opus-5-5"]["tok_cache_write"], 100_000);
+        assert!(ag.meter().contains("$3.5800 api-eq"), "meter={}", ag.meter());
+        assert!(ag.status_bar().contains("$3.5800 api-eq"), "bar={}", ag.status_bar());
 
         let resumed = open_agent(root, dir, false, cfg, None, false, false).unwrap();
-        assert!((resumed.cost - 4.20).abs() < 1e-6);
-        assert!((resumed.api_cost - 4.20).abs() < 1e-6);
+        assert!((resumed.cost - 3.58).abs() < 1e-6);
+        assert!((resumed.api_cost - 3.58).abs() < 1e-6);
+        assert_eq!(resumed.tok_cache_write, 100_000);
         assert_eq!(resumed.cost_basis, "api_equivalent");
-        assert!(resumed.meter().contains("$4.2000 api-eq"));
+        assert!(resumed.meter().contains("$3.5800 api-eq"));
+    }
+
+    type RawMockResp = (u16, &'static str, Vec<(&'static str, &'static str)>, String);
+
+    fn spawn_mock_raw_http(responses: Vec<RawMockResp>) -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            for (status, ctype, extra_headers, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    headers.push_str(&line);
+                }
+                let mut buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let req_json: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let _ = tx.send((req_line.trim().to_string(), req_json, headers));
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let mut extra = String::new();
+                for (k, v) in extra_headers {
+                    extra.push_str(&format!("{k}: {v}\r\n"));
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}/codex/responses"), rx, handle)
+    }
+
+    #[test]
+    fn test_codex_direct_responses_sse_and_fallback() {
+        let tmp = TempDir::new("codex-direct");
+        let root = &tmp.0;
+        let auth_path = root.join("auth.json");
+        fs::write(&auth_path, r#"{"tokens":{"access_token":"tok_abc","account_id":"acct_123"}}"#).unwrap();
+
+        let sse_turn1 = [
+            json!({"type": "response.reasoning_summary_text.delta", "delta": "thinking..."}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_srv_1", "encrypted_content": "enc_blob_1", "summary": []}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_srv_1", "call_id": "call_1", "name": "bash", "arguments": "{\"command\":\"echo direct_ok\"}"}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 2000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40}}}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+
+        let sse_turn2 = [
+            json!({"type": "response.output_text.delta", "delta": "done direct"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_srv_2", "role": "assistant", "content": [{"type": "output_text", "text": "done direct"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 2100, "input_tokens_details": {"cached_tokens": 1920}, "output_tokens": 15}}}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+
+        let (url, rx, handle) = spawn_mock_raw_http(vec![
+            (200, "text/event-stream", vec![("x-codex-turn-state", "ts_turn1_opaque")], sse_turn1),
+            (200, "text/event-stream", vec![], sse_turn2),
+        ]);
+
+        let dir = agents_dir(root).join("cdx_direct");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!("codex/gpt-6.3-astra");
+        cfg["context_window"] = json!(inferred_context_window("codex/gpt-6.3-astra"));
+        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        cfg["codex_responses_url"] = json!(url);
+
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "run direct check"})]);
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+
+        let r1 = rx.recv().unwrap();
+        let r2 = rx.recv().unwrap();
+        assert!(r1.0.starts_with("POST /codex/responses"));
+        let h1 = r1.2.to_ascii_lowercase();
+        let h2 = r2.2.to_ascii_lowercase();
+        assert!(h1.contains("authorization: bearer tok_abc"), "h1={}", r1.2);
+        assert!(h1.contains("chatgpt-account-id: acct_123"), "h1={}", r1.2);
+        assert!(h1.contains("originator: codex_cli_rs"), "h1={}", r1.2);
+        assert!(h1.contains("user-agent: codex_cli_rs/0.177.3"), "h1={}", r1.2);
+        assert!(!h1.contains("x-codex-turn-state:"), "h1={}", r1.2);
+        assert!(h2.contains("x-codex-turn-state: ts_turn1_opaque"), "h2={}", r2.2);
+
+        let b1 = &r1.1;
+        assert_eq!(b1["model"], "gpt-6.3-astra");
+        assert_eq!(b1["store"], false);
+        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(b1["stream"], true);
+        assert_eq!(b1["parallel_tool_calls"], true);
+        assert!(b1.get("max_output_tokens").is_none());
+        assert_eq!(b1["tools"][0]["type"], "function");
+        assert_eq!(b1["tools"][0]["strict"], false);
+        assert!(!b1["instructions"].as_str().unwrap().contains("You are agent"));
+        assert_eq!(b1["input"][0]["role"], "developer");
+        assert!(b1["input"][0]["content"][0]["text"].as_str().unwrap().contains("You are agent"));
+
+        let b2_input = r2.1["input"].as_array().unwrap();
+        let r_item = b2_input.iter().find(|it| it["type"] == "reasoning").expect("encrypted reasoning preserved");
+        assert_eq!(r_item["encrypted_content"], "enc_blob_1");
+        assert!(r_item.get("id").is_none(), "unsent reasoning id must be stripped: {r_item}");
+        let fc_item = b2_input.iter().find(|it| it["type"] == "function_call").expect("function_call preserved");
+        assert!(fc_item.get("id").is_none(), "unsent function_call id must be stripped: {fc_item}");
+        let fco_item = b2_input.iter().find(|it| it["type"] == "function_call_output").expect("tool output included");
+        assert_eq!(fco_item["call_id"], "call_1");
+        assert!(fco_item["output"].as_str().unwrap().contains("direct_ok"));
+
+        let meta = read_meta(&dir);
+        assert_eq!(meta["context_window"], 1_050_000);
+        assert_eq!(meta["tok_cached"], 1920);
+        assert_eq!(meta["cost_basis"], "api_equivalent");
+        assert!(meta["api_cost_usd"].as_f64().unwrap() > 0.0);
+        assert!(meta["codex_session_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Fallback on HTTP 401 -> codex_direct_fallback + codex CLI path.
+        let (fb_url, _fb_rx, fb_handle) = spawn_mock_raw_http(vec![
+            (401, "application/json", vec![], json!({"error": {"message": "expired token"}}).to_string()),
+        ]);
+        let py = test_python();
+        let mock_cli = root.join("mock_codex_fb.py");
+        fs::write(
+            &mock_cli,
+            r#"import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "thread.started", "thread_id": "thr_fb_1"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "cli_fb_done"}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 20}}))
+"#,
+        )
+        .unwrap();
+        let fb_dir = agents_dir(root).join("cdx_fb");
+        fs::create_dir_all(fb_dir.join("inbox")).unwrap();
+        fs::create_dir_all(fb_dir.join("out")).unwrap();
+        let mut fb_cfg = defaults();
+        fb_cfg["model"] = json!("codex/gpt-6.3-astra");
+        fb_cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        fb_cfg["codex_responses_url"] = json!(fb_url);
+        fb_cfg["sub_cli_cmd"] = json!([py.to_string(), mock_cli.to_string_lossy().into_owned()]);
+        let mut fb_agent = test_agent(fb_dir.clone(), fb_cfg, vec![json!({"role": "user", "content": "hi"})]);
+        assert_eq!(fb_agent.run(), 0);
+        fb_handle.join().unwrap();
+        let evs = fs::read_to_string(fb_dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"codex_direct_fallback\""), "events={evs}");
+        assert_eq!(fb_agent.msgs.last().unwrap()["content"], "cli_fb_done");
+    }
+
+    #[test]
+    fn test_inferred_context_window_and_output_cap() {
+        let defs = defaults_with(&|_| None);
+        assert_eq!(defs["output_max_chars"], 40000);
+
+        let tmp = TempDir::new("ctx-infer");
+        let root = &tmp.0;
+        let cases = [
+            ("codex/gpt-6.3-astra", 1_050_000u64),
+            ("gpt-5.4", 1_050_000),
+            ("claude/claude-fable-5-2", 1_000_000),
+            ("claude/claude-opus-5-5", 1_000_000),
+            ("claude/claude-sonnet-5-5", 1_000_000),
+            ("claude-sonnet-4-6", 1_000_000),
+            ("agy/gemini-4-neon-medium", 1_048_576),
+            ("gemini-2.5-pro", 1_048_576),
+            ("deepseek/deepseek-v4.1-flash-1017", 200_000),
+            ("", 200_000),
+        ];
+        for (model, expected) in cases {
+            let cfg = load_config_env(root, None, &[("model".into(), model.into())], &|_| None);
+            assert_eq!(cfg["context_window"], expected, "model={model}");
+        }
+
+        // Explicit CLI override and explicit config file override are preserved.
+        let cli_ovr = load_config_env(root, None, &[("model".into(), "codex/gpt-6.3-astra".into()), ("context_window".into(), "123456".into())], &|_| None);
+        assert_eq!(cli_ovr["context_window"], 123456);
+
+        let cfg_dir = root.join(".nib");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.json"), r#"{"model":"claude/claude-fable-5-2","context_window":0}"#).unwrap();
+        let file_ovr = load_config_env(root, None, &[], &|_| None);
+        assert_eq!(file_ovr["context_window"], 0);
+
+        // apply_model_choice refreshes inferred window when not explicitly overridden.
+        let mut sw = defaults();
+        sw["model"] = json!("claude/claude-opus-5-5");
+        sw["context_window"] = json!(1_000_000);
+        apply_model_choice(&mut sw, &DetectedModel {
+            id: "codex/gpt-6.3-astra".into(),
+            provider: "codex".into(),
+            label: "GPT-6.3-astra".into(),
+            api_base: None,
+            api_key_env: None,
+            api_format: None,
+        });
+        assert_eq!(sw["context_window"], 1_050_000);
+    }
+
+    #[test]
+    fn test_transcript_last_good_auto_revert_on_http_400() {
+        let tmp = TempDir::new("revert-400");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("rev");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf ok_step1\"}"}}]
+            }}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            (400, json!({"error": {"message": "invalid message sequence after external edit"}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "recovered_after_revert"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 4}})),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+
+        // Turn 1 accepts [user] -> executes bash tool -> writes [user, assistant, tool] on disk; last_good holds [user] or accepted Turn 1 state.
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "start"})]);
+        // Run Turn 1 cleanly and pause via step_turns = 1 so we can simulate an external edit before Turn 2.
+        ag.cfg["step_turns"] = json!(1);
+        assert_eq!(ag.run(), 0);
+        assert!(dir.join(LAST_GOOD_TRANSCRIPT).exists());
+
+        // Inject syntactically valid but API-rejected edit into transcript.jsonl.
+        fs::write(
+            dir.join(TRANSCRIPT),
+            transcript_to_jsonl(&[
+                json!({"role": "user", "content": "start"}),
+                json!({"role": "weird_bad_role", "content": "corrupted externally"}),
+            ]),
+        )
+        .unwrap();
+
+        let mut ag2 = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        assert_eq!(ag2.run(), 0);
+        handle.join().unwrap();
+
+        let reqs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reqs.len(), 3);
+        let third_msgs = reqs[2].1["messages"].to_string();
+        assert!(!third_msgs.contains("corrupted externally"));
+        assert!(third_msgs.contains("[nib] reverted an external transcript.jsonl edit"));
+        assert_eq!(ag2.msgs.last().unwrap()["content"], "recovered_after_revert");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"transcript_edit_reverted\""), "evs={evs}");
+    }
+
+    #[test]
+    fn test_anthropic_rolling_cache_breakpoints_cap() {
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..10 {
+            msgs.push(json!({"role": "user", "content": format!("turn {i} question")}));
+            msgs.push(json!({"role": "assistant", "content": format!("turn {i} answer")}));
+        }
+        let req = openai_to_anthropic_req("claude-opus-5-5", 16384, &msgs, true, false);
+        let mut bp_count = 0usize;
+        if req["system"].as_array().is_some_and(|a| a.iter().any(|b| b.get("cache_control").is_some())) {
+            bp_count += 1;
+        }
+        if req["tools"].as_array().is_some_and(|a| a.iter().any(|t| t.get("cache_control").is_some())) {
+            bp_count += 1;
+        }
+        let mut marked_msg_indices = Vec::new();
+        for (idx, m) in req["messages"].as_array().unwrap().iter().enumerate() {
+            if let Some(parts) = m["content"].as_array() {
+                let c = parts.iter().filter(|p| p.get("cache_control").is_some()).count();
+                bp_count += c;
+                if c > 0 {
+                    marked_msg_indices.push(idx);
+                }
+            }
+        }
+        assert!(bp_count <= 4, "Anthropic 4-breakpoint cap exceeded: {bp_count}");
+        assert_eq!(bp_count, 4);
+        assert_eq!(marked_msg_indices.len(), 2);
+        // Last user message (index 18) and an earlier stride boundary user message must be cached.
+        assert_eq!(*marked_msg_indices.last().unwrap(), 18);
+        assert!(marked_msg_indices[0] < 18);
     }
 }
