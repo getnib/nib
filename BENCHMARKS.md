@@ -55,13 +55,13 @@ Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **GPT-6.3 Astra** (`n=52` W1+W2 paired) | Official `codex` CLI | 25/52 (`48.1%`) | `21/39` (`53.8%` clean) | `13` (`4` W1, `9` W2) | $54.84 | $490.06 | **96.5%** | **`13,025.3s`** |
 | **GPT-6.3 Astra** (`n=52` W1+W2 paired) | `nib codex/` (`40661e1`) | **30/52 (`57.7%`)** | **`30/43` (`69.8%`)** | **`9`** (`0` W1, `9` W2) | **$54.16** (`-1.2%`) | **$395.03** (`-19.4%`) | 94.7% | `13,206.0s` |
-| **Gemini 4 Neon** (`W1 n=52` paired) | Official `antigravity-cli` | **34/52 (`65.4%`)** | **34/47 (`72.3%`)** | `5` | $86.96 | $483.84 | 93.1% | **`23,491.3s`** |
-| **Gemini 4 Neon** (`W1 n=52` paired) | `nib agy/` (`f70bac1`) | 33/52 (`63.5%`) | `33/47` (`70.2%`) | `5` | **$78.33** (`-9.9%`) | **$421.61** (`-12.9%`) | **93.4%** | `26,249.0s` |
+| **Gemini 4 Neon** (`Full n=100` W1+W2 paired) | Official `antigravity-cli` | 61/100 (`61.0%`) | `61/91` (`67.0%`) | `9` (`5` W1, `4` W2) | $162.06 (`$1.62/t`) | $897.85 | **93.3%** | **`46,191.7s`** |
+| **Gemini 4 Neon** (`Full n=100` W1+W2 paired) | `nib agy/` (`f70bac1`) | **61/100 (`61.0%`)** | **`61/91` (`67.0%`)** | `9` (`5` W1, `4` W2) | **$148.23** (`-8.5%`, `$1.48/t`) | **$766.67** (`-14.6%`) | 93.1% | `50,651.0s` |
 | **Claude Opus 5.5** (`n=10` cohort) | Official `claude-code` CLI | **7/10 (`70.0%`)** | **7/10 (`70.0%`)** | **`0`** | $13.04 (`$2.46` 1h cw) | $85.76 | **97.0%** | **`3,877.4s`** |
 | **Claude Opus 5.5** (`n=10` cohort) | `nib claude/` (`f70bac1`) | 6/10 (`60.0%`) | `6/9` (`66.7%`) | `1` | **$11.25** 5m / $13.16 rep | **$77.46** (`-9.7%`) | 96.5% | `4,064.0s` |
 
 - **GPT-6.3 Astra (`n=52`) strict Pareto win (`40661e1`):** Moving base instructions into the first developer input item, preserving `Set-Cookie` backend affinity, and reusing HTTP keep-alive connections lifted `nib codex/` cache hit rate from `82.4%` (`f70bac1` W0) to `94.7%`. On the 52-task paired cohort, `nib` won **+5 net resolved tasks with 0 paired losses** (`+cpp-cwe427`, `+cpp-cwe639`, `+go-cwe609`, `+go-cwe698`, `+go-cwe863`; `26/39` vs `21/39` across trials where both harnesses had 0 infrastructure errors), while cutting uncached API cost `19.4%` (`$395.03` vs `$490.06`) and list-price cached cost `1.2%` (`$54.16` vs `$54.84`).
-- **Gemini 4 Neon (`W1 n=52`):** Virtually tied on resolved rate (`33/52` vs `34/52`) at **`93.4%`** cache hit rate while cutting cached API list cost `9.9%` (`$78.33` vs `$86.96`) and uncached API cost `12.9%` (`$421.61` vs `$483.84`); Wave 2 (`48` tasks) is currently running.
+- **Gemini 4 Neon (`Full n=100` paired) Pareto win (`f70bac1`):** Matched official `antigravity-cli` at **`61/100`** resolved (`61/91` = `67.0%` clean valid on both across the identical `9` infra-errored tasks; exact `3-3` discordant split: `nib` won `c-cwe319-dcf620e7`, `java-cwe698-e60c7cfa-hardened-v3`, `java-cwe772-649f4522`; `antigravity-cli` won `cpp-cwe680-8e08ffb0-hardened-v5`, `go-cwe117-0a4eef03-hardened-v1`, `python-cwe324-4bfc7fb3-hardened`; W1 `33/52` vs `34/52`, W2 `28/48` vs `27/48`), while cutting equivalent API list cost **`8.5%`** (`$148.23` vs `$162.06`), uncached API cost **`14.6%`** (`$766.67` vs `$897.85`), and total input tokens `15.8%` (`232.97M` vs `276.63M`) at **`93.1%`** cache hit rate (`0` Cheat Bench violations across all `200` audited trials).
 
 ![CWE-Bench Public Frontier Pareto Results](docs/charts/cwe100_frontier_pareto.png)
 
@@ -97,7 +97,7 @@ Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time b
 - `GPT-6.3 Astra`: `nib codex/` `20/39` (`5` errors, `2` null-token rows, `90.8%` cache, `$38.92` list) vs `codex` `19/36` (`3` errors, `1` null-token row, `96.8%` cache, `$36.33` list).
 - `Gemini 4 Neon`: `nib agy/` `9/19` (`3` errors, `0` null-token rows, `88.9%` cache, `$24.69` list) vs `antigravity-cli` `8/20` (`4` errors, `2` null-token rows, `90.7%` cache, `$24.24` list).
 - `Claude Opus 5.5`: `nib claude/` `0/2` (`1` error, `96.9%` cache, `$2.69` / `$3.12` w/ write) vs `claude-code` `0/1` (`0` errors, `97.7%` cache, `$2.71` / `$3.27` w/ write).
-- **Next:** Complete the full 100-task `collinear-ai/cwe-bench` paired sweep (small tasks first) and close the Codex prompt-cache gap (`82.4% -> >=93%`) before resuming full Terminal-Bench 4.1.
+- **Next:** With full `100/100` Gemini 4 Neon (`61/100`, `-8.5%` list / `-14.6%` unc) and the `40661e1` Codex prompt-cache fix (`94.7%` hit rate, `30/52` vs `25/52`) complete, finish remaining Codex W3/W4 (`48t`), expand the Claude Opus 5.5 paired cohort, run the CyberGym-E2E 5-task smoke, and resume full Terminal-Bench 4.1.
 
 ### 5. Harbor Calibration Targets & Cheat Bench Integrity
 
