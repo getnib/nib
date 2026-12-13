@@ -1728,6 +1728,10 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
     openai_to_anthropic_req_with_mcp(model, max_tokens, msgs, prompt_cache, no_tools, &[])
 }
 
+fn nonempty_model(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
 /// Normalize an Anthropic Messages API response into the OpenAI chat completion shape used internally.
 fn anthropic_to_openai_resp(resp: &Value) -> Value {
     let finish = match resp["stop_reason"].as_str().unwrap_or("") {
@@ -1766,7 +1770,7 @@ fn anthropic_to_openai_resp(resp: &Value) -> Value {
     let (cache_write, cw5, cw1h) = usage_cache_write_breakdown(u);
     let pi = u["input_tokens"].as_u64().unwrap_or(0) + cache_write + cache_read;
     let po = u["output_tokens"].as_u64().unwrap_or(0);
-    json!({
+    let mut out = json!({
         "choices": [{"finish_reason": finish, "message": message}],
         "usage": {
             "prompt_tokens": pi,
@@ -1778,7 +1782,11 @@ fn anthropic_to_openai_resp(resp: &Value) -> Value {
                 "cache_write_1h_tokens": cw1h
             }
         }
-    })
+    });
+    if let Some(m) = nonempty_model(&resp["model"]) {
+        out["model"] = json!(m);
+    }
+    out
 }
 
 fn shell_command(cfg: &Value, cmd: &str) -> Command {
@@ -1911,6 +1919,7 @@ fn parse_openai_sse<R: BufRead>(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut finish = String::new();
+    let mut model_served: Option<String> = None;
     let mut usage = Value::Null;
     let mut calls: Vec<(Option<String>, String, String)> = vec![];
     let mut was_cancelled = false;
@@ -1953,6 +1962,9 @@ fn parse_openai_sse<R: BufRead>(
         }
         if v.get("usage").is_some_and(|u| !u.is_null()) {
             usage = v["usage"].clone();
+        }
+        if let Some(m) = nonempty_model(&v["model"]) {
+            model_served = Some(m);
         }
         if let Some(c0) = v["choices"].as_array().and_then(|c| c.first()) {
             if let Some(fr) = c0["finish_reason"].as_str().filter(|s| !s.is_empty()) {
@@ -2014,7 +2026,11 @@ fn parse_openai_sse<R: BufRead>(
     if finish.is_empty() {
         finish = if has_calls { "tool_calls".into() } else { "stop".into() };
     }
-    Ok((json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage}), was_cancelled))
+    let mut resp = json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage});
+    if let Some(m) = model_served {
+        resp["model"] = json!(m);
+    }
+    Ok((resp, was_cancelled))
 }
 
 fn parse_anthropic_sse<R: BufRead>(
@@ -2026,6 +2042,7 @@ fn parse_anthropic_sse<R: BufRead>(
     let mut text = String::new();
     let mut blocks: Vec<(String, String, String, String)> = vec![];
     let mut stop_reason = String::new();
+    let mut model_served: Option<String> = None;
     let (mut in_tok, mut cache_create, mut cw5, mut cw1h, mut cache_read, mut out_tok) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut was_cancelled = false;
     let mut line = String::new();
@@ -2063,6 +2080,9 @@ fn parse_anthropic_sse<R: BufRead>(
                 return Err(format!("model error: {}", truncate(&msg, 600)));
             }
             "message_start" => {
+                if let Some(m) = nonempty_model(&v["message"]["model"]).or_else(|| nonempty_model(&v["model"])) {
+                    model_served = Some(m);
+                }
                 let u = &v["message"]["usage"];
                 in_tok = u["input_tokens"].as_u64().unwrap_or(in_tok);
                 cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(cache_read);
@@ -2173,22 +2193,23 @@ fn parse_anthropic_sse<R: BufRead>(
         msg["tool_calls"] = json!(tool_calls);
     }
     let pi = in_tok + cache_create + cache_read;
-    Ok((
-        json!({
-            "choices": [{"finish_reason": finish, "message": msg}],
-            "usage": {
-                "prompt_tokens": pi,
-                "completion_tokens": out_tok,
-                "prompt_tokens_details": {
-                    "cached_tokens": cache_read,
-                    "cache_write_tokens": cache_create,
-                    "cache_write_5m_tokens": cw5,
-                    "cache_write_1h_tokens": cw1h
-                }
+    let mut resp = json!({
+        "choices": [{"finish_reason": finish, "message": msg}],
+        "usage": {
+            "prompt_tokens": pi,
+            "completion_tokens": out_tok,
+            "prompt_tokens_details": {
+                "cached_tokens": cache_read,
+                "cache_write_tokens": cache_create,
+                "cache_write_5m_tokens": cw5,
+                "cache_write_1h_tokens": cw1h
             }
-        }),
-        was_cancelled,
-    ))
+        }
+    });
+    if let Some(m) = model_served {
+        resp["model"] = json!(m);
+    }
+    Ok((resp, was_cancelled))
 }
 
 fn parse_responses_sse<R: BufRead>(
@@ -2356,23 +2377,24 @@ fn parse_responses_sse<R: BufRead>(
     let cw = cw_raw.max(cw_ttl);
     let po = u["output_tokens"].as_u64().unwrap_or(0);
     let prompt_tok = pi.max(cached);
-    Ok((
-        json!({
-            "choices": [{"finish_reason": finish, "message": msg}],
-            "usage": {
-                "prompt_tokens": prompt_tok,
-                "completion_tokens": po,
-                "total_tokens": prompt_tok + po,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached,
-                    "cache_write_tokens": cw,
-                    "cache_write_5m_tokens": 0,
-                    "cache_write_1h_tokens": 0
-                }
+    let mut out = json!({
+        "choices": [{"finish_reason": finish, "message": msg}],
+        "usage": {
+            "prompt_tokens": prompt_tok,
+            "completion_tokens": po,
+            "total_tokens": prompt_tok + po,
+            "prompt_tokens_details": {
+                "cached_tokens": cached,
+                "cache_write_tokens": cw,
+                "cache_write_5m_tokens": 0,
+                "cache_write_1h_tokens": 0
             }
-        }),
-        false,
-    ))
+        }
+    });
+    if let Some(m) = nonempty_model(&resp_obj["model"]) {
+        out["model"] = json!(m);
+    }
+    Ok((out, false))
 }
 
 fn flush_preview_lines(
@@ -2930,6 +2952,7 @@ struct Agent {
     started_ms: u64,
     /// The error behind the last `errored` status, as the meter records it.
     last_error: String,
+    model_served: Option<String>,
     by_model: BTreeMap<String, ModelStats>,
     model_switches: Vec<Value>,
     edit_count: u64,
@@ -3117,7 +3140,7 @@ impl Agent {
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
             "ctx_pct": self.ctx_pct(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
-            "model": self.cfg["model"], "pid": process::id(), "parent": self.parent.as_deref(),
+            "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
             "by_model": Value::Object(by_model_json)
         });
@@ -4730,6 +4753,8 @@ impl Agent {
             }
             let u = &resp["usage"];
             let cur_model = self.cfg["model"].as_str().unwrap_or("").to_string();
+            let served_model = nonempty_model(&resp["model"]);
+            self.model_served = served_model.clone();
             let tu = self.record_usage(&cur_model, u);
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
@@ -4766,7 +4791,7 @@ impl Agent {
             let am_saved = am.clone();
             self.push_msg(am);
             self.event("assistant", json!({
-                "model": cur_model, "content": content, "calls": calls.len(),
+                "model": cur_model, "model_served": served_model, "content": content, "calls": calls.len(),
                 "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
                 "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
             }));
@@ -5302,7 +5327,26 @@ fn open_agent(
     let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     let tpath = dir.join(TRANSCRIPT);
     let (disk, msgs) = match read_transcript(&tpath, "") {
-        Ok(None) => (String::new(), vec![]),
+        Ok(None) => {
+            let legacy = dir.join("transcript.json");
+            if legacy.is_file() {
+                let raw_legacy = fs::read_to_string(&legacy).unwrap_or_default();
+                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw_legacy) {
+                    if arr.iter().all(|m| m["role"].as_str().is_some_and(|r| !r.trim().is_empty())) && !arr.is_empty() {
+                        let jsonl = transcript_to_jsonl(&arr);
+                        let _ = fs::create_dir_all(&dir);
+                        write_atomic(&tpath, &jsonl);
+                        (jsonl, arr)
+                    } else {
+                        (String::new(), vec![])
+                    }
+                } else {
+                    (String::new(), vec![])
+                }
+            } else {
+                (String::new(), vec![])
+            }
+        }
         Ok(Some((raw, msgs))) => (raw, msgs),
         Err(why) => {
             return Err(format!(
@@ -5380,6 +5424,7 @@ fn open_agent(
         task: prev_task,
         started_ms: prev_meta["started"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| now_ms() as u64),
         last_error: String::new(),
+        model_served: nonempty_model(&prev_meta["model_served"]),
         by_model,
         model_switches,
         edit_count,
@@ -5438,6 +5483,7 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         task: String::new(),
         started_ms: now_ms() as u64,
         last_error: String::new(),
+        model_served: None,
         by_model: BTreeMap::new(),
         model_switches: vec![],
         edit_count: 0,
@@ -6960,6 +7006,7 @@ mod tests {
             task: String::new(),
             started_ms: now_ms() as u64,
             last_error: String::new(),
+            model_served: None,
             by_model: BTreeMap::new(),
             model_switches: vec![],
             edit_count: 0,
@@ -10196,5 +10243,68 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         // Last user message (index 18) and an earlier stride boundary user message must be cached.
         assert_eq!(*marked_msg_indices.last().unwrap(), 18);
         assert!(marked_msg_indices[0] < 18);
+    }
+
+    #[test]
+    fn model_served_from_http_response() {
+        let tmp = TempDir::new("model-served");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("served");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, _rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "model": "actual-served-v2",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done2"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("requested-v1");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "hi"})]);
+        assert_eq!(ag.run(), 0);
+        let meta1 = read_meta(&dir);
+        assert_eq!(meta1["model"], "requested-v1");
+        assert_eq!(meta1["model_served"], "actual-served-v2");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"model_served\":\"actual-served-v2\""), "evs={evs}");
+
+        // Second turn has no HTTP "model" field -> model_served resets cleanly to null (no fallback).
+        let mut ag2 = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        ag2.push_msg(json!({"role": "user", "content": "again"}));
+        assert_eq!(ag2.run(), 0);
+        handle.join().unwrap();
+        let meta2 = read_meta(&dir);
+        assert_eq!(meta2["model_served"], Value::Null);
+
+        // Verify SSE / Anthropic / Responses parsers preserve HTTP "model".
+        let anth = anthropic_to_openai_resp(&json!({
+            "model": "claude-actual-1",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        }));
+        assert_eq!(anth["model"], "claude-actual-1");
+
+        let oai_sse = "data: {\"model\":\"sse-served-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let (ov, _) = parse_openai_sse(io::Cursor::new(oai_sse.as_bytes()), &|| false, |_| {}, |_| {}).unwrap();
+        assert_eq!(ov["model"], "sse-served-1");
+
+        let anth_sse = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"anth-sse-1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (av, _) = parse_anthropic_sse(io::Cursor::new(anth_sse.as_bytes()), &|| false, |_| {}, |_| {}).unwrap();
+        assert_eq!(av["model"], "anth-sse-1");
+
+        let resp_sse = "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"codex-sse-1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
+        let (rv, _) = parse_responses_sse(io::Cursor::new(resp_sse.as_bytes()), &|| false, |_| {}, |_| {}).unwrap();
+        assert_eq!(rv["model"], "codex-sse-1");
     }
 }
