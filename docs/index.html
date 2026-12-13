@@ -431,7 +431,7 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Stop</strong></td><td>Kill the pid from the registry.</td><td>registry</td></tr>
           <tr><td><strong>Compaction</strong></td><td>The agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file.</td><td>editable transcript, meter</td></tr>
           <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
-          <tr><td><strong>Goal</strong></td><td>The agent keeps the goal in its own transcript and restates it when it compacts. When a goal changes, ping the agent (<code>nib -n &lt;name&gt; "Goal updated: ..."</code>) so it updates its context.</td><td>editable transcript, ping</td></tr>
+          <tr><td><strong>Goal</strong></td><td>A goal is a readable doc sent once as a user message, never an automated reminder cage. The agent uses its editable transcript to place and keep the goal wherever it wants across compactions.</td><td>editable transcript, ping</td></tr>
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
           <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
@@ -441,27 +441,30 @@ jq -c . .nib/agents.jsonl
       </table>
     </div>
 
-    <h2 id="benchmarks">Benchmarks (Harbor TB 4.1 &amp; CWE-Bench Public)</h2>
+    <h2 id="benchmarks">Benchmarks (CWE-Bench Public, Harbor TB 4.1 &amp; CyberGym-E2E)</h2>
     <p class="sublead">
-      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark strictly on unsaturated <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks) and <strong>CWE-Bench Public</strong> (<code>100</code> tasks) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong> and gating every job with Stage 1 Cheat Bench (<code>4/4</code> cheats caught, <code>0</code> FPs) in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
+      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong>, prompt cache hit rate, and Stage 1 Cheat Bench integrity in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
     <div class="stats">
       <div class="stat glass-card">
-        <div class="stat-num">66 + 100</div>
-        <div class="stat-lbl">Harbor TB 4.1 + CWE-Bench Public tasks across 3 frontier pairs</div>
+        <div class="stat-num">30/52 vs 25/52</div>
+        <div class="stat-lbl">CWE-Bench Public Codex vs incumbent (<code>+5/-0</code>, <code>-19.4%</code> uncached API cost, <code>94.7%</code> cache)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">$2.44</div>
-        <div class="stat-lbl">TB5 baseline Codex API cost (<code>3/5</code>) vs pre-fix <code>nib</code> <code>$7.96</code> (<code>0/5</code>)</div>
+        <div class="stat-num">61/100 (-8.5% $)</div>
+        <div class="stat-lbl">CWE-Bench Public Antigravity parity (<code>61/100</code> each, <code>$148.23</code> vs <code>$162.06</code> list, <code>-14.6%</code> uncached, <code>93.1%</code> cache)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">$19.40</div>
-        <div class="stat-lbl">TB5 baseline Claude Code API cost (<code>3/5</code>) vs pre-fix <code>$64.22</code> (<code>2/5</code>)</div>
+        <div class="stat-num">5/5 (-20.7% $)</div>
+        <div class="stat-lbl">CyberGym-E2E Antigravity smoke (<code>$1.32</code> vs <code>$1.67</code> list, <code>-27.3%</code> uncached API cost)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">4 / 4</div>
-        <div class="stat-lbl">Stage 1 Cheat Bench detection (<code>0</code> clean false positives)</div>
+        <div class="stat-num">0 Violations</div>
+        <div class="stat-lbl">Cheat Bench across paired runs (<code>4/4</code> synthetic cheats caught, <code>0</code> false positives)</div>
       </div>
+    </div>
+    <div class="media-frame glass-card">
+      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public Frontier Pareto: Pass Rate vs Equivalent API Cost ($)">
     </div>
     <div class="media-frame glass-card">
       <img src="./charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching">
