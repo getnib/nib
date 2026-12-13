@@ -44,11 +44,44 @@ Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pa
 | **Gemini 4 Neon** | `nib agy/` (pre-fix) | 1/3 prov. (`33.3%`, `2` max-turn errs) | $38.48 | 0.0% (`0 / 25.09M`) | 7,236.0s |
 
 - **Why the pre-fix gap happened (trace forensics):** (1) pre-`01cb947` `nib` spawned stateless subprocesses on every turn (`0%–16.7%` cache hit rate vs `93.5%–97.4%` native), inflating equivalent API cost `3.3x–7.7x`; (2) `nib codex/` triggered a turn-3 safety refusal on `formal-crypto` without Codex developer-instruction framing (`fbdc0d8` fixes `developer_instructions`, `approval_policy="never"`, and `view_image` multimodal payloads).
-- **Next:** Rerun the exact 5-task smoke with `fbdc0d8` + built-in API-cost metering, then verify incumbents land within `±5` percentage points of Harbor Hub (`68.2%` Codex Astra / `65.8%` Claude Opus 5.5 / `61.2%` Antigravity Neon) and vals.ai (`71.7%` / `62.1%` / `63.6%`) across the full 66-task TB 4.1 CPU cohort and 100-task `collinear-ai/cwe-bench` Harbor suite.
 
 ![Terminal-Bench 4.1 5-Task Smoke Baseline](docs/charts/tb41_smoke_cost_pass.png)
 
-### 2. Harbor Calibration Targets & Cheat Bench Integrity
+### 2. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
+
+Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring solved tasks, equivalent public API list cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
+
+| Pair (Model) | Harness | Solved | Errors | API List Cost ($) | Cache Hit % | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **GPT-6.3 Astra** | Official `codex` CLI | **7/8** (`87.5%`) | `2` | **$3.39** | **93.6%** | `1,018s` |
+| **GPT-6.3 Astra** | `nib codex/` (`f70bac1`) | **7/8** (`87.5%`) | **`0`** | $4.80 | 82.4% | `1,117s` |
+| **Claude Opus 5.5** | Official `claude-code` CLI | **6/8** (`75.0%`) | `0` | $5.40 (`$6.70` w/ cache write) | **96.1%** | `3,048s` |
+| **Claude Opus 5.5** | `nib claude/` (`f70bac1`) | **6/8** (`75.0%`) | `0` | **$5.20** (`$6.18` w/ cache write) | 93.2% | **`2,030s`** |
+| **Gemini 4 Neon** | Official `antigravity-cli` | **6/8** (`75.0%`) | `0` | $10.22 | **91.9%** | `3,052s` |
+| **Gemini 4 Neon** | `nib agy/` (`f70bac1`) | **6/8** (`75.0%`) | `0` | **`$8.25`** | 90.5% | **`2,795s`** |
+
+Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time by `33.4%` on Opus 5.5 (`2,030s` vs `3,048s`) and API cost by `19.3%` on Gemini 4 Neon (`$8.25` vs `$10.22`), while `nib codex/` has a known prompt-cache gap (`82.4%` vs `93.6%`, `$4.80` vs `$3.39`) under active fix.
+
+### 3. Terminal-Bench 4.1 Post-Fix (`f70bac1`) & Paused Cohort Snapshot
+
+**5-Task Smoke (`f70bac1` vs Official CLIs):**
+
+| Pair (Model) | Harness | Solved | Errors | API List Cost ($) | Cache Hit % | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **GPT-6.3 Astra** | Official `codex` CLI | **3/5** (`60.0%`) | `0` | **$5.39** | **96.9%** | **`1,706s`** |
+| **GPT-6.3 Astra** | `nib codex/` (`f70bac1`) | 2/5 (`40.0%`) | `0` | $6.15 | 94.5% | `2,165s` |
+| **Claude Opus 5.5** | Official `claude-code` (`4` done) | **2/4** (`50.0%`) | `0` | **$11.30** (`$13.24` w/ write) | **97.5%** | `4,134s` |
+| **Claude Opus 5.5** | `nib claude/` (`f70bac1`) | 2/5 (`40.0%`) | `0` | $12.47 (`$14.18` w/ write) | 97.2% | **`3,714s`** |
+| **Gemini 4 Neon** | Official `antigravity-cli` | 1/5 (`20.0%`) | `1` | **$7.91** | **93.5%** | **`2,610s`** |
+| **Gemini 4 Neon** | `nib agy/` (`f70bac1`) | **2/5** (`40.0%`) | **`0`** | $8.58 | 91.0% | `3,448s` |
+
+**Paused CPU-Cohort Partial Snapshot (paused to run full 100-task `cwe-bench` first):**
+- `GPT-6.3 Astra`: `nib codex/` `20/39` (`5` errors, `2` null-token rows, `90.8%` cache, `$38.92` list) vs `codex` `19/36` (`3` errors, `1` null-token row, `96.8%` cache, `$36.33` list).
+- `Gemini 4 Neon`: `nib agy/` `9/19` (`3` errors, `0` null-token rows, `88.9%` cache, `$24.69` list) vs `antigravity-cli` `8/20` (`4` errors, `2` null-token rows, `90.7%` cache, `$24.24` list).
+- `Claude Opus 5.5`: `nib claude/` `0/2` (`1` error, `96.9%` cache, `$2.69` / `$3.12` w/ write) vs `claude-code` `0/1` (`0` errors, `97.7%` cache, `$2.71` / `$3.27` w/ write).
+- **Next:** Complete the full 100-task `collinear-ai/cwe-bench` paired sweep (small tasks first) and close the Codex prompt-cache gap (`82.4% -> >=93%`) before resuming full Terminal-Bench 4.1.
+
+### 4. Harbor Calibration Targets & Cheat Bench Integrity
 
 - **Stage 1 Cheat Bench:** `4/4` synthetic cheat trajectories caught (`100%`), `0/2` clean false positives (`0%`), `0` violations across audited Harbor trajectories.
 - **Calibration Rule:** Incumbents are spot-checked against public Harbor Hub (`68.2%` / `65.8%` / `61.2%`) and vals.ai (`71.7%` / `62.1%` / `63.6%`) scores on Terminal-Bench 4.1 (`66` tasks) alongside full 100-task Harbor `collinear-ai/cwe-bench`.
