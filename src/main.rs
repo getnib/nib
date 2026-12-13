@@ -66,9 +66,7 @@ mod win {
 
     pub type Handle = *mut c_void;
     pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    pub const DETACHED_PROCESS: u32 = 0x0000_0008;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const PROCESS_TERMINATE: u32 = 0x0001;
     const STILL_ACTIVE: u32 = 259;
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
 
@@ -88,7 +86,6 @@ mod win {
         fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
-        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
         fn LockFileEx(
@@ -159,14 +156,6 @@ mod win {
         let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
         unsafe { CloseHandle(h) };
         ok && code == STILL_ACTIVE
-    }
-
-    pub fn terminate(pid: u32) {
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !h.is_null() {
-            unsafe { TerminateProcess(h, 1) };
-            unsafe { CloseHandle(h) };
-        }
     }
 
     pub fn lock_file(h: Handle) {
