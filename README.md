@@ -7,7 +7,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
 
-**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with ten primitives and nothing on top: one binary, one `bash` tool, and every piece of state in a plain file.
+**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with eleven primitives and nothing on top: one binary, one `bash` tool, and every piece of state in a plain file.
 
 ## Thesis
 
@@ -96,24 +96,26 @@ In an interactive session `nib` streams the reply, prints each command before it
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
 | 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
-| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
-| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs context limit, `cost_usd`, and transcript `edit_count` / `edit_history`. Anyone can read it. |
+| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, and `goal_status`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
+| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, and `goal_status`. Anyone can read it. |
 | 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
-| 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Follows [agentsstandard.com](https://agentsstandard.com). |
+| 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Includes nib's built-in intro ([`docs/default-agents.md`](docs/default-agents.md)). Follows [agentsstandard.com](https://agentsstandard.com). |
 | 7 | **Skills** | Every `SKILL.md` under the skill folders adds its name and description to the system message. The agent reads the body when a task needs it. [agentskills.io](https://agentskills.io) format. |
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
 | 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the only built-in tool. Every call has a timeout, and `background=true` returns a PID and log file. `-m` and the provider settings choose the model. |
-| 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent. [agentclientprotocol.com](https://agentclientprotocol.com). |
+| 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal. [agentclientprotocol.com](https://agentclientprotocol.com). |
+| 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. |
 
 ```text
 .nib/
-  agents.jsonl              # registry, one line per agent
-  AGENTS.md                 # nib's short built-in intro
+  agents.jsonl              # registry, one line per agent (incl. goal & goal_status)
+  AGENTS.md                 # nib's short built-in intro -> docs/default-agents.md
   config.json               # settings
   agents/<name>/
     transcript.jsonl        # the conversation, one message per line
     transcript.lock         # lock for transcript edits
-    meta.json               # the meter
+    goal.md                 # chat-scoped goal document
+    meta.json               # the meter (incl. goal & goal_status)
     AGENTS.md               # this agent's rules (optional)
     inbox/                  # plain folder, yours to use
     out/                    # full tool output
@@ -131,7 +133,6 @@ Concepts are files and conventions. None of them is a command.
 - **Stop.** Kill the pid from the registry.
 - **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
-- **Goal.** A readable doc sent once as a user message (e.g. `nib -n <name> @goal.md` or the opening prompt) — never an automated reminder loop or stop-hook cage. When the goal changes, ping the agent once (`nib -n <name> "Goal updated: ..."`). The agent edits its own `transcript.jsonl` under `transcript.lock` to place and keep the goal wherever it wants across compactions.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
 - **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
@@ -148,7 +149,6 @@ Each one uses these primitives and files:
 | Stop | registry |
 | Compaction | editable transcript, meter |
 | Fork and rewind | `agents/<name>/` |
-| Goal | editable transcript, ping |
 | Roles | AGENTS.md |
 | Swarms | nib, ping, registry, meter |
 | Budgets | meter |
@@ -165,13 +165,7 @@ Same frontier model, swap only the harness in [Harbor](https://github.com/harbor
 - **Terminal-Bench 4.1 (`63`-Task CPU Cohort in Progress) & CyberGym-E2E (`5`-Task Patch Smoke):** TB 4.1 currently stands at Antigravity `14/34` vs `15/34` live (`29` remaining), Codex `20/39` vs `19/36` (`24`/`27` remaining); on CyberGym-E2E (`5`-task paired Gemini patch smoke), `nib` matched `5/5` vs `5/5` while cutting cached API cost **`20.7%`** (`$1.32` vs `$1.67`) and uncached API cost **`27.3%`** (`$3.91` vs `$5.38`), cheaper on all `5/5` tasks.
 
 <p align="center">
-  <img src="docs/charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public Frontier Pareto: Pass Rate vs Equivalent API Cost ($)" width="100%">
-</p>
-<p align="center">
-  <img src="docs/charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching" width="100%">
-</p>
-<p align="center">
-  <img src="docs/charts/harbor_calibration_roadmap.png" alt="Harbor Calibration Targets and Active Evaluation Scope (TB 4.1 + CWE-Bench Public)" width="94%">
+  <img src="docs/charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs" width="100%">
 </p>
 
 ## Difference vs other CLIs
@@ -196,7 +190,7 @@ Other coding CLIs hide session telemetry, compaction history, and prompt-cache s
 3. `{root}/.agents/AGENTS.md`
 4. `{root}/AGENTS.md`
 5. `{cwd}/AGENTS.md`
-6. `.nib/AGENTS.md`, the short intro to `nib` that it writes on first use
+6. `.nib/AGENTS.md`, the short built-in intro to `nib` that it writes on first use ([`docs/default-agents.md`](docs/default-agents.md))
 7. `.nib/agents/<name>/AGENTS.md`, this agent's rules
 
 All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.md`. `AGENTS_DEPTH` (default `3`) limits how many tiers load. The hierarchy reloads every step, so an edit takes effect at the next one.
@@ -296,8 +290,8 @@ flock .nib/agents/<name>/transcript.lock <command>
 **What happens when an agent has nothing to do?**
 It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A status of `running` with a dead pid means the agent died; treat it as `errored`.
 
-**How does a goal stay prioritized?**
-A goal is a readable doc sent once as a user message (and pinged once when edited). The agent uses its editable transcript to place and keep the goal wherever it wants across compactions. There is no `nib goal` command, no automated reminder loop, and no cage running without the model.
+**How does `nib goal` work?**
+`Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`.
 
 **Why so few primitives?**
 Because `bash` and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply: run a model loop, reach an agent that has exited, and know who is running.

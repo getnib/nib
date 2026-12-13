@@ -203,41 +203,7 @@ fn default_shell() -> Vec<String> {
 }
 
 // `.nib/AGENTS.md`: the intro nib writes into a project for the agents it runs.
-const NIB_AGENTS_MD: &str = r#"# nib
-
-You are running in `nib`, a harness with ten primitives and nothing on top. This file is nib's intro. Put your own rules in `AGENTS.md` or in `.nib/agents/<name>/AGENTS.md`.
-
-## Primitives
-
-- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash. A `nib` started from a `bash` tool call writes its output to `.nib/agents/<name>/out/nib.log`, so the call returns at once.
-- **Ping**: `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step. A stopped agent wakes and continues from its transcript.
-- **Registry**: `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is `running`, `stopped` (finished its turn or was killed; wakes on ping) or `errored`, with a reason. `jq -c . .nib/agents.jsonl` lists the agents. A `running` line with a dead pid means the agent died; treat it as `errored`.
-- **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cost, turn, status, minutes, and context tokens used against the model's limit. Read it before you start or stop an agent.
-- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one chat-completions message per line. `nib` reads it again before every model step, so you, another agent or a person can edit it. One editor at a time: `flock .nib/agents/<name>/transcript.lock <command>`, and write with a temp file followed by a rename. `nib` never holds the lock during a model call, so a reply in flight is appended after your edit. To reach an agent now, ping it.
-- **AGENTS.md**: rules load from the Agents Standard tiers, then this file, then `.nib/agents/<name>/AGENTS.md`. They reload every step.
-- **Skills**: folders with a `SKILL.md`. Names and descriptions are in your system message; read the body when a task needs it.
-- **MCP**: servers from `.mcp.json` and `mcp-settings.json`. Their tools sit next to `bash`.
-- **Bash tool and model config**: `bash(command, timeout_s?, background?)` is the only built-in tool. `-m` picks the model.
-- **ACP**: `nib --acp` lets an editor or an orchestrator drive the agent.
-
-## Concepts
-
-Concepts are files and conventions. None of them is a command.
-
-- **Goal**: when a task states a goal, keep it prioritized in your own transcript, for example as the first user message, and restate it when you compact.
-- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected for you, so check yours when you wake, and ping an agent when it must look now.
-- **Idle is stopped**: exit when your turn is done. You cost nothing while stopped, and a ping wakes you with your transcript intact. Do not wait in a loop.
-- **Crons**: run a script or timer every few minutes that calls `nib -n <name> "tick"` to ping the agent.
-- **Stop**: kill the pid from the registry.
-- **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake. See `docs/context-and-swarms.md` for compaction and subagent patterns.
-- **Fork and rewind**: copy files. `cp transcript.jsonl` keeps a point to return to, and `cp -r` of the agent folder forks it.
-- **Roles**: an agent's rules live in `.nib/agents/<name>/AGENTS.md`, and team rules in the project `AGENTS.md`. Write a new agent's `AGENTS.md` before you spawn it.
-- **Swarms**: start agents with `nib ... &`, read the registry and their meters, and ping them.
-- **Budgets**: watch the meters of the agents you started, and stop them by pid. See `docs/pricing-and-caching.md` for list rates and prompt caching.
-- **Plugins**: a folder of skills, an `AGENTS.md` and an `mcp.json`.
-
-`.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
-"#;
+const NIB_AGENTS_MD: &str = include_str!("../docs/default-agents.md");
 
 const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
@@ -259,6 +225,8 @@ const HELP: &str = r#"nib - a minimal agent loop
                                                run one task and exit when it ends; `-` reads the task from stdin
   nib -p ...                                   the same, explicitly
   nib -n <name> "task" &                       start an agent in the background
+  nib goal [-n NAME] [--status S|--clear] [text|@file|-]
+                                               read or set chat-scoped goal.md (+ registry)
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
@@ -271,7 +239,7 @@ A task sent to a running agent is a message: it arrives before the agent's
 next step and the command returns at once. A stopped agent wakes and continues
 from its transcript.
 
-Interactive commands: /help /diff /cost /model /clear /exit · !<sh> · \ multiline
+Interactive commands: /help /diff /cost /model /goal /clear /exit · !<sh> · \ multiline
 Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI)
 API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
 DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
@@ -279,7 +247,7 @@ Settings: .nib/config.json (then ~/.config/nib/config.json).
 Rules: AGENTS.md files load into the system message. Skills are folders with a
 SKILL.md; each one's name and description go into the system message and the
 agent reads the file when the work matches. skills=off disables them.
-State: .nib/agents/NAME/{transcript.jsonl,events.jsonl,meta.json,inbox/,out/}
+State: .nib/agents/NAME/{transcript.jsonl,goal.md,events.jsonl,meta.json,inbox/,out/}
 Registry: .nib/agents.jsonl, one line per agent: name, pid, parent, task, status.
 Stop an agent with: kill <pid>. Edit a transcript under its lock:
   flock .nib/agents/NAME/transcript.lock <command>"#;
@@ -514,6 +482,175 @@ impl Drop for Flock {
 
 const TRANSCRIPT: &str = "transcript.jsonl";
 const LAST_GOOD_TRANSCRIPT: &str = "transcript.last_good.jsonl";
+const GOAL_FILE: &str = "goal.md";
+
+fn goal_summary(goal: &str) -> String {
+    truncate(goal.trim(), 200).to_string()
+}
+
+fn normalize_goal_status(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" => Ok("active"),
+        "done" | "complete" | "completed" => Ok("done"),
+        "paused" | "hold" => Ok("paused"),
+        _ => Err(format!("invalid goal status '{raw}' (expected: active, done, paused)")),
+    }
+}
+
+fn read_goal_text(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(GOAL_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_goal_state(dir: &Path, name: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(text) = read_goal_text(dir) else {
+        return (None, None, None);
+    };
+    let meta = read_meta(dir);
+    let status = meta["goal_status"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| Some("active".to_string()));
+    let file = Some(format!(".nib/agents/{name}/{GOAL_FILE}"));
+    (Some(text), status, file)
+}
+
+fn apply_goal_fields_to_json(obj: &mut Value, goal_text: Option<&str>, goal_status: Option<&str>, name: &str) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    if let Some(g) = goal_text {
+        map.insert("goal".into(), json!(goal_summary(g)));
+        map.insert("goal_status".into(), json!(goal_status.unwrap_or("active")));
+        map.insert("goal_file".into(), json!(format!(".nib/agents/{name}/{GOAL_FILE}")));
+    } else {
+        map.insert("goal".into(), Value::Null);
+        map.insert("goal_status".into(), Value::Null);
+        map.insert("goal_file".into(), Value::Null);
+    }
+}
+
+fn acp_goal_value(dir: &Path, name: &str) -> Value {
+    let (text, status, file) = read_goal_state(dir, name);
+    match text {
+        Some(t) => json!({"text": t, "status": status, "file": file}),
+        None => Value::Null,
+    }
+}
+
+fn update_goal_state(
+    root: &Path,
+    name: &str,
+    new_text: Option<Option<&str>>,
+    new_status: Option<&str>,
+    from: Option<&str>,
+    notify: bool,
+) -> Result<Value, String> {
+    validate_agent_name(name)?;
+    let norm_status = new_status.map(normalize_goal_status).transpose()?;
+    let dir = agents_dir(root).join(name);
+    fs::create_dir_all(dir.join("inbox"))
+        .and_then(|_| fs::create_dir_all(dir.join("out")))
+        .map_err(|e| format!("cannot create agent dir: {e}"))?;
+
+    let (prev_goal, prev_status, _) = read_goal_state(&dir, name);
+    let next_goal: Option<String> = match new_text {
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("empty goal text (use --clear to remove)".into());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(None) => None,
+        None => prev_goal.clone(),
+    };
+    if new_text.is_none() && norm_status.is_some() && next_goal.is_none() {
+        return Err(format!("no goal set for {name}"));
+    }
+    let next_status: Option<String> = if next_goal.is_none() {
+        None
+    } else if let Some(ns) = norm_status {
+        Some(ns.to_string())
+    } else if prev_goal.as_deref() != next_goal.as_deref() && prev_status.as_deref() == Some("done") {
+        Some("active".to_string())
+    } else {
+        prev_status.clone().or_else(|| Some("active".to_string()))
+    };
+
+    if let Some(ref g) = next_goal {
+        write_atomic(&dir.join(GOAL_FILE), &format!("{g}\n"));
+    } else if let Err(e) = fs::remove_file(dir.join(GOAL_FILE)) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("cannot remove {GOAL_FILE}: {e}"));
+        }
+    }
+
+    let now = now_ms() as u64;
+    let mut meta = read_meta(&dir);
+    if !meta.is_object() {
+        meta = json!({
+            "status": "stopped",
+            "pid": process::id(),
+            "parent": from,
+            "started": now,
+        });
+    }
+    apply_goal_fields_to_json(&mut meta, next_goal.as_deref(), next_status.as_deref(), name);
+    meta["updated_ms"] = json!(now);
+    write_atomic(&dir.join("meta.json"), &meta.to_string());
+
+    let reg = root.join(".nib/agents.jsonl");
+    let mut reg_entry = registry_entry(&reg, name).unwrap_or_else(|| {
+        json!({
+            "name": name,
+            "pid": Value::Null,
+            "parent": from,
+            "task": next_goal.as_deref().map(goal_summary).unwrap_or_default(),
+            "status": "stopped",
+            "reason": Value::Null,
+            "started": now,
+            "meter": format!(".nib/agents/{name}/meta.json"),
+        })
+    });
+    apply_goal_fields_to_json(&mut reg_entry, next_goal.as_deref(), next_status.as_deref(), name);
+    registry_set(&reg, &reg_entry);
+
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(
+            ev,
+            "{}",
+            json!({
+                "t": now,
+                "kind": "goal",
+                "from": from,
+                "goal": next_goal.as_deref().map(goal_summary),
+                "goal_status": next_status,
+                "cleared": next_goal.is_none(),
+            })
+        );
+    }
+
+    if notify && new_text.is_some() && next_goal != prev_goal && from != Some(name) {
+        if let Some(ref g) = next_goal {
+            let label = if prev_goal.is_some() { "Goal updated" } else { "Goal" };
+            let msg = format!("{label} (status: {}):\n\n{g}", next_status.as_deref().unwrap_or("active"));
+            send_ping(&dir, from, &msg)?;
+        }
+    }
+
+    let file = next_goal.as_ref().map(|_| format!(".nib/agents/{name}/{GOAL_FILE}"));
+    Ok(json!({
+        "name": name,
+        "goal": next_goal,
+        "goalStatus": next_status,
+        "goalFile": file,
+    }))
+}
 
 fn new_uuid_v4(seed: &Path) -> String {
     let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2948,6 +3085,9 @@ struct Agent {
     parent: Option<String>,
     /// The first task this agent was given.
     task: String,
+    /// Chat-scoped goal text (from `.nib/agents/<name>/goal.md`) and status.
+    goal: Option<String>,
+    goal_status: Option<String>,
     /// When the agent was first started. It carries over when a ping wakes it.
     started_ms: u64,
     /// The error behind the last `errored` status, as the meter records it.
@@ -3134,6 +3274,26 @@ impl Agent {
                 )
             })
             .collect();
+        let disk_goal = read_goal_text(&self.dir);
+        let disk_status = read_meta(&self.dir)["goal_status"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let eff_status = if disk_goal.is_none() {
+            None
+        } else {
+            disk_status
+                .or_else(|| self.goal_status.clone())
+                .or_else(|| Some("active".to_string()))
+        };
+        let goal_changed = disk_goal != self.goal || eff_status != self.goal_status;
+        self.goal = disk_goal;
+        self.goal_status = eff_status;
+        let goal_file = self
+            .goal
+            .as_ref()
+            .map(|_| format!(".nib/agents/{}/{GOAL_FILE}", self.name));
         let cost_basis = if self.cost_basis.is_empty() { "unknown" } else { self.cost_basis.as_str() };
         let mut meta = json!({
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
@@ -3144,6 +3304,7 @@ impl Agent {
             "edit_count": self.edit_count, "edit_history": self.edit_history,
             "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
+            "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
             "by_model": Value::Object(by_model_json)
         });
         if !self.codex_session_id.is_empty()
@@ -3165,9 +3326,18 @@ impl Agent {
                 &json!({
                     "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
-                    "started": self.started_ms, "meter": format!(".nib/agents/{name}/meta.json")
+                    "started": self.started_ms, "meter": format!(".nib/agents/{name}/meta.json"),
+                    "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file
                 }),
             );
+        }
+        if goal_changed && self.acp_sink.is_some() {
+            self.emit_acp(json!({
+                "sessionUpdate": "goal_update",
+                "goal": self.goal,
+                "goalStatus": self.goal_status,
+                "goalFile": goal_file
+            }));
         }
         readable
     }
@@ -5442,6 +5612,7 @@ fn open_agent(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| new_uuid_v4(&dir));
+    let (init_goal, init_goal_status, _) = read_goal_state(&dir, &name);
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
@@ -5464,6 +5635,8 @@ fn open_agent(
         cost_basis: prev_meta["cost_basis"].as_str().unwrap_or("").to_string(),
         parent,
         task: prev_task,
+        goal: init_goal,
+        goal_status: init_goal_status,
         started_ms: prev_meta["started"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| now_ms() as u64),
         last_error: String::new(),
         model_served: nonempty_model(&prev_meta["model_served"]),
@@ -5525,6 +5698,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         cost_basis: String::new(),
         parent: None,
         task: String::new(),
+        goal: None,
+        goal_status: None,
         started_ms: now_ms() as u64,
         last_error: String::new(),
         model_served: None,
@@ -6107,6 +6282,8 @@ fn acp_extract_prompt_text(params: &Value) -> String {
 
 struct AcpSession {
     cancel: Arc<AtomicBool>,
+    root: PathBuf,
+    dir: PathBuf,
     agent: Arc<std::sync::Mutex<Agent>>,
 }
 
@@ -6157,7 +6334,8 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                             "protocolVersion": 1,
                             "agentCapabilities": {
                                 "loadSession": true,
-                                "promptCapabilities": {"embeddedContext": true}
+                                "promptCapabilities": {"embeddedContext": true},
+                                "_meta": {"nib": {"goal": true, "editableTranscript": true}}
                             },
                             "agentInfo": {
                                 "name": "nib",
@@ -6203,7 +6381,19 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let dir = agents_dir(&cwd).join(&sid);
                 let _ = fs::create_dir_all(dir.join("inbox"));
                 let _ = fs::create_dir_all(dir.join("out"));
-                let mut agent = open_agent(&cwd, dir, false, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
+                if !is_load {
+                    if let Some(g) = params["goal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let st = params["goalStatus"].as_str();
+                        let notify_goal = params["notifyGoal"].as_bool().unwrap_or(false);
+                        if let Err(e) = update_goal_state(&cwd, &sid, Some(Some(g)), st, None, notify_goal) {
+                            if let Some(rid) = id {
+                                write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let mut agent = open_agent(&cwd, dir.clone(), true, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
                 agent.quiet = true;
                 agent.color = false;
                 agent.cwd = cwd.clone();
@@ -6215,18 +6405,21 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let cancel = agent.cancel.clone();
                 let models_val = acp_available_models(&cfg, &providers);
                 let opts_val = acp_config_options(&cfg, &providers);
+                let goal_val = acp_goal_value(&dir, &sid);
                 sessions.insert(
                     sid.clone(),
                     AcpSession {
                         cancel,
+                        root: cwd.clone(),
+                        dir,
                         agent: Arc::new(std::sync::Mutex::new(agent)),
                     },
                 );
                 if let Some(rid) = id {
                     let res = if is_load {
-                        json!({"models": models_val, "configOptions": opts_val})
+                        json!({"models": models_val, "configOptions": opts_val, "goal": goal_val})
                     } else {
-                        json!({"sessionId": sid, "models": models_val, "configOptions": opts_val})
+                        json!({"sessionId": sid, "models": models_val, "configOptions": opts_val, "goal": goal_val})
                     };
                     write_rpc_line(&shared_writer, &json!({"jsonrpc": "2.0", "id": rid, "result": res}));
                 }
@@ -6304,6 +6497,81 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                         "id": rid,
                         "result": {"configOptions": acp_config_options(&cfg_snap, &providers)}
                     }));
+                }
+            }
+            "session/get_goal" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                let (goal, goal_status, goal_file) = read_goal_state(&sess.dir, sid);
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"goal": goal, "goalStatus": goal_status, "goalFile": goal_file}
+                    }));
+                }
+            }
+            "session/set_goal" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                let new_text: Option<Option<&str>> = match params.get("goal") {
+                    None => None,
+                    Some(v) if v.is_null() => Some(None),
+                    Some(v) => match v.as_str() {
+                        Some(s) if s.trim().is_empty() => Some(None),
+                        Some(s) => Some(Some(s)),
+                        None => {
+                            if let Some(rid) = id {
+                                write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"goal must be a string or null"}}));
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let status = params["goalStatus"].as_str().or_else(|| params["status"].as_str());
+                let notify = params["notify"].as_bool().unwrap_or(true);
+                match update_goal_state(&sess.root, sid, new_text, status, None, notify) {
+                    Ok(res) => {
+                        write_rpc_line(&shared_writer, &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "goal_update",
+                                    "goal": res["goal"],
+                                    "goalStatus": res["goalStatus"],
+                                    "goalFile": res["goalFile"],
+                                }
+                            }
+                        }));
+                        if let Some(rid) = id {
+                            write_rpc_line(&shared_writer, &json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "goal": res["goal"],
+                                    "goalStatus": res["goalStatus"],
+                                    "goalFile": res["goalFile"],
+                                }
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(rid) = id {
+                            write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
+                        }
+                    }
                 }
             }
             "session/cancel" => {
@@ -6519,6 +6787,8 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             println!("  /diff               show git status and diff in workspace");
             println!("  /cost               show tokens, cached tokens, cost, transcript size");
             println!("  /model [NAME]       show or switch model for next turn");
+            println!("  /goal [TEXT|status S|clear]");
+            println!("                      read, set, or update chat goal.md + registry");
             println!("  /clear              reset conversation history for a new task");
             println!("  /exit | /quit       save state and exit");
             println!("  !<cmd>              run a local shell command without calling the model");
@@ -6638,6 +6908,69 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
+        }
+        "/goal" => {
+            if rest.is_empty() {
+                let (g, st, file) = read_goal_state(&agent.dir, &agent.name);
+                if let Some(text) = g {
+                    println!(
+                        "goal ({}, {}):\n{}",
+                        st.as_deref().unwrap_or("active"),
+                        file.as_deref().unwrap_or(GOAL_FILE),
+                        text
+                    );
+                } else {
+                    println!("no goal set");
+                }
+            } else if rest == "clear" {
+                match update_goal_state(root, &agent.name, Some(None), None, None, false) {
+                    Ok(_) => {
+                        agent.goal = None;
+                        agent.goal_status = None;
+                        agent.save("running", None);
+                        println!("goal cleared");
+                    }
+                    Err(e) => println!("goal error: {e}"),
+                }
+            } else if let Some(s_arg) = rest
+                .strip_prefix("status")
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+            {
+                let st_raw = s_arg.trim();
+                if st_raw.is_empty() {
+                    let (g, st, _) = read_goal_state(&agent.dir, &agent.name);
+                    if let Some(text) = g {
+                        println!("goal ({}):\n{}", st.as_deref().unwrap_or("active"), text);
+                    } else {
+                        println!("no goal set");
+                    }
+                } else {
+                    match update_goal_state(root, &agent.name, None, Some(st_raw), None, false) {
+                        Ok(res) => {
+                            let st = res["goalStatus"].as_str().map(String::from);
+                            agent.goal_status = st.clone();
+                            agent.save("running", None);
+                            println!("goal status -> {}", st.as_deref().unwrap_or("active"));
+                        }
+                        Err(e) => println!("goal error: {e}"),
+                    }
+                }
+            } else {
+                let prev_present = agent.goal.is_some();
+                match update_goal_state(root, &agent.name, Some(Some(rest)), None, None, false) {
+                    Ok(res) => {
+                        let st = res["goalStatus"].as_str().unwrap_or("active").to_string();
+                        let trimmed = rest.trim().to_string();
+                        let label = if prev_present { "Goal updated" } else { "Goal" };
+                        agent.goal = Some(trimmed.clone());
+                        agent.goal_status = Some(st.clone());
+                        agent.push_msg(json!({"role": "user", "content": format!("{label} (status: {st}):\n\n{trimmed}")}));
+                        agent.save("running", None);
+                        println!("goal saved ({st}) -> .nib/agents/{}/{GOAL_FILE}", agent.name);
+                    }
+                    Err(e) => println!("goal error: {e}"),
+                }
+            }
         }
         "/exit" | "/quit" => {
             agent.save("stopped", None);
@@ -6945,6 +7278,98 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     a.run()
 }
 
+fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
+    let mut name = parent.clone().unwrap_or_else(|| "main".to_string());
+    let mut status: Option<String> = None;
+    let mut clear = false;
+    let mut notify = true;
+    let mut json_out = false;
+    let mut task: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: nib goal [-n NAME] [--status active|done|paused | --clear] [--no-ping] [--json] [text|@file|-]");
+                return 0;
+            }
+            "-n" | "--name" => {
+                let Some(v) = args.get(i + 1) else {
+                    die(&format!("missing value for {a}"));
+                };
+                name = v.clone();
+                i += 2;
+            }
+            "-s" | "--status" => {
+                let Some(v) = args.get(i + 1) else {
+                    die(&format!("missing value for {a}"));
+                };
+                status = Some(v.clone());
+                i += 2;
+            }
+            "--clear" => {
+                clear = true;
+                i += 1;
+            }
+            "--no-ping" => {
+                notify = false;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => {
+                if task.is_none() && (a == "-" || !a.starts_with('-')) {
+                    task = Some(a.clone());
+                    i += 1;
+                } else {
+                    die(&format!("unexpected argument: {a}"));
+                }
+            }
+        }
+    }
+    validate_agent_name(&name).unwrap_or_else(|e| die(&e));
+    if clear && task.is_some() {
+        die("--clear cannot be combined with goal text");
+    }
+    if task.is_none() && !clear && status.is_none() {
+        let dir = agents_dir(root).join(&name);
+        let (goal, goal_status, goal_file) = read_goal_state(&dir, &name);
+        if json_out {
+            println!("{}", json!({"name": name, "goal": goal, "goalStatus": goal_status, "goalFile": goal_file}));
+        } else if let Some(g) = goal {
+            println!("{} ({}):\n{g}", goal_file.unwrap_or_else(|| GOAL_FILE.into()), goal_status.unwrap_or_else(|| "active".into()));
+        } else {
+            println!("(no goal set for {name})");
+        }
+        return 0;
+    }
+    let resolved_text = task.map(|t| {
+        let mut stdin = io::stdin().lock();
+        resolve_task_text(&t, &mut stdin).unwrap_or_else(|e| die(&e))
+    });
+    let new_text = if clear {
+        Some(None)
+    } else {
+        resolved_text.as_deref().map(Some)
+    };
+    let res = update_goal_state(root, &name, new_text, status.as_deref(), parent.as_deref(), notify)
+        .unwrap_or_else(|e| die(&e));
+    if json_out {
+        println!("{res}");
+    } else if res["goal"].is_null() {
+        println!("nib: cleared goal for {name}");
+    } else {
+        println!(
+            "nib: goal saved for {name} (status={}) -> {}",
+            res["goalStatus"].as_str().unwrap_or("active"),
+            res["goalFile"].as_str().unwrap_or(GOAL_FILE)
+        );
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
@@ -6964,6 +7389,7 @@ fn main() {
         }
         Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..], parent),
         Some("-p") | Some("--print") => cmd_task(&root, &args[1..], parent),
+        Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("--acp") => cmd_acp(&root),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
@@ -7051,6 +7477,8 @@ mod tests {
             cost_basis: String::new(),
             parent: None,
             task: String::new(),
+            goal: None,
+            goal_status: None,
             started_ms: now_ms() as u64,
             last_error: String::new(),
             model_served: None,
@@ -8667,6 +9095,127 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
     }
 
     #[test]
+    fn test_goal_primitive_cli_registry_repl_and_acp() {
+        let tmp = TempDir::new("goal-primitive");
+        let root = &tmp.0;
+        let reg = root.join(".nib/agents.jsonl");
+
+        // 1. CLI set writes goal.md, meta.json, agents.jsonl (goal + goal_status), and sends ONE user message.
+        assert_eq!(
+            cmd_goal(root, &["-n".into(), "worker".into(), "Ship parser v2".into()], None),
+            0
+        );
+        let dir = agents_dir(root).join("worker");
+        assert_eq!(fs::read_to_string(dir.join(GOAL_FILE)).unwrap().trim(), "Ship parser v2");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["goal"], "Ship parser v2");
+        assert_eq!(meta["goal_status"], "active");
+        assert_eq!(meta["goal_file"], ".nib/agents/worker/goal.md");
+        let re = registry_entry(&reg, "worker").unwrap();
+        assert_eq!(re["goal"], "Ship parser v2");
+        assert_eq!(re["goal_status"], "active");
+        let t1: Vec<Value> = fs::read_to_string(dir.join(TRANSCRIPT))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0]["role"], "user");
+        assert!(t1[0]["content"].as_str().unwrap().contains("Ship parser v2"));
+
+        // 2. Status-only update updates registry without appending an extra user message; self-update skips self-ping.
+        assert_eq!(
+            cmd_goal(root, &["-n".into(), "worker".into(), "--status".into(), "done".into()], None),
+            0
+        );
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["goal_status"], "done");
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap().lines().count(), 1);
+        assert_eq!(
+            cmd_goal(root, &["Self-managed goal".into()], Some("worker".into())),
+            0
+        );
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["goal"], "Self-managed goal");
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["goal_status"], "active");
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap().lines().count(), 1);
+
+        // 3. CLI clear removes goal.md and nulls goal/goal_status in meta.json & registry.
+        assert_eq!(cmd_goal(root, &["-n".into(), "worker".into(), "--clear".into()], None), 0);
+        assert!(!dir.join(GOAL_FILE).exists());
+        assert!(read_meta(&dir)["goal"].is_null());
+        assert!(registry_entry(&reg, "worker").unwrap()["goal"].is_null());
+        assert!(registry_entry(&reg, "worker").unwrap()["goal_status"].is_null());
+
+        // 4. REPL /goal updates goal.md, pushes ONE user message, updates status, and clears cleanly.
+        let _ = fs::remove_file(dir.join(TRANSCRIPT));
+        let mut ag = test_agent(dir.clone(), defaults(), vec![]);
+        ag.root = root.to_path_buf();
+        ag.registry = reg.clone();
+        assert!(matches!(handle_slash(&mut ag, root, "/goal REPL goal text"), SlashAction::Continue));
+        assert_eq!(ag.msgs.len(), 1);
+        assert_eq!(ag.goal.as_deref(), Some("REPL goal text"));
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["goal_status"], "active");
+        assert!(matches!(handle_slash(&mut ag, root, "/goal status paused"), SlashAction::Continue));
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["goal_status"], "paused");
+        assert!(matches!(handle_slash(&mut ag, root, "/goal clear"), SlashAction::Continue));
+        assert!(!dir.join(GOAL_FILE).exists());
+        assert!(registry_entry(&reg, "worker").unwrap()["goal"].is_null());
+
+        // 5. ACP exposes goal in initialize capabilities, session/new, session/get_goal, and session/set_goal -> goal_update + ping.
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cwd_s = root.to_string_lossy().to_string();
+        let acp_in1 = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "Initial ACP goal"}})
+        );
+        let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines1[0]["result"]["agentCapabilities"]["_meta"]["nib"]["goal"], true);
+        let sid = lines1[1]["result"]["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(lines1[1]["result"]["goal"]["text"], "Initial ACP goal");
+        assert_eq!(lines1[1]["result"]["goal"]["status"], "active");
+        assert_eq!(registry_entry(&reg, &sid).unwrap()["goal"], "Initial ACP goal");
+
+        let acp_in2 = format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/get_goal", "params": {"sessionId": &sid}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_goal", "params": {"sessionId": &sid, "goal": "Edited ACP goal", "goalStatus": "paused"}})
+        );
+        let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+        let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines2.iter().find(|v| v["id"] == 3).unwrap()["result"]["goal"]["text"], "Initial ACP goal");
+        assert_eq!(lines2.iter().find(|v| v["id"] == 4).unwrap()["result"]["goal"], "Initial ACP goal");
+        assert!(lines2.iter().any(|v| v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "goal_update"
+            && v["params"]["update"]["goal"] == "Edited ACP goal"
+            && v["params"]["update"]["goalStatus"] == "paused"));
+        let acp_dir = agents_dir(root).join(&sid);
+        assert_eq!(fs::read_to_string(acp_dir.join(GOAL_FILE)).unwrap().trim(), "Edited ACP goal");
+        assert_eq!(registry_entry(&reg, &sid).unwrap()["goal_status"], "paused");
+        assert_eq!(fs::read_to_string(acp_dir.join(TRANSCRIPT)).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn test_canonicalize_transcript_strips_provider_fields_and_sanitizes_tool_ids() {
         let mut msgs = vec![
             json!({
@@ -8967,7 +9516,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
         agent.retry_base_ms = 1;
         agent.ctx = 1234;
 
-        let script = "/help\n/diff\n/cost\n/goal status\n/compact 2\n/exit\n";
+        let script = "/help\n/diff\n/cost\n/unknown\n/compact 2\n/exit\n";
         let mut cursor = io::Cursor::new(script.as_bytes());
         assert_eq!(run_interactive_loop(&mut agent, root, "main", &mut cursor), 0);
         assert_eq!(read_meta(&main_dir)["status"], "stopped");

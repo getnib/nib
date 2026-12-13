@@ -380,7 +380,7 @@ jq -c . .nib/agents.jsonl
     </div>
 
     <h2 id="primitives">Primitives</h2>
-    <p class="sublead">Ten primitives, and nothing built on top of them.</p>
+    <p class="sublead">Eleven primitives, and nothing built on top of them.</p>
     <div class="table-wrap glass-card">
       <table>
         <thead>
@@ -389,27 +389,29 @@ jq -c . .nib/agents.jsonl
         <tbody>
           <tr><td>1</td><td><strong>nib</strong></td><td>The agent itself. <code>nib -n &lt;name&gt; "task" &amp;</code> starts an agent in the background from bash.</td></tr>
           <tr><td>2</td><td><strong>Ping</strong></td><td><code>nib -n &lt;existing-name&gt; "msg"</code>. A running agent gets the message before its next model step. A stopped agent resumes its transcript with the message as the new user turn.</td></tr>
-          <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time and meter path. Status is <code>running</code>, <code>stopped</code> or <code>errored</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
-          <tr><td>4</td><td><strong>Meter &amp; status</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: age since start (<code>age_s</code>), turn, status, tokens, <code>cache_hit_pct</code>, <code>ctx_pct</code> vs limit, cost, and transcript <code>edit_count</code> / <code>edit_history</code>.</td></tr>
+          <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time, meter path, <code>goal</code>, and <code>goal_status</code>. Status is <code>running</code>, <code>stopped</code> or <code>errored</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
+          <tr><td>4</td><td><strong>Meter &amp; status</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: age since start (<code>age_s</code>), turn, status, tokens, <code>cache_hit_pct</code>, <code>ctx_pct</code> vs limit, cost, transcript <code>edit_count</code> / <code>edit_history</code>, <code>goal</code>, and <code>goal_status</code>.</td></tr>
           <tr><td>5</td><td><strong>Editable transcript</strong></td><td><code>.nib/agents/&lt;name&gt;/transcript.jsonl</code>, one OpenAI chat-completions message per line. <code>nib</code> reads it again before every model step and logs edits to <code>events.jsonl</code> and <code>meta.json</code>.</td></tr>
-          <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first, and reload every step. Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
+          <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first, and reload every step. Includes nib's built-in intro (<a href="https://github.com/getnib/nib/blob/main/docs/default-agents.md"><code>docs/default-agents.md</code></a>). Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
           <tr><td>7</td><td><strong>Skills</strong></td><td>Every <code>SKILL.md</code> adds its name and description to the system message. The agent reads the body when a task needs it. <a href="https://agentskills.io">agentskills.io</a> format.</td></tr>
           <tr><td>8</td><td><strong>MCP</strong></td><td><code>nib</code> connects to the servers in your MCP settings and offers their tools next to <code>bash</code>. <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>.</td></tr>
           <tr><td>9</td><td><strong>Bash tool and model config</strong></td><td><code>bash(command, timeout_s?, background?)</code> is the only built-in tool. <code>-m</code> and the provider settings choose the model.</td></tr>
-          <tr><td>10</td><td><strong>ACP</strong></td><td><code>nib --acp</code> speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent. <a href="https://agentclientprotocol.com">agentclientprotocol.com</a>.</td></tr>
+          <tr><td>10</td><td><strong>ACP</strong></td><td><code>nib --acp</code> speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal. <a href="https://agentclientprotocol.com">agentclientprotocol.com</a>.</td></tr>
+          <tr><td>11</td><td><strong>Goal</strong></td><td><code>.nib/agents/&lt;name&gt;/goal.md</code>, <code>nib goal</code> CLI, <code>goal</code> &amp; <code>goal_status</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>session/get_goal</code>, <code>session/set_goal</code>, <code>goal_update</code>). Never sends automated reminder messages or checks completion — updates arrive once as a user message.</td></tr>
         </tbody>
       </table>
     </div>
     <div class="glass-card" style="padding:16px 18px; margin:16px 0 26px;">
 <pre class="code mono" style="margin:0;">
 .nib/
-  agents.jsonl              # registry, one line per agent
-  AGENTS.md                 # nib's short built-in intro
+  agents.jsonl              # registry, one line per agent (incl. goal &amp; goal_status)
+  AGENTS.md                 # nib's short built-in intro (docs/default-agents.md)
   config.json               # settings
   agents/&lt;name&gt;/
     transcript.jsonl        # the conversation, one message per line
     transcript.lock         # lock for transcript edits
-    meta.json               # the meter
+    goal.md                 # chat-scoped goal document
+    meta.json               # the meter (incl. goal &amp; goal_status)
     AGENTS.md               # this agent's rules (optional)
     inbox/                  # plain folder, yours to use
     out/                    # full tool output
@@ -431,7 +433,6 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Stop</strong></td><td>Kill the pid from the registry.</td><td>registry</td></tr>
           <tr><td><strong>Compaction</strong></td><td>The agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file.</td><td>editable transcript, meter</td></tr>
           <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
-          <tr><td><strong>Goal</strong></td><td>A goal is a readable doc sent once as a user message, never an automated reminder cage. The agent uses its editable transcript to place and keep the goal wherever it wants across compactions.</td><td>editable transcript, ping</td></tr>
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
           <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
@@ -464,13 +465,7 @@ jq -c . .nib/agents.jsonl
       </div>
     </div>
     <div class="media-frame glass-card">
-      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public Frontier Pareto: Pass Rate vs Equivalent API Cost ($)">
-    </div>
-    <div class="media-frame glass-card">
-      <img src="./charts/tb41_smoke_cost_pass.png" alt="Terminal-Bench 4.1 5-Task Smoke Pass Rate, Equivalent API Cost ($), and Prompt Caching">
-    </div>
-    <div class="media-frame glass-card">
-      <img src="./charts/harbor_calibration_roadmap.png" alt="Harbor Calibration Targets and Active Evaluation Scope (TB 4.1 + CWE-Bench Public)">
+      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs">
     </div>
 
     <h2 id="difference">Difference vs other CLIs</h2>
@@ -504,7 +499,7 @@ jq -c . .nib/agents.jsonl
         <li><code>{root}/.agents/AGENTS.md</code></li>
         <li><code>{root}/AGENTS.md</code></li>
         <li><code>{cwd}/AGENTS.md</code></li>
-        <li><code>.nib/AGENTS.md</code>, the short intro to <code>nib</code> that it writes on first use</li>
+        <li><code>.nib/AGENTS.md</code>, the short built-in intro to <code>nib</code> (<a href="https://github.com/getnib/nib/blob/main/docs/default-agents.md"><code>docs/default-agents.md</code></a>)</li>
         <li><code>.nib/agents/&lt;name&gt;/AGENTS.md</code>, this agent's rules</li>
       </ol>
       <p style="margin:12px 0 0; font-size:14px; color:var(--nib-text-sec);">The hierarchy reloads every step, so an edit takes effect at the next one. <code>CLAUDE.md</code> stands in where there is no <code>AGENTS.md</code>.</p>
@@ -637,18 +632,18 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
       agents: [
         "# nib",
         "",
-        "You are running in `nib`, a harness with ten primitives and nothing on top.",
+        "You are running in `nib`, a harness with eleven primitives and nothing on top.",
         "",
         "## Primitives",
         "",
         "- **nib**: `nib -n <name> \"task\" &` starts an agent in the background from bash.",
         "- **Ping**: `nib -n <existing-name> \"msg\"`. A stopped agent wakes and continues from its transcript.",
-        "- **Registry**: `.nib/agents.jsonl`. Status is `running`, `stopped` or `errored`, with a reason.",
+        "- **Registry**: `.nib/agents.jsonl` (incl. `goal`, `goal_status`). Status is `running`, `stopped` or `errored`.",
         "- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one message per line.",
+        "- **Goal**: `.nib/agents/<name>/goal.md`, `nib goal`, and ACP (`session/get_goal`, `session/set_goal`); never sends reminder cages.",
         "",
         "## Concepts",
         "",
-        "- **Goal**: readable doc sent once as a user message (never a reminder cage); edit transcript.jsonl to place and keep it.",
         "- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder. Nothing in it is injected for you.",
         "- **Idle is stopped**: exit when your turn is done. A ping wakes you.",
         "- **Crons**: run a script or timer every few minutes that calls `nib -n <name> \"tick\"` to ping the agent.",

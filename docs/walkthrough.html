@@ -284,10 +284,14 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
           into <code>transcript.json</code>.
         </p>
         <p>
-          There is intentionally no built-in <code>nib goal</code> loop or automated reminder cage in
-          <code>src/main.rs</code>. Goals are a convention over primitives: send a readable goal doc once as a user
-          message (and ping once when it changes), and let the agent edit <code>transcript.jsonl</code> under
-          <code>transcript.lock</code> to place and keep it wherever it wants across compactions.
+          <strong>Goal</strong> is Primitive #11 in <code>nib</code>: each chat persists its goal in
+          <code>.nib/agents/&lt;name&gt;/goal.md</code>, surfaces <code>goal</code> and <code>goal_status</code>
+          (<code>active</code>, <code>done</code>, <code>paused</code>) in <code>meta.json</code> and
+          <code>.nib/agents.jsonl</code>, and exposes <code>session/get_goal</code>, <code>session/set_goal</code>, and
+          <code>goal_update</code> over ACP (alongside <code>nib goal</code> in the CLI and <code>/goal</code> in the
+          REPL). Unlike other harnesses, it never sends automated reminder messages or checks completion — when updated
+          externally it delivers one plain user message into <code>transcript.jsonl</code>, and the agent manages it in
+          <code>transcript.jsonl</code> and <code>goal.md</code>.
         </p>
       </section>
 
