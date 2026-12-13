@@ -11243,7 +11243,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let (base, req_rx, handle) = spawn_mock_http(vec![
             (200, json!({"choices": [{"finish_reason": "unstructured", "message": {"role": "assistant", "content": "raw non-json text"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "python3 -c \"print(42)\""}}], "usage": {"prompt_tokens": 20, "completion_tokens": 6}})),
-            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf recovered_42\"}"}}]}}], "usage": {"prompt_tokens": 30, "completion_tokens": 8}})),
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo recovered_42\"}"}}]}}], "usage": {"prompt_tokens": 30, "completion_tokens": 8}})),
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "All done: recovered_42."}}], "usage": {"prompt_tokens": 40, "completion_tokens": 5}})),
         ]);
         let mut cfg = defaults();
@@ -11354,15 +11354,25 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let mut cfg = defaults();
         cfg["model"] = json!("gpt-6.2-astra");
         cfg["skills"] = json!("off");
-        let mut ag_ext = open_agent_with_state(&ws, &ext_state, ext_dir.clone(), true, cfg.clone(), None, false, false).unwrap();
-        ag_ext.turn = 1;
-        let ws_q = ws.to_string_lossy().replace('\'', "'\\''");
-        let out1 = ag_ext.bash(&json!({"command": format!("rm -rf '{ws_q}' && mkdir -p '{ws_q}' && echo recreated > '{ws_q}/ok.txt'")}));
-        assert!(!out1.contains("[exit "), "out1={out1}");
-        let out2 = ag_ext.bash(&json!({"command": "pwd && cat ok.txt"}));
-        assert!(out2.contains(&ws.to_string_lossy().into_owned()), "out2={out2}");
-        assert!(out2.contains("recreated"), "out2={out2}");
-        assert!(!ws.join(".nib").exists());
+        #[cfg(unix)]
+        {
+            let mut ag_ext = open_agent_with_state(&ws, &ext_state, ext_dir.clone(), true, cfg.clone(), None, false, false).unwrap();
+            ag_ext.turn = 1;
+            let ws_q = ws.to_string_lossy().replace('\'', "'\\''");
+            let out1 = ag_ext.bash(&json!({"command": format!("rm -rf '{ws_q}' && mkdir -p '{ws_q}' && echo recreated > '{ws_q}/ok.txt'")}));
+            assert!(!out1.contains("[exit "), "out1={out1}");
+            let out2 = ag_ext.bash(&json!({"command": "pwd && cat ok.txt"}));
+            let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+            assert!(
+                out2.contains(&ws.to_string_lossy().into_owned())
+                    || out2.contains(&ws_canon.to_string_lossy().into_owned()),
+                "out2={out2}"
+            );
+            assert!(out2.contains("recreated"), "out2={out2}");
+            assert!(!ws.join(".nib").exists());
+        }
+        #[cfg(not(unix))]
+        let _ = (&ws, &ext_state, &ext_dir);
 
         // In-workspace state defense-in-depth: wiped dir recovers on save(), while corrupt/empty existing file fails.
         let in_ws_root = tmp.0.join("in_ws");
