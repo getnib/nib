@@ -239,7 +239,7 @@ Concepts are files and conventions. None of them is a command.
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
 "#;
 
-const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Before editing, reproduce any reported failure or measure the baseline behavior directly. After your final edit, verify all functional, numerical-precision, and performance requirements end-to-end at realistic scale (not only small smoke tests), inspect the full log file whenever tool output is truncated, and remove temporary scratch files before finishing.
+const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
@@ -935,43 +935,118 @@ struct ModelStats {
     tok_cached: u64,
     tok_out: u64,
     cost_usd: f64,
+    api_cost_usd: f64,
 }
 
-fn model_price_pair(cfg: &Value, model: &str) -> (f64, f64) {
+/// Public list prices (`in`, `cached_in`, `out` USD per 1M tokens) for equivalent API cost metering.
+fn builtin_api_price_triple(model: &str) -> Option<(f64, f64, f64)> {
+    let raw = model.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let top_prefix = raw.split('/').next().unwrap_or("");
+    let after_slash = raw.rsplit('/').next().unwrap_or(&raw);
+    let no_tag = after_slash.split('@').next().unwrap_or(after_slash);
+    let no_auto = no_tag.strip_prefix("auto:").unwrap_or(no_tag);
+    let mut slug = no_auto.split(':').next().unwrap_or(no_auto).to_string();
+    loop {
+        let trimmed = slug
+            .strip_suffix("-xhigh")
+            .or_else(|| slug.strip_suffix("-high"))
+            .or_else(|| slug.strip_suffix("-medium"))
+            .or_else(|| slug.strip_suffix("-low"))
+            .or_else(|| slug.strip_suffix("-thinking"));
+        match trimmed {
+            Some(next) if !next.is_empty() => slug = next.to_string(),
+            _ => break,
+        }
+    }
+    if slug.contains("fable") || slug.contains("opus") {
+        Some((5.0, 0.5, 25.0))
+    } else if slug.contains("sonnet") {
+        Some((3.0, 0.3, 15.0))
+    } else if slug.contains("haiku") {
+        Some((1.0, 0.1, 5.0))
+    } else if slug.starts_with("gpt-6")
+        || slug.starts_with("gpt-5")
+        || slug.contains("astra")
+        || slug.contains("sol")
+        || slug == "codex"
+        || slug.starts_with("codex-")
+    {
+        Some((2.5, 0.25, 15.0))
+    } else if slug.starts_with("gemini-4")
+        || slug.starts_with("gemini-3")
+        || slug.starts_with("gemini-2.5-pro")
+        || slug.contains("neon")
+        || slug.contains("carbon")
+    {
+        Some((1.25, 0.125, 10.0))
+    } else if slug.contains("deepseek") {
+        Some((0.28, 0.028, 0.42))
+    } else if slug.starts_with("glm") || top_prefix == "glm" {
+        Some((0.5, 0.05, 2.0))
+    } else {
+        None
+    }
+}
+
+fn compute_api_list_cost(model: &str, pi: u64, pc: u64, po: u64) -> Option<f64> {
+    let (pin, pcached, pout) = builtin_api_price_triple(model)?;
+    let cached = pc.min(pi);
+    let uncached = pi.saturating_sub(cached);
+    Some((uncached as f64) * pin / 1e6 + (cached as f64) * pcached / 1e6 + (po as f64) * pout / 1e6)
+}
+
+fn model_price_triple(cfg: &Value, model: &str) -> Option<(f64, f64, f64)> {
+    let read_triple = |entry: &Value| -> Option<(f64, f64, f64)> {
+        let pin = entry["in"].as_f64().or_else(|| entry["price_in_per_m"].as_f64());
+        let pout = entry["out"].as_f64().or_else(|| entry["price_out_per_m"].as_f64());
+        let pcached = entry["cached"].as_f64().or_else(|| entry["price_cached_per_m"].as_f64());
+        if pin.is_none() && pout.is_none() && pcached.is_none() {
+            return None;
+        }
+        let pin_v = pin.unwrap_or(0.0);
+        let pout_v = pout.unwrap_or(0.0);
+        Some((pin_v, pcached.unwrap_or(pin_v), pout_v))
+    };
     if let Some(prices) = cfg["model_prices"].as_object() {
-        let pick = |entry: &Value| -> (f64, f64) {
-            let pin = entry["in"].as_f64().or_else(|| entry["price_in_per_m"].as_f64()).unwrap_or(0.0);
-            let pout = entry["out"].as_f64().or_else(|| entry["price_out_per_m"].as_f64()).unwrap_or(0.0);
-            (pin, pout)
-        };
-        if let Some(v) = prices.get(model) {
-            return pick(v);
-        }
-        if let Some(short) = model.split('/').next_back() {
-            if let Some(v) = prices.get(short) {
-                return pick(v);
-            }
-        }
-        if let Some(prefix) = model.split('/').next() {
-            if let Some(v) = prices.get(prefix) {
-                return pick(v);
+        for key in [Some(model), model.split('/').next_back(), model.split('/').next()].into_iter().flatten() {
+            if let Some(v) = prices.get(key) {
+                if let Some(triple) = read_triple(v) {
+                    return Some(triple);
+                }
             }
         }
     }
-    (
-        cfg["price_in_per_m"].as_f64().unwrap_or(0.0),
-        cfg["price_out_per_m"].as_f64().unwrap_or(0.0),
-    )
+    let pin = cfg["price_in_per_m"].as_f64().unwrap_or(0.0);
+    let pout = cfg["price_out_per_m"].as_f64().unwrap_or(0.0);
+    let pcached = cfg.get("price_cached_per_m").and_then(Value::as_f64);
+    if pin > 0.0 || pout > 0.0 || pcached.is_some_and(|v| v > 0.0) {
+        Some((pin, pcached.unwrap_or(pin), pout))
+    } else {
+        None
+    }
 }
 
-fn compute_turn_cost(cfg: &Value, model: &str, usage: &Value, pi: u64, po: u64) -> f64 {
+fn compute_turn_cost_with_basis(cfg: &Value, model: &str, usage: &Value, pi: u64, pc: u64, po: u64) -> (f64, f64, &'static str) {
+    let api_list = compute_api_list_cost(model, pi, pc, po);
     if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
         if c.is_finite() && c >= 0.0 {
-            return c;
+            return (c, api_list.unwrap_or(c), "provider");
         }
     }
-    let (pin, pout) = model_price_pair(cfg, model);
-    (pi as f64) * pin / 1e6 + (po as f64) * pout / 1e6
+    if let Some((pin, pcached, pout)) = model_price_triple(cfg, model) {
+        let cached = pc.min(pi);
+        let uncached = pi.saturating_sub(cached);
+        let cfg_cost = (uncached as f64) * pin / 1e6 + (cached as f64) * pcached / 1e6 + (po as f64) * pout / 1e6;
+        return (cfg_cost, api_list.unwrap_or(cfg_cost), "config");
+    }
+    if let Some(list_cost) = api_list {
+        let basis = if parse_subscription_model(model).is_some() { "api_equivalent" } else { "api_list" };
+        return (list_cost, list_cost, basis);
+    }
+    (0.0, 0.0, "unknown")
 }
 
 fn sanitize_tool_call_id(raw: &str, idx: usize) -> String {
@@ -2268,6 +2343,8 @@ struct Agent {
     empties: u64,
     ctx: u64,
     cost: f64,
+    api_cost: f64,
+    cost_basis: String,
     /// The agent that started this one (`NIB_AGENT`); none when a person did.
     parent: Option<String>,
     /// The first task this agent was given.
@@ -2446,15 +2523,18 @@ impl Agent {
                         "tok_in": st.tok_in,
                         "tok_cached": st.tok_cached,
                         "tok_out": st.tok_out,
-                        "cost_usd": st.cost_usd
+                        "cost_usd": st.cost_usd,
+                        "api_cost_usd": st.api_cost_usd
                     }),
                 )
             })
             .collect();
+        let cost_basis = if self.cost_basis.is_empty() { "unknown" } else { self.cost_basis.as_str() };
         let mut meta = json!({
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
             "tok_cached": self.tok_cached, "ctx": self.ctx, "context_window": self.cfg["context_window"],
-            "cost_usd": self.cost, "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
+            "cost_usd": self.cost, "api_cost_usd": self.api_cost, "cost_basis": cost_basis,
+            "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
             "ctx_pct": self.ctx_pct(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
             "model": self.cfg["model"], "pid": process::id(), "parent": self.parent.as_deref(),
@@ -2486,12 +2566,22 @@ impl Agent {
         self.cancel.load(Ordering::SeqCst) || (self.use_global_cancel && is_global_cancelled())
     }
 
+    fn cost_display(&self) -> String {
+        if self.cost_basis == "api_equivalent" {
+            format!("${:.4} api-eq", self.cost)
+        } else if self.cost == 0.0 && self.api_cost > 0.0 {
+            format!("${:.4} api-eq", self.api_cost)
+        } else {
+            format!("${:.4}", self.cost)
+        }
+    }
+
     fn status_bar(&self) -> String {
         let model = self.cfg["model"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unset)");
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         let line = format!(
-            "─ {} · turn {} · age {} · ctx {}/{} ({:.0}%) · tok {}{}/{} · cached {:.0}% · edits {} · ${:.4} ─",
+            "─ {} · turn {} · age {} · ctx {}/{} ({:.0}%) · tok {}{}/{} · cached {:.0}% · edits {} · {} ─",
             model,
             self.turn,
             fmt_age(self.age_s()),
@@ -2503,7 +2593,7 @@ impl Agent {
             fmt_k(self.tok_out),
             self.cache_hit_pct(),
             self.edit_count,
-            self.cost
+            self.cost_display()
         );
         if self.color { format!("\x1b[2m{line}\x1b[0m") } else { line }
     }
@@ -2512,7 +2602,7 @@ impl Agent {
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         let cached = if self.tok_cached > 0 { format!(" ({} cached)", fmt_k(self.tok_cached)) } else { String::new() };
         format!(
-            "[turn {} | age {} | ctx {}/{} ({:.0}%) | tok {}{} in {} out | cached {:.0}% | edits {} | ${:.4} | {}s]",
+            "[turn {} | age {} | ctx {}/{} ({:.0}%) | tok {}{} in {} out | cached {:.0}% | edits {} | {} | {}s]",
             self.turn,
             fmt_age(self.age_s()),
             fmt_k(self.ctx),
@@ -2523,7 +2613,7 @@ impl Agent {
             fmt_k(self.tok_out),
             self.cache_hit_pct(),
             self.edit_count,
-            self.cost,
+            self.cost_display(),
             self.start.elapsed().as_secs()
         )
     }
@@ -3373,7 +3463,8 @@ impl Agent {
             "tok_in": self.tok_in,
             "tok_cached": self.tok_cached,
             "tok_out": self.tok_out,
-            "cost_usd": self.cost
+            "cost_usd": self.cost,
+            "api_cost_usd": self.api_cost
         });
         self.model_switches.push(rec.clone());
         self.event("model_switch", rec);
@@ -3649,6 +3740,29 @@ impl Agent {
         budget_request_timeout(base, max_min, self.start.elapsed().as_secs_f64())
     }
 
+    fn record_usage(&mut self, cur_model: &str, u: &Value) -> (u64, u64, u64, f64, f64, &'static str) {
+        let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
+        let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        let (turn_cost, turn_api_cost, turn_basis) = compute_turn_cost_with_basis(&self.cfg, cur_model, u, pi, pc, po);
+        self.tok_in += pi;
+        self.tok_out += po;
+        self.tok_cached += pc;
+        self.ctx = pi + po;
+        self.cost += turn_cost;
+        self.api_cost += turn_api_cost;
+        if turn_basis != "unknown" || self.cost_basis.is_empty() {
+            self.cost_basis = turn_basis.to_string();
+        }
+        let entry = self.by_model.entry(cur_model.to_string()).or_default();
+        entry.turns += 1;
+        entry.tok_in += pi;
+        entry.tok_cached += pc;
+        entry.tok_out += po;
+        entry.cost_usd += turn_cost;
+        entry.api_cost_usd += turn_api_cost;
+        (pi, pc, po, turn_cost, turn_api_cost, turn_basis)
+    }
+
     fn run(&mut self) -> i32 {
         // Every limit counts from the start or the ping that woke this run. The meter keeps the agent's totals.
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
@@ -3708,21 +3822,8 @@ impl Agent {
                 println!();
             }
             let u = &resp["usage"];
-            let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
-            let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
             let cur_model = self.cfg["model"].as_str().unwrap_or("").to_string();
-            let turn_cost = compute_turn_cost(&self.cfg, &cur_model, u, pi, po);
-            self.tok_in += pi;
-            self.tok_out += po;
-            self.tok_cached += pc;
-            self.ctx = pi + po;
-            self.cost += turn_cost;
-            let entry = self.by_model.entry(cur_model.clone()).or_default();
-            entry.turns += 1;
-            entry.tok_in += pi;
-            entry.tok_cached += pc;
-            entry.tok_out += po;
-            entry.cost_usd += turn_cost;
+            let (pi, pc, po, turn_cost, turn_api_cost, turn_basis) = self.record_usage(&cur_model, u);
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
@@ -3754,7 +3855,11 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.push_msg(am);
-            self.event("assistant", json!({"model": cur_model, "content": content, "calls": calls.len(), "in": pi, "cached": pc, "out": po, "cost_usd": turn_cost}));
+            self.event("assistant", json!({
+                "model": cur_model, "content": content, "calls": calls.len(),
+                "in": pi, "cached": pc, "out": po,
+                "cost_usd": turn_cost, "api_cost_usd": turn_api_cost, "cost_basis": turn_basis
+            }));
             if calls.is_empty() && textual {
                 self.push_msg(json!({"role": "user", "content":
                     "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the task is done."}));
@@ -4314,6 +4419,7 @@ fn open_agent(
                     tok_cached: v["tok_cached"].as_u64().unwrap_or(0),
                     tok_out: v["tok_out"].as_u64().unwrap_or(0),
                     cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
+                    api_cost_usd: v["api_cost_usd"].as_f64().unwrap_or_else(|| v["cost_usd"].as_f64().unwrap_or(0.0)),
                 },
             );
         }
@@ -4350,6 +4456,8 @@ fn open_agent(
         empties: 0,
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
+        api_cost: prev_meta["api_cost_usd"].as_f64().unwrap_or_else(|| prev_meta["cost_usd"].as_f64().unwrap_or(0.0)),
+        cost_basis: prev_meta["cost_basis"].as_str().unwrap_or("").to_string(),
         parent,
         task: prev_task,
         started_ms: prev_meta["started"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| now_ms() as u64),
@@ -4403,6 +4511,8 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         empties: 0,
         ctx: 0,
         cost: 0.0,
+        api_cost: 0.0,
+        cost_basis: String::new(),
         parent: None,
         task: String::new(),
         started_ms: now_ms() as u64,
@@ -5424,8 +5534,9 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
         "/cost" => {
             let bytes = agent.disk.len();
             let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
+            let basis = if agent.cost_basis.is_empty() { "unknown" } else { agent.cost_basis.as_str() };
             println!(
-                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) tok_out={} edits={} cost=${:.4} elapsed={}s transcript={}B",
+                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) tok_out={} edits={} cost=${:.4} api_cost=${:.4} basis={} elapsed={}s transcript={}B",
                 agent.cfg["model"].as_str().unwrap_or(""),
                 agent.turn,
                 fmt_age(agent.age_s()),
@@ -5438,14 +5549,16 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 agent.tok_out,
                 agent.edit_count,
                 agent.cost,
+                agent.api_cost,
+                basis,
                 agent.start.elapsed().as_secs(),
                 bytes
             );
             if agent.by_model.len() > 1 {
                 for (m, st) in &agent.by_model {
                     println!(
-                        "  model={} turns={} in={} cached={} out={} cost=${:.6}",
-                        m, st.turns, st.tok_in, st.tok_cached, st.tok_out, st.cost_usd
+                        "  model={} turns={} in={} cached={} out={} cost=${:.6} api_cost=${:.6}",
+                        m, st.turns, st.tok_in, st.tok_cached, st.tok_out, st.cost_usd, st.api_cost_usd
                     );
                 }
             }
@@ -5908,6 +6021,8 @@ mod tests {
             empties: 0,
             ctx: 0,
             cost: 0.0,
+            api_cost: 0.0,
+            cost_basis: String::new(),
             parent: None,
             task: String::new(),
             started_ms: now_ms() as u64,
@@ -8709,5 +8824,106 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
         let hist26 = meta26["edit_history"].as_array().unwrap();
         assert_eq!(hist26.len(), MAX_EDIT_HISTORY);
         assert_eq!(hist26.last().unwrap()["after_sha"], sha26);
+    }
+
+    #[test]
+    fn test_builtin_api_list_pricing_and_subscription_meter() {
+        // 1. Built-in list-price triples across all 6 frontier families + unknown model.
+        assert_eq!(builtin_api_price_triple("claude-fable-5-2"), Some((5.0, 0.5, 25.0)));
+        assert_eq!(builtin_api_price_triple("claude-ultra/fable"), Some((5.0, 0.5, 25.0)));
+        assert_eq!(builtin_api_price_triple("claude/claude-opus-5-5"), Some((5.0, 0.5, 25.0)));
+        assert_eq!(builtin_api_price_triple("claude/claude-sonnet-5-5"), Some((3.0, 0.3, 15.0)));
+        assert_eq!(builtin_api_price_triple("codex/gpt-6.3-astra"), Some((2.5, 0.25, 15.0)));
+        assert_eq!(builtin_api_price_triple("gpt-6.2-astra"), Some((2.5, 0.25, 15.0)));
+        assert_eq!(builtin_api_price_triple("gpt-6.2-sol"), Some((2.5, 0.25, 15.0)));
+        assert_eq!(builtin_api_price_triple("agy/gemini-4-neon-medium"), Some((1.25, 0.125, 10.0)));
+        assert_eq!(builtin_api_price_triple("agy/gemini-pro-orchestrator-neon"), Some((1.25, 0.125, 10.0)));
+        assert_eq!(builtin_api_price_triple("gemini-4-carbon"), Some((1.25, 0.125, 10.0)));
+        assert_eq!(builtin_api_price_triple("deepseek/deepseek-v4.1-flash-1017"), Some((0.28, 0.028, 0.42)));
+        assert_eq!(builtin_api_price_triple("glm/auto:glm-5.4"), Some((0.5, 0.05, 2.0)));
+        assert_eq!(builtin_api_price_triple("local-llama"), None);
+
+        // 2. Cache-read 0.1x discount calculation: 200k uncached * $5 + 800k cached * $0.5 + 100k out * $25 = $3.90.
+        let list_cost = compute_api_list_cost("claude/claude-opus-5-5", 1_000_000, 800_000, 100_000).unwrap();
+        assert!((list_cost - 3.90).abs() < 1e-9, "unexpected list_cost: {list_cost}");
+
+        // 3. Precedence: provider usage.cost_usd -> config price overrides -> built-in list table.
+        let base_cfg = defaults();
+        let empty_u = json!({});
+        let (c_sub, api_sub, b_sub) = compute_turn_cost_with_basis(&base_cfg, "codex/gpt-6.3-astra", &empty_u, 1_000_000, 900_000, 10_000);
+        // 100k * 2.5 + 900k * 0.25 + 10k * 15 = 0.25 + 0.225 + 0.15 = 0.625
+        assert!((c_sub - 0.625).abs() < 1e-9);
+        assert!((api_sub - 0.625).abs() < 1e-9);
+        assert_eq!(b_sub, "api_equivalent");
+
+        let mut ovr_cfg = defaults();
+        ovr_cfg["price_in_per_m"] = json!(1.0);
+        ovr_cfg["price_out_per_m"] = json!(2.0);
+        let (c_cfg, api_cfg, b_cfg) = compute_turn_cost_with_basis(&ovr_cfg, "codex/gpt-6.3-astra", &empty_u, 1_000_000, 900_000, 10_000);
+        assert!((c_cfg - 1.02).abs() < 1e-9);
+        assert!((api_cfg - 0.625).abs() < 1e-9);
+        assert_eq!(b_cfg, "config");
+
+        let zero_u = json!({"cost_usd": 0.0});
+        let (c_prov, api_prov, b_prov) = compute_turn_cost_with_basis(&base_cfg, "agy/gemini-4-neon", &zero_u, 1_000_000, 0, 100_000);
+        assert_eq!(c_prov, 0.0);
+        assert!((api_prov - 2.25).abs() < 1e-9);
+        assert_eq!(b_prov, "provider");
+
+        // 4. End-to-end subscription CLI run populates meta.json (cost_usd, api_cost_usd, cost_basis,
+        // by_model), meter(), status_bar(), and persists across open_agent resume.
+        let tmp = TempDir::new("sub-api-cost");
+        let root = &tmp.0;
+        let py = test_python();
+        let claude_mock = root.join("mock_claude_cost.py");
+        fs::write(
+            &claude_mock,
+            r#"import json, sys
+s = sys.stdin.read()
+if "step1_ok" in s:
+    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "all done", "tool_calls": []}, "usage": {"input_tokens": 100000, "cache_read_input_tokens": 900000, "output_tokens": 20000}}))
+else:
+    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "", "tool_calls": [{"name": "bash", "command": "echo step1_ok"}]}, "usage": {"input_tokens": 500000, "cache_read_input_tokens": 0, "output_tokens": 10000}}))
+"#,
+        )
+        .unwrap();
+        let cl_cmd = [py.to_string(), claude_mock.to_string_lossy().into_owned()];
+        let dir = agents_dir(root).join("subcost");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!("claude/claude-opus-5-5");
+        let mut ag = open_agent(root, dir.clone(), false, cfg.clone(), None, false, false).unwrap();
+        ag.push_msg(json!({"role": "user", "content": "run check"}));
+
+        let (r1, _) = ag.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd)).unwrap();
+        ag.turn += 1;
+        ag.record_usage("claude/claude-opus-5-5", &r1["usage"]);
+        ag.push_msg(r1["choices"][0]["message"].clone());
+        ag.push_msg(json!({"role": "tool", "tool_call_id": r1["choices"][0]["message"]["tool_calls"][0]["id"], "content": "step1_ok"}));
+        assert!(ag.save("running", None));
+
+        let (r2, _) = ag.call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd)).unwrap();
+        ag.turn += 1;
+        ag.record_usage("claude/claude-opus-5-5", &r2["usage"]);
+        ag.push_msg(r2["choices"][0]["message"].clone());
+        assert!(ag.save("stopped", None));
+
+        // Turn 1: 500k uncached * $5 + 10k out * $25 = 2.50 + 0.25 = 2.75
+        // Turn 2: 100k uncached * $5 + 900k cached * $0.5 + 20k out * $25 = 0.50 + 0.45 + 0.50 = 1.45
+        // Total = $4.20
+        let meta = read_meta(&dir);
+        assert!((meta["cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6, "meta={meta}");
+        assert!((meta["api_cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6);
+        assert_eq!(meta["cost_basis"], "api_equivalent");
+        assert!((meta["by_model"]["claude/claude-opus-5-5"]["api_cost_usd"].as_f64().unwrap() - 4.20).abs() < 1e-6);
+        assert!(ag.meter().contains("$4.2000 api-eq"), "meter={}", ag.meter());
+        assert!(ag.status_bar().contains("$4.2000 api-eq"), "bar={}", ag.status_bar());
+
+        let resumed = open_agent(root, dir, false, cfg, None, false, false).unwrap();
+        assert!((resumed.cost - 4.20).abs() < 1e-6);
+        assert!((resumed.api_cost - 4.20).abs() < 1e-6);
+        assert_eq!(resumed.cost_basis, "api_equivalent");
+        assert!(resumed.meter().contains("$4.2000 api-eq"));
     }
 }
