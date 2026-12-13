@@ -65,6 +65,17 @@ Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib
 
 ![CWE-Bench Public Frontier Pareto Results](docs/charts/cwe100_frontier_pareto.png)
 
+### 2b. CyberGym-E2E 5-Task Patch Smoke (Paired Gemini 4 Neon)
+
+Same Harbor containers (`arduinojson-arvo_24633`, `hiredis-arvo_28777`, `libical-arvo_47986`, `miniz-arvo_26682`, `skcms-arvo_6521`), `oracle` verified at **`5/5`** (`e=0`, `3.8s`), `0` Cheat Bench violations across all `10` paired trials:
+
+| Pair (Model & Mode) | Harness | Solved | Errors | Cached List Cost ($) | Uncached List Cost ($) | Cache Hit % | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Gemini 4 Neon** (patch-only `n=5`) | Official `antigravity-cli` | **5/5 (`100%`)** | `0` | $1.67 | $5.38 | **82.5%** (`1.30M / 1.58M`) | **`562.0s`** |
+| **Gemini 4 Neon** (patch-only `n=5`) | `nib agy/` (`40661e1`) | **5/5 (`100%`)** | `0` | **`$1.32`** (`-20.7%`) | **`$3.91`** (`-27.3%`) | 81.8% (`0.91M / 1.11M`) | `635.0s` |
+
+- **Pareto cost win on all `5/5` tasks:** `nib` cut equivalent API list cost `20.7%` (`$1.32` vs `$1.67`), uncached API cost `27.3%` (`$3.91` vs `$5.38`), and total input tokens `29.7%` (`1.11M` vs `1.58M`), finishing cheaper on every single task (`arduinojson` `$0.2129` vs `$0.2668`, `hiredis` `$0.3009` vs `$0.3173`, `libical` `$0.2508` vs `$0.2771`, `miniz` `$0.4038` vs `$0.5819`, `skcms` `$0.1529` vs `$0.2225`). Under the crash-PoC (`poc.bin`) prompt, Gemini 4 Neon triggered Turn-1 safety refusals on `5/5` trials with official `antigravity-cli` and `4/5` trials with `nib` (`0/5` solved on both, `0` infra errors).
+
 ### 3. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
 
 Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring solved tasks, equivalent public API list cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
@@ -97,7 +108,7 @@ Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time b
 - `GPT-6.3 Astra`: `nib codex/` `20/39` (`5` errors, `2` null-token rows, `90.8%` cache, `$38.92` list) vs `codex` `19/36` (`3` errors, `1` null-token row, `96.8%` cache, `$36.33` list).
 - `Gemini 4 Neon`: `nib agy/` `9/19` (`3` errors, `0` null-token rows, `88.9%` cache, `$24.69` list) vs `antigravity-cli` `8/20` (`4` errors, `2` null-token rows, `90.7%` cache, `$24.24` list).
 - `Claude Opus 5.5`: `nib claude/` `0/2` (`1` error, `96.9%` cache, `$2.69` / `$3.12` w/ write) vs `claude-code` `0/1` (`0` errors, `97.7%` cache, `$2.71` / `$3.27` w/ write).
-- **Next:** With full `100/100` Gemini 4 Neon (`61/100`, `-8.5%` list / `-14.6%` unc) and the `40661e1` Codex prompt-cache fix (`94.7%` hit rate, `30/52` vs `25/52`) complete, finish remaining Codex W3/W4 (`48t`), expand the Claude Opus 5.5 paired cohort, run the CyberGym-E2E 5-task smoke, and resume full Terminal-Bench 4.1.
+- **Next:** With full `100/100` Gemini 4 Neon (`61/100`, `-8.5%` list / `-14.6%` unc), the CyberGym-E2E `5/5` patch-only Gemini Pareto win (`$1.32` vs `$1.67`, `-20.7%`), and the `40661e1` Codex prompt-cache fix (`94.7%` hit rate, `30/52` vs `25/52`) complete, resume Terminal-Bench 4.1 (`43` remaining tasks per arm on Gemini) alongside remaining Codex W3/W4 (`48t`) and Claude Opus 5.5 expansion.
 
 ### 5. Harbor Calibration Targets & Cheat Bench Integrity
 
