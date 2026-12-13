@@ -23,6 +23,8 @@ use std::{
     process, thread,
 };
 
+mod mcp;
+
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static INTERACTIVE_CTRL_C: AtomicBool = AtomicBool::new(false);
 
@@ -1148,7 +1150,14 @@ fn repair_pairs(msgs: &mut Vec<Value>) {
 }
 
 /// Translate OpenAI-style conversation history into an Anthropic Messages API payload.
-fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_cache: bool, no_tools: bool) -> Value {
+fn openai_to_anthropic_req_with_mcp(
+    model: &str,
+    max_tokens: u64,
+    msgs: &[Value],
+    prompt_cache: bool,
+    no_tools: bool,
+    extra_tools: &[mcp::McpToolSpec],
+) -> Value {
     let mut systems = vec![];
     let mut converted = vec![];
     for m in msgs {
@@ -1231,28 +1240,43 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
         "messages": converted
     });
     if !no_tools {
-        let tool = json!({
-            "name": "bash",
-            "description": "Run a bash command. Returns stdout and stderr.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
-                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+        let mut tools = vec![
+            json!({
+                "name": "bash",
+                "description": "Run a bash command. Returns stdout and stderr.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
+                        "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                    },
+                    "required": ["command"]
+                }
+            }),
+            json!({
+                "name": "view_image",
+                "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+            }),
+        ];
+        for m in extra_tools {
+            tools.push(json!({
+                "name": m.exposed_name,
+                "description": if m.description.is_empty() {
+                    format!("MCP tool {} from server {}", m.tool_name, m.server)
+                } else {
+                    m.description.clone()
                 },
-                "required": ["command"]
-            }
-        });
-        let mut img_tool = json!({
-            "name": "view_image",
-            "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
-            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
-        });
-        if prompt_cache {
-            img_tool["cache_control"] = json!({"type": "ephemeral"});
+                "input_schema": m.input_schema
+            }));
         }
-        body["tools"] = json!([tool, img_tool]);
+        if prompt_cache {
+            if let Some(last_tool) = tools.last_mut() {
+                last_tool["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
+        body["tools"] = Value::Array(tools);
     }
     if !systems.is_empty() {
         let joined = systems.join("\n\n");
@@ -1263,6 +1287,11 @@ fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_
         };
     }
     body
+}
+
+#[cfg(test)]
+fn openai_to_anthropic_req(model: &str, max_tokens: u64, msgs: &[Value], prompt_cache: bool, no_tools: bool) -> Value {
+    openai_to_anthropic_req_with_mcp(model, max_tokens, msgs, prompt_cache, no_tools, &[])
 }
 
 /// Normalize an Anthropic Messages API response into the OpenAI chat completion shape used internally.
@@ -2061,6 +2090,7 @@ struct Agent {
     repeats: u64,
     acp_sink: Option<AcpSink>,
     work_dir: Option<PathBuf>,
+    mcp: mcp::McpManager,
 }
 
 impl Agent {
@@ -2397,6 +2427,10 @@ impl Agent {
             if !sb.is_empty() {
                 parts.push(sb);
             }
+            if !self.mcp.tools().is_empty() {
+                let names: Vec<&str> = self.mcp.tools().iter().map(|t| t.exposed_name.as_str()).collect();
+                parts.push(format!("MCP tools available: {}", names.join(", ")));
+            }
         }
         // With a custom shell the commands run somewhere else, so the host path would mislead.
         let who = if self.cfg["shell"].as_array().is_none_or(|a| a.is_empty()) {
@@ -2464,21 +2498,26 @@ impl Agent {
             "max_tokens": self.cfg["max_output_tokens"]
         });
         if self.cfg["no_tools"].as_bool() != Some(true) {
-            body["tools"] = json!([{"type": "function", "function": {
-                "name": "bash",
-                "description": "Run a bash command. Returns stdout and stderr.",
-                "parameters": {"type": "object", "properties": {
-                    "command": {"type": "string"},
-                    "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
-                    "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
-                }, "required": ["command"]}
-            }}, {"type": "function", "function": {
-                "name": "view_image",
-                "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
-                "parameters": {"type": "object", "properties": {
-                    "path": {"type": "string"}
-                }, "required": ["path"]}
-            }}]);
+            let mut tools = vec![
+                json!({"type": "function", "function": {
+                    "name": "bash",
+                    "description": "Run a bash command. Returns stdout and stderr.",
+                    "parameters": {"type": "object", "properties": {
+                        "command": {"type": "string"},
+                        "timeout_s": {"type": "integer", "description": "seconds before the command is killed (default 120; raise for builds, installs, or long runs)"},
+                        "background": {"type": "boolean", "description": "return at once; output goes to a log file"}
+                    }, "required": ["command"]}
+                }}),
+                json!({"type": "function", "function": {
+                    "name": "view_image",
+                    "description": "Look at an image file (png, jpg, gif, webp) so you can read it yourself. The path is resolved in the same shell as bash. Prefer this over OCR.",
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string"}
+                    }, "required": ["path"]}
+                }}),
+            ];
+            tools.extend(self.mcp.openai_tools());
+            body["tools"] = Value::Array(tools);
         }
         if let Some(eff) = self.cfg["reasoning_effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             body["reasoning_effort"] = json!(eff);
@@ -2988,7 +3027,7 @@ impl Agent {
                 let cache = self.cfg["prompt_cache"].as_bool().unwrap_or(true);
                 let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
                 let msgs = self.request_messages();
-                openai_to_anthropic_req(model, max_tok, &msgs, cache, no_tools)
+                openai_to_anthropic_req_with_mcp(model, max_tok, &msgs, cache, no_tools, self.mcp.tools())
             } else {
                 self.openai_req_body()
             };
@@ -3305,7 +3344,8 @@ impl Agent {
                     v => v.clone(),
                 };
                 let t0 = Instant::now();
-                let mut out = if f["name"].as_str() == Some("view_image") {
+                let tool_name = f["name"].as_str().unwrap_or("");
+                let mut out = if tool_name == "view_image" {
                     match self.load_image(&args) {
                         Ok((mime, b64, note)) => {
                             pending_images.push((mime, b64));
@@ -3313,37 +3353,77 @@ impl Agent {
                         }
                         Err(e) => e,
                     }
-                } else if f["name"].as_str() != Some("bash") {
-                    format!("error: unknown tool {}; tools are bash and view_image", f["name"])
-                } else if args.is_null() {
-                    "error: arguments were not valid JSON".to_string()
-                } else {
-                    let cmd_preview = args["command"].as_str().unwrap_or("").to_string();
-                    if self.acp_sink.is_some() {
-                        self.emit_acp(json!({
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": call_id,
-                            "title": format!("bash: {}", truncate(&cmd_preview, 80)),
-                            "kind": "execute",
-                            "status": "in_progress",
-                            "rawInput": {"command": cmd_preview}
-                        }));
-                    } else if !self.quiet && !self.interactive {
-                        eprintln!("$ {}", truncate(&cmd_preview, 300));
-                    }
-                    let mut o = self.bash(&args);
-                    // a model stuck on one command gets told so; the same input will not give a new result
-                    let cmd = args["command"].as_str().unwrap_or("").to_string();
-                    if cmd == self.last_cmd {
-                        self.repeats += 1;
-                        if self.repeats >= 3 {
-                            o.push_str(&format!("\n[nib] this exact command has now run {} times in a row. Repeating it will not change the result; run a different command.", self.repeats + 1));
-                        }
+                } else if tool_name == "bash" {
+                    if args.is_null() {
+                        "error: arguments were not valid JSON".to_string()
                     } else {
-                        self.last_cmd = cmd;
-                        self.repeats = 0;
+                        let cmd_preview = args["command"].as_str().unwrap_or("").to_string();
+                        if self.acp_sink.is_some() {
+                            self.emit_acp(json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": call_id,
+                                "title": format!("bash: {}", truncate(&cmd_preview, 80)),
+                                "kind": "execute",
+                                "status": "in_progress",
+                                "rawInput": {"command": cmd_preview}
+                            }));
+                        } else if !self.quiet && !self.interactive {
+                            eprintln!("$ {}", truncate(&cmd_preview, 300));
+                        }
+                        let mut o = self.bash(&args);
+                        // a model stuck on one command gets told so; the same input will not give a new result
+                        let cmd = args["command"].as_str().unwrap_or("").to_string();
+                        if cmd == self.last_cmd {
+                            self.repeats += 1;
+                            if self.repeats >= 3 {
+                                o.push_str(&format!("\n[nib] this exact command has now run {} times in a row. Repeating it will not change the result; run a different command.", self.repeats + 1));
+                            }
+                        } else {
+                            self.last_cmd = cmd;
+                            self.repeats = 0;
+                        }
+                        o
                     }
-                    o
+                } else if self.mcp.has_tool(tool_name) {
+                    let mcp_args = match &f["arguments"] {
+                        Value::String(s) if s.trim().is_empty() => json!({}),
+                        _ => args.clone(),
+                    };
+                    if mcp_args.is_null() {
+                        "error: arguments were not valid JSON".to_string()
+                    } else {
+                        let raw_preview = mcp_args.to_string();
+                        if self.acp_sink.is_some() {
+                            self.emit_acp(json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": call_id,
+                                "title": format!("{tool_name}: {}", truncate(&raw_preview, 80)),
+                                "kind": "execute",
+                                "status": "in_progress",
+                                "rawInput": mcp_args
+                            }));
+                        } else if !self.quiet && !self.interactive {
+                            eprintln!("$ {tool_name} {}", truncate(&raw_preview, 200));
+                        }
+                        let timeout = Duration::from_secs(self.cfg["timeout_s"].as_u64().unwrap_or(120).max(1));
+                        let raw_out = match self.mcp.call_tool(tool_name, &mcp_args, timeout) {
+                            Ok(s) => s,
+                            Err(e) => format!("error: {e}"),
+                        };
+                        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(20000) as usize;
+                        if raw_out.len() > max {
+                            self.bg += 1;
+                            let out_path = self.dir.join("out").join(format!("{}-{}.log", self.turn, self.bg));
+                            let _ = fs::write(&out_path, raw_out.as_bytes());
+                            let mut truncated = truncate(&raw_out, max);
+                            truncated.push_str(&format!("\n[full output: {}]", out_path.display()));
+                            truncated
+                        } else {
+                            raw_out
+                        }
+                    }
+                } else {
+                    format!("error: unknown tool {}; tools are bash and view_image (plus configured MCP tools)", f["name"])
                 };
                 if self.acp_sink.is_some() {
                     let status = if out.contains("[exit ") || out.starts_with("error:") { "failed" } else { "completed" };
@@ -3355,7 +3435,11 @@ impl Agent {
                         "rawOutput": {"output": out}
                     }));
                 }
-                self.event("tool", json!({"command": args["command"], "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
+                if tool_name == "bash" {
+                    self.event("tool", json!({"command": args["command"], "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
+                } else {
+                    self.event("tool", json!({"tool": tool_name, "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
+                }
                 if i + 1 == n {
                     out.push('\n');
                     out.push_str(&self.meter());
@@ -3767,6 +3851,12 @@ fn open_agent(
     let model_switches = prev_meta["model_switches"].as_array().cloned().unwrap_or_default();
     let color = interactive && ((io::stdout().is_terminal() && env::var("NO_COLOR").is_err()) || env::var("NIB_COLOR").is_ok_and(|v| v == "1"));
     let quiet = !interactive && env::var("NIB_QUIET").is_ok();
+    let mcp = if cfg["no_tools"].as_bool() == Some(true) || cfg["mcp"].as_str() == Some("off") {
+        mcp::McpManager::default()
+    } else {
+        let timeout = Duration::from_secs(cfg["request_timeout_s"].as_u64().unwrap_or(60).clamp(1, 60));
+        mcp::McpManager::from_env(root, home_dir().as_deref(), timeout)
+    };
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
@@ -3803,6 +3893,7 @@ fn open_agent(
         repeats: 0,
         acp_sink: None,
         work_dir: None,
+        mcp,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
     let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
@@ -3852,6 +3943,7 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
         repeats: 0,
         acp_sink: None,
         work_dir: None,
+        mcp: mcp::McpManager::default(),
     }
 }
 
@@ -5340,6 +5432,7 @@ mod tests {
             repeats: 0,
             acp_sink: None,
             work_dir: None,
+            mcp: mcp::McpManager::default(),
         }
     }
 
@@ -7555,5 +7648,243 @@ print(json.dumps({{"result": "429 recovered ok", "usage": {{"input_tokens": 10, 
         assert_eq!(read_meta(&wdir)["reason"], "invalid_transcript");
         assert!(wdir.join("transcript.nib.jsonl").is_file());
         assert_eq!(fs::read_to_string(wdir.join(TRANSCRIPT)).unwrap(), "{bad json line\n");
+    }
+
+    #[test]
+    fn test_mcp_stdio_mock_server_end_to_end() {
+        let tmp = TempDir::new("mcp-stdio-e2e");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let py = test_python();
+        let pid_file = root.join("mcp.pid");
+        let srv = root.join("mock_mcp_stdio.py");
+        fs::write(
+            &srv,
+            r#"import json, os, sys
+from pathlib import Path
+Path(os.environ["MCP_PID_FILE"]).write_text(str(os.getpid()))
+tag = os.environ.get("MCP_TAG", "")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method", "")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "py-srv", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "echo_upper", "description": "Uppercase text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}}
+    elif method == "tools/call":
+        args = req.get("params", {}).get("arguments", {})
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"{tag}:{args.get('text', '').upper()}"}]}}
+    elif rid is not None:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "py_srv": {
+                        "command": py,
+                        "args": [srv.to_string_lossy()],
+                        "env": {
+                            "MCP_PID_FILE": pid_file.to_string_lossy(),
+                            "MCP_TAG": "${NIB_TEST_UNSET_TAG:-MCP}"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "mc1", "type": "function", "function": {"name": "mcp__py_srv__echo_upper", "arguments": "{\"text\":\"hello\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "MCP_STDIO_DONE"}}],
+                "usage": {"prompt_tokens": 22, "completion_tokens": 4}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut ag = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        ag.push_msg(json!({"role": "user", "content": "call mcp stdio"}));
+        assert_eq!(ag.run(), 0);
+        handle.join().unwrap();
+
+        let (_u0, b0, _h0) = req_rx.recv().unwrap();
+        let (_u1, b1, _h1) = req_rx.recv().unwrap();
+        let tool_names: Vec<&str> = b0["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"mcp__py_srv__echo_upper"));
+        assert!(b1["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("MCP:HELLO")
+        }));
+
+        let child_pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(alive(child_pid));
+        drop(ag);
+        assert!(!alive(child_pid));
+    }
+
+    #[test]
+    fn test_mcp_http_mock_server_end_to_end() {
+        let tmp = TempDir::new("mcp-http-e2e");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_handle = thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = mcp_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut hdrs = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    hdrs.push_str(&line);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).unwrap();
+                let req: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let low_hdrs = hdrs.to_ascii_lowercase();
+                assert!(low_hdrs.contains("authorization: bearer test_secret_tok"));
+                if idx > 0 {
+                    assert!(low_hdrs.contains("mcp-session-id: sess-42"));
+                }
+                let rid = req.get("id").cloned();
+                match req["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "http-srv", "version": "1.0"}}
+                        }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(), body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    "notifications/initialized" => {
+                        stream.write_all(b"HTTP/1.1 202 Accepted\r\nMcp-Session-Id: sess-42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    "tools/list" => {
+                        let body = json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"tools": [{"name": "lookup", "description": "Lookup key", "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}]}
+                        }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(), body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    "tools/call" => {
+                        assert_eq!(req["params"]["name"], "lookup");
+                        assert_eq!(req["params"]["arguments"]["key"], "alpha");
+                        let sse = format!(
+                            "event: message\ndata: {}\n\n",
+                            json!({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "VAL=42"}]}})
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(), sse
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    other => panic!("unexpected MCP HTTP method: {other}"),
+                }
+            }
+        });
+
+        fs::write(
+            root.join(".agents/mcp-settings.json"),
+            json!({
+                "mcpServers": {
+                    "http_srv": {
+                        "type": "http",
+                        "url": format!("http://{mcp_addr}/mcp"),
+                        "headers": {"Authorization": "Bearer ${NIB_TEST_UNSET_HTTP:-test_secret_tok}"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"id": "mh1", "type": "function", "function": {"name": "mcp__http_srv__lookup", "arguments": "{\"key\":\"alpha\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "MCP_HTTP_DONE"}}],
+                "usage": {"prompt_tokens": 22, "completion_tokens": 4}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut ag = open_agent(root, dir, false, cfg, None, false, false).unwrap();
+        ag.push_msg(json!({"role": "user", "content": "call mcp http"}));
+
+        let ant_req = openai_to_anthropic_req_with_mcp("claude-sonnet-5-5", 1024, &ag.request_messages(), true, false, ag.mcp.tools());
+        assert_eq!(ant_req["tools"][2]["name"], "mcp__http_srv__lookup");
+        assert!(ant_req["tools"][1].get("cache_control").is_none());
+        assert_eq!(ant_req["tools"][2]["cache_control"], json!({"type": "ephemeral"}));
+
+        assert_eq!(ag.run(), 0);
+        mcp_handle.join().unwrap();
+        handle.join().unwrap();
+
+        let _r0 = req_rx.recv().unwrap();
+        let r1 = req_rx.recv().unwrap();
+        assert!(r1.1["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("VAL=42")
+        }));
     }
 }
