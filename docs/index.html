@@ -434,6 +434,7 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
           <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
+          <tr><td><strong>Crons</strong></td><td>A script runs every few minutes (via <code>cron</code>, a timer, or a background loop) and calls <code>nib -n &lt;name&gt; "tick"</code> to ping the agent.</td><td>ping, bash</td></tr>
           <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
         </tbody>
       </table>
@@ -595,6 +596,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "- **Goal**: keep the goal prioritized in your own transcript, for example as the first user message.",
         "- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder. Nothing in it is injected for you.",
         "- **Idle is stopped**: exit when your turn is done. A ping wakes you.",
+        "- **Crons**: run a script or timer every few minutes that calls `nib -n <name> \"tick\"` to ping the agent.",
         "- **Compaction**: when the context nears its limit, take the lock and edit your own transcript.",
       ].join("\n"),
     };
