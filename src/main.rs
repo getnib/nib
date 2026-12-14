@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
@@ -308,6 +308,214 @@ struct SubCliParsed {
     resp: Value,
     session_id: Option<String>,
     raw_usage: Value,
+}
+
+fn is_cli_auth_error(low: &str) -> bool {
+    low.contains("not logged in")
+        || low.contains("please login")
+        || low.contains("log in")
+        || low.contains("authentication required")
+        || low.contains("not authenticated")
+        || low.contains("unauthorized")
+        || low.contains("401")
+}
+
+enum PersistentTurnErr {
+    Interrupted,
+    TimedOut(u64),
+    Broken(String),
+    Exited {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+/// Long-lived `agy --input-format stream-json --output-format stream-json` worker
+/// kept alive across turns to avoid per-turn CLI startup overhead.
+struct PersistentAgyProc {
+    key: String,
+    child: process::Child,
+    stdin: Option<process::ChildStdin>,
+    stdout_rx: mpsc::Receiver<Option<String>>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+}
+
+impl PersistentAgyProc {
+    fn spawn(cmd: &mut Command, key: String) -> Result<Self, String> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
+            let not_found = e.kind() == io::ErrorKind::NotFound;
+            format!("spawn_err:{not_found}:{e}")
+        })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or_else(|| "spawn_err:false:missing stdout pipe".to_string())?;
+        let stderr = child.stderr.take().ok_or_else(|| "spawn_err:false:missing stderr pipe".to_string())?;
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                }
+            }
+        });
+        let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = stderr_tail.clone();
+        thread::spawn(move || {
+            let mut r = stderr;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut b) = stderr_buf.lock() {
+                            b.extend_from_slice(&chunk[..n]);
+                            if b.len() > 16_384 {
+                                let excess = b.len() - 16_384;
+                                b.drain(..excess);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            key,
+            child,
+            stdin,
+            stdout_rx: rx,
+            stderr_tail,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.stdin.is_some() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn kill_now(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn take_stderr_string(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn clear_stderr(&self) {
+        if let Ok(mut b) = self.stderr_tail.lock() {
+            b.clear();
+        }
+    }
+
+    /// Sends one NDJSON user line and reads events until `{"event":"result",...}` or EOF.
+    /// Returns `(turn_stdout, process_exited_cleanly)`.
+    fn send_and_read_turn(
+        &mut self,
+        ndjson_line: &str,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(String, bool), PersistentTurnErr> {
+        if !self.is_alive() {
+            return Err(PersistentTurnErr::Broken("process exited before turn".into()));
+        }
+        self.clear_stderr();
+        if let Some(ref mut sin) = self.stdin {
+            if let Err(e) = sin.write_all(ndjson_line.as_bytes()).and_then(|()| sin.flush()) {
+                self.kill_now();
+                return Err(PersistentTurnErr::Broken(format!("stdin write: {e}")));
+            }
+        } else {
+            return Err(PersistentTurnErr::Broken("stdin closed".into()));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut turn_out = String::new();
+        loop {
+            if cancel() {
+                self.kill_now();
+                return Err(PersistentTurnErr::Interrupted);
+            }
+            if Instant::now() >= deadline {
+                self.kill_now();
+                return Err(PersistentTurnErr::TimedOut(timeout.as_secs()));
+            }
+            match self.stdout_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(line)) => {
+                    let is_result = serde_json::from_str::<Value>(line.trim())
+                        .ok()
+                        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|s| s == "result"))
+                        .unwrap_or(false);
+                    turn_out.push_str(&line);
+                    if is_result {
+                        return Ok((turn_out, false));
+                    }
+                }
+                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let mut exit_code = None;
+                    for _ in 0..50 {
+                        match self.child.try_wait() {
+                            Ok(Some(st)) => {
+                                exit_code = st.code();
+                                break;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(10)),
+                            Err(_) => break,
+                        }
+                    }
+                    if exit_code.is_none() {
+                        let _ = self.child.kill();
+                        if let Ok(st) = self.child.wait() {
+                            exit_code = st.code();
+                        }
+                    }
+                    self.stdin.take();
+                    if exit_code == Some(0) && !turn_out.trim().is_empty() {
+                        return Ok((turn_out, true));
+                    }
+                    return Err(PersistentTurnErr::Exited {
+                        code: exit_code,
+                        stdout: turn_out,
+                        stderr: self.take_stderr_string(),
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+impl Drop for PersistentAgyProc {
+    fn drop(&mut self) {
+        self.stdin.take();
+        for _ in 0..50 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn parse_subscription_model(model: &str) -> Option<(SubBackend, String)> {
@@ -3585,6 +3793,7 @@ struct Agent {
     work_dir: Option<PathBuf>,
     mcp: mcp::McpManager,
     sub_session: Option<SubCliSession>,
+    agy_proc: Option<PersistentAgyProc>,
     codex_session_id: String,
     codex_turn_state: Option<String>,
     codex_cookies: BTreeMap<String, String>,
@@ -4427,20 +4636,195 @@ impl Agent {
         };
 
         self.sub_session = None;
+        let agy_persistent = backend == SubBackend::Agy
+            && allow_resume
+            && self.cfg.get("agy_persistent").is_none_or(|v| {
+                v.as_bool() != Some(false) && v.as_str().map(str::trim) != Some("off")
+            })
+            && env::var("NIB_AGY_PERSISTENT").ok().is_none_or(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                !matches!(low.as_str(), "0" | "false" | "off" | "no")
+            });
+        if !agy_persistent {
+            self.agy_proc = None;
+        }
+        let agy_proc_key = if agy_persistent {
+            format!(
+                "{bin}\0{}\0{model_key}\0{}\0{}",
+                extra_args.join("\0"),
+                agy_dir.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default(),
+                sha256_hex(cli_schema_json.as_bytes())
+            )
+        } else {
+            String::new()
+        };
 
         enum CliTryErr {
             Fatal(String),
             Retryable { msg: String, rate_limited: bool },
         }
 
-        let run_once = |resume_sid: Option<&str>, prompt_text: &str, images: &[CliImage]| -> Result<SubCliParsed, CliTryErr> {
+        let build_agy_cmd = |resume_sid: Option<&str>, persistent: bool| -> Command {
             let mut c = Command::new(&bin);
             if !extra_args.is_empty() {
                 c.args(&extra_args);
             }
-            if let Some(ref wd) = self.work_dir {
+            for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
+                c.env_remove(k);
+            }
+            if let Some(ref ad) = agy_dir {
+                c.current_dir(ad);
+            } else if let Some(ref wd) = self.work_dir {
                 c.current_dir(wd);
             }
+            let agent_name = if no_tools { "nib-plain" } else { "nib-bridge" };
+            c.args(["--agent", agent_name]);
+            if let Some(ref sp) = agy_settings_path {
+                c.arg("--settings").arg(sp);
+            }
+            if let Some(cid) = resume_sid {
+                c.args(["--conversation", cid]);
+            }
+            let resolved = normalize_agy_model(sub_model, &effort);
+            let print_timeout = if persistent {
+                "0s".to_string()
+            } else {
+                format!("{}s", timeout.as_secs().max(1))
+            };
+            c.args([
+                "--model",
+                &resolved,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--print-timeout",
+                &print_timeout,
+            ]);
+            if !effort.is_empty() {
+                c.args(["--effort", &effort]);
+            }
+            if let Some(ref sp) = schema_path {
+                c.arg("--json-schema").arg(sp);
+            }
+            c
+        };
+
+        let cancel_flag_shared = self.cancel.clone();
+        let use_global_shared = self.use_global_cancel;
+        let run_agy_persistent = |agy_slot: &mut Option<PersistentAgyProc>,
+                                  resume_sid: Option<&str>,
+                                  reuse_existing: bool,
+                                  prompt_text: &str|
+         -> Result<SubCliParsed, CliTryErr> {
+            if !reuse_existing {
+                *agy_slot = None;
+                let mut cmd = build_agy_cmd(resume_sid, true);
+                match PersistentAgyProc::spawn(&mut cmd, agy_proc_key.clone()) {
+                    Ok(proc_h) => *agy_slot = Some(proc_h),
+                    Err(e) => {
+                        if let Some(rest) = e.strip_prefix("spawn_err:") {
+                            let (not_found, msg) = rest.split_once(':').unwrap_or(("false", rest));
+                            if not_found == "true" {
+                                return Err(CliTryErr::Fatal(format!(
+                                    "agy CLI not found on PATH (install Antigravity CLI or run `agy`): {msg}"
+                                )));
+                            }
+                            return Err(CliTryErr::Retryable {
+                                msg: format!("cannot start {bin}: {msg}"),
+                                rate_limited: false,
+                            });
+                        }
+                        return Err(CliTryErr::Retryable {
+                            msg: format!("{bin} {e}"),
+                            rate_limited: false,
+                        });
+                    }
+                }
+            }
+            let line = format!("{}\n", json!({"event": "user", "message": {"content": prompt_text}}));
+            let res = {
+                let Some(proc_h) = agy_slot.as_mut() else {
+                    return Err(CliTryErr::Retryable {
+                        msg: format!("{bin} persistent handle missing"),
+                        rate_limited: false,
+                    });
+                };
+                proc_h.send_and_read_turn(&line, timeout, &|| {
+                    cancel_flag_shared.load(Ordering::SeqCst) || (use_global_shared && is_global_cancelled())
+                })
+            };
+            match res {
+                Ok((out_s, exited_cleanly)) => {
+                    if exited_cleanly {
+                        *agy_slot = None;
+                    }
+                    match parse_subscription_output_meta(SubBackend::Agy, &out_s, no_tools) {
+                        Ok(parsed) => Ok(parsed),
+                        Err(msg) => {
+                            *agy_slot = None;
+                            let low = msg.to_ascii_lowercase();
+                            if is_cli_auth_error(&low) {
+                                Err(CliTryErr::Fatal(msg))
+                            } else {
+                                Err(CliTryErr::Retryable {
+                                    rate_limited: is_transient_rate_limit(&low),
+                                    msg,
+                                })
+                            }
+                        }
+                    }
+                }
+                Err(PersistentTurnErr::Interrupted) => {
+                    *agy_slot = None;
+                    Err(CliTryErr::Fatal("interrupted by user".into()))
+                }
+                Err(PersistentTurnErr::TimedOut(secs)) => {
+                    *agy_slot = None;
+                    Err(CliTryErr::Retryable {
+                        msg: format!("{bin} timed out after {secs}s"),
+                        rate_limited: false,
+                    })
+                }
+                Err(PersistentTurnErr::Broken(detail)) => {
+                    *agy_slot = None;
+                    Err(CliTryErr::Retryable {
+                        msg: format!("{bin} persistent stream closed: {detail}"),
+                        rate_limited: false,
+                    })
+                }
+                Err(PersistentTurnErr::Exited { code, stdout, stderr }) => {
+                    *agy_slot = None;
+                    let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
+                    let detail = combined.trim();
+                    let low = detail.to_ascii_lowercase();
+                    let msg = format!("{bin} exited {}: {}", code.unwrap_or(-1), truncate(detail, 600));
+                    if is_cli_auth_error(&low) {
+                        Err(CliTryErr::Fatal(msg))
+                    } else {
+                        Err(CliTryErr::Retryable {
+                            msg,
+                            rate_limited: is_transient_rate_limit(&low),
+                        })
+                    }
+                }
+            }
+        };
+
+        let run_once = |agent: &Self, resume_sid: Option<&str>, prompt_text: &str, images: &[CliImage]| -> Result<SubCliParsed, CliTryErr> {
+            let mut c = if backend == SubBackend::Agy {
+                build_agy_cmd(resume_sid, false)
+            } else {
+                let mut cmd = Command::new(&bin);
+                if !extra_args.is_empty() {
+                    cmd.args(&extra_args);
+                }
+                if let Some(ref wd) = agent.work_dir {
+                    cmd.current_dir(wd);
+                }
+                cmd
+            };
             let stdin_text = match backend {
                 SubBackend::Claude => {
                     for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] {
@@ -4510,38 +4894,6 @@ impl Agent {
                     }
                 }
                 SubBackend::Agy => {
-                    for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
-                        c.env_remove(k);
-                    }
-                    if let Some(ref ad) = agy_dir {
-                        c.current_dir(ad);
-                    }
-                    let agent_name = if no_tools { "nib-plain" } else { "nib-bridge" };
-                    c.args(["--agent", agent_name]);
-                    if let Some(ref sp) = agy_settings_path {
-                        c.arg("--settings").arg(sp);
-                    }
-                    if let Some(cid) = resume_sid {
-                        c.args(["--conversation", cid]);
-                    }
-                    let resolved = normalize_agy_model(sub_model, &effort);
-                    c.args([
-                        "--model",
-                        &resolved,
-                        "--input-format",
-                        "stream-json",
-                        "--output-format",
-                        "stream-json",
-                        "--disable-slash-commands",
-                        "--print-timeout",
-                        &format!("{}s", timeout.as_secs().max(1)),
-                    ]);
-                    if !effort.is_empty() {
-                        c.args(["--effort", &effort]);
-                    }
-                    if let Some(ref sp) = schema_path {
-                        c.arg("--json-schema").arg(sp);
-                    }
                     format!("{}\n", json!({"event": "user", "message": {"content": prompt_text}}))
                 }
                 SubBackend::Codex => {
@@ -4592,7 +4944,7 @@ impl Agent {
                 }
             };
 
-            match self.run_command_with_timeout(&mut c, stdin_text.as_bytes(), timeout) {
+            match agent.run_command_with_timeout(&mut c, stdin_text.as_bytes(), timeout) {
                 Err(e) if e == "interrupted by user" => Err(CliTryErr::Fatal(e)),
                 Err(e) => {
                     if let Some(rest) = e.strip_prefix("spawn_err:") {
@@ -4622,14 +4974,7 @@ impl Agent {
                     let detail = combined.trim();
                     let low = detail.to_ascii_lowercase();
                     let msg = format!("{bin} exited {}: {}", code.unwrap_or(-1), truncate(detail, 600));
-                    if low.contains("not logged in")
-                        || low.contains("please login")
-                        || low.contains("log in")
-                        || low.contains("authentication required")
-                        || low.contains("not authenticated")
-                        || low.contains("unauthorized")
-                        || low.contains("401")
-                    {
+                    if is_cli_auth_error(&low) {
                         Err(CliTryErr::Fatal(msg))
                     } else {
                         Err(CliTryErr::Retryable {
@@ -4719,23 +5064,59 @@ impl Agent {
                 Some(backend),
                 img_stage_dir.as_deref(),
             );
-            match run_once(Some(&sess.session_id), &delta_text, &delta_images) {
-                Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
-                Err(CliTryErr::Fatal(e)) => {
-                    if !e.contains("interrupted by user") {
-                        self.event("model_error", json!({"attempt": 0, "error": e}));
+            if agy_persistent {
+                let warm_alive = self
+                    .agy_proc
+                    .as_mut()
+                    .is_some_and(|p| p.key == agy_proc_key && p.is_alive());
+                if warm_alive {
+                    match run_agy_persistent(&mut self.agy_proc, Some(&sess.session_id), true, &delta_text) {
+                        Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
+                        Err(CliTryErr::Fatal(e)) => {
+                            if !e.contains("interrupted by user") {
+                                self.event("model_error", json!({"attempt": 0, "error": e}));
+                            }
+                            return Err(e);
+                        }
+                        Err(CliTryErr::Retryable { msg, .. }) => {
+                            self.event("agy_persistent_respawn", json!({"reason": truncate(&msg, 200)}));
+                        }
                     }
-                    return Err(e);
                 }
-                Err(CliTryErr::Retryable { msg, .. }) => {
-                    let b_name = match backend {
-                        SubBackend::Claude => "claude",
-                        SubBackend::Agy => "agy",
-                        SubBackend::Codex => "codex",
-                    };
-                    self.event("cli_resume_fallback", json!({"backend": b_name, "reason": truncate(&msg, 200)}));
+                match run_agy_persistent(&mut self.agy_proc, Some(&sess.session_id), false, &delta_text) {
+                    Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
+                    Err(CliTryErr::Fatal(e)) => {
+                        if !e.contains("interrupted by user") {
+                            self.event("model_error", json!({"attempt": 0, "error": e}));
+                        }
+                        return Err(e);
+                    }
+                    Err(CliTryErr::Retryable { msg, .. }) => {
+                        self.event("cli_resume_fallback", json!({"backend": "agy", "reason": truncate(&msg, 200)}));
+                    }
+                }
+            } else {
+                match run_once(self, Some(&sess.session_id), &delta_text, &delta_images) {
+                    Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
+                    Err(CliTryErr::Fatal(e)) => {
+                        if !e.contains("interrupted by user") {
+                            self.event("model_error", json!({"attempt": 0, "error": e}));
+                        }
+                        return Err(e);
+                    }
+                    Err(CliTryErr::Retryable { msg, .. }) => {
+                        let b_name = match backend {
+                            SubBackend::Claude => "claude",
+                            SubBackend::Agy => "agy",
+                            SubBackend::Codex => "codex",
+                        };
+                        self.event("cli_resume_fallback", json!({"backend": b_name, "reason": truncate(&msg, 200)}));
+                    }
                 }
             }
+        } else if agy_persistent {
+            // Transcript edited, model switched, or first turn: drop any stale persistent process.
+            self.agy_proc = None;
         }
 
         let (conv_prompt, fresh_images) =
@@ -4771,7 +5152,12 @@ impl Agent {
                 }
             }
 
-            match run_once(None, &fresh_prompt, &fresh_images) {
+            let try_res = if agy_persistent {
+                run_agy_persistent(&mut self.agy_proc, None, false, &fresh_prompt)
+            } else {
+                run_once(self, None, &fresh_prompt, &fresh_images)
+            };
+            match try_res {
                 Ok(parsed) => return Ok((finish_success(self, parsed, None), false)),
                 Err(CliTryErr::Fatal(e)) => {
                     if !e.contains("interrupted by user") {
@@ -6254,6 +6640,7 @@ fn open_agent_with_state(
         work_dir: None,
         mcp,
         sub_session: None,
+        agy_proc: None,
         codex_session_id,
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
@@ -6333,6 +6720,7 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         work_dir: None,
         mcp: mcp::McpManager::default(),
         sub_session: None,
+        agy_proc: None,
         codex_session_id: String::new(),
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
@@ -8131,6 +8519,7 @@ mod tests {
             work_dir: None,
             mcp: mcp::McpManager::default(),
             sub_session: None,
+            agy_proc: None,
             codex_session_id,
             codex_turn_state: None,
             codex_cookies: BTreeMap::new(),
@@ -9465,7 +9854,7 @@ print(json.dumps(out))
             &agy_script,
             format!(
                 r#"import json, os, sys
-stdin_s = sys.stdin.read().strip()
+stdin_s = sys.stdin.readline().strip()
 has_stream = "--input-format" in sys.argv and "stream-json" in sys.argv
 msg = None
 if has_stream:
@@ -11258,7 +11647,7 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
         )
         .unwrap();
         let ag_cmd = [py_s, agy_mock.to_string_lossy().into_owned()];
-        let mut ag_agy = test_agent(dir.clone(), json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "medium"}), vec![json!({"role": "user", "content": "agy turn 1"})]);
+        let mut ag_agy = test_agent(dir.clone(), json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "medium", "agy_persistent": false}), vec![json!({"role": "user", "content": "agy turn 1"})]);
         let (a1, _) = ag_agy.call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&ag_cmd)).unwrap();
         assert_eq!(a1["usage"]["prompt_tokens"], 100);
         ag_agy.msgs.push(a1["choices"][0]["message"].clone());
@@ -11277,6 +11666,134 @@ print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": 
         let body1 = st1["message"]["content"].as_str().unwrap();
         assert!(body1.contains("agy delta 2"));
         assert!(!body1.contains("agy turn 1"));
+    }
+
+    #[test]
+    fn test_agy_persistent_stream_reuse_respawn_and_edit_invalidation() {
+        let tmp = TempDir::new("agy_persist");
+        let root = tmp.0.clone();
+        let dir = root.join(".nib/agents/a");
+        fs::create_dir_all(&dir).unwrap();
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let spawn_log = root.join("agy_persist_spawns.jsonl");
+        let mock = root.join("mock_agy_persist.py");
+        fs::write(
+            &mock,
+            format!(
+                r#"import json, os, sys
+pid = os.getpid()
+argv = sys.argv[1:]
+is_resume = "--conversation" in argv
+turn_idx = 0
+with open({:?}, "a") as f:
+    f.write(json.dumps({{"event": "spawn", "pid": pid, "argv": argv}}) + "\n")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    turn_idx += 1
+    obj = json.loads(raw)
+    content = obj["message"]["content"]
+    with open({:?}, "a") as f:
+        f.write(json.dumps({{"event": "turn", "pid": pid, "turn": turn_idx, "is_resume": is_resume, "content": content}}) + "\n")
+    if "CRASH_AFTER_THIS" in content and not is_resume and "EDITED" not in content:
+        # Simulate unexpected worker exit right before replying on turn 3
+        sys.exit(1)
+    usage = {{
+        "input_tokens": 100 + 20 * turn_idx,
+        "cache_read_tokens": 80 * (turn_idx - 1),
+        "output_tokens": 10 * turn_idx,
+    }}
+    if is_resume:
+        usage = {{"input_tokens": 170, "cache_read_tokens": 180, "output_tokens": 35}}
+    out = {{
+        "event": "result",
+        "conversation_id": "agy-p-1",
+        "result": {{
+            "status": "SUCCESS",
+            "conversation_id": "agy-p-1",
+            "response": f"reply pid={{pid}} t={{turn_idx}}",
+            "usage": usage,
+        }},
+    }}
+    print(json.dumps(out), flush=True)
+"#,
+                spawn_log.display(),
+                spawn_log.display(),
+            ),
+        )
+        .unwrap();
+
+        let cmd = [py.to_string(), mock.to_string_lossy().into_owned()];
+        let mut ag = test_agent(
+            dir.clone(),
+            json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "medium"}),
+            vec![json!({"role": "user", "content": "turn 1 prompt"})],
+        );
+
+        // Turn 1: spawns persistent worker with --print-timeout 0s
+        let (r1, _) = ag.call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd)).unwrap();
+        assert_eq!(r1["usage"]["prompt_tokens"], 120);
+        assert!(ag.agy_proc.as_mut().is_some_and(|p| p.is_alive()));
+
+        // Turn 2: reuses SAME live persistent process (zero respawn), sends delta only, computes delta usage
+        ag.msgs.push(r1["choices"][0]["message"].clone());
+        ag.msgs.push(json!({"role": "user", "content": "turn 2 delta"}));
+        let (r2, _) = ag.call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd)).unwrap();
+        assert_eq!(r2["usage"]["prompt_tokens"], 100); // (140+80) - (120+0)
+        assert_eq!(r2["usage"]["prompt_tokens_details"]["cached_tokens"], 80);
+        assert_eq!(r2["usage"]["completion_tokens"], 10);
+
+        // Turn 3: persistent worker crashes -> transparently respawns WITH --conversation agy-p-1 & delta only
+        ag.msgs.push(r2["choices"][0]["message"].clone());
+        ag.msgs.push(json!({"role": "user", "content": "turn 3 CRASH_AFTER_THIS"}));
+        let (r3, _) = ag.call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd)).unwrap();
+        assert_eq!(r3["usage"]["prompt_tokens"], 130); // (170+180) - (140+80)
+        assert_eq!(r3["usage"]["prompt_tokens_details"]["cached_tokens"], 100);
+        assert_eq!(r3["usage"]["completion_tokens"], 15);
+
+        // Turn 4: transcript edited (first message mutated) -> drops persistent worker, spawns fresh WITHOUT --conversation
+        ag.msgs[0] = json!({"role": "user", "content": "EDITED turn 1 prompt"});
+        ag.msgs.push(r3["choices"][0]["message"].clone());
+        ag.msgs.push(json!({"role": "user", "content": "turn 4 after edit"}));
+        let (_r4, _) = ag.call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd)).unwrap();
+
+        // Drop agent cleanly (verifies Drop terminates child promptly)
+        drop(ag);
+
+        let rows: Vec<Value> = fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let spawns: Vec<&Value> = rows.iter().filter(|r| r["event"] == "spawn").collect();
+        let turns: Vec<&Value> = rows.iter().filter(|r| r["event"] == "turn").collect();
+
+        // Exactly 3 spawns total:
+        //   spawn 0: Turn 1 + Turn 2 (reused!) + Turn 3 crash attempt
+        //   spawn 1: Turn 3 automatic --conversation agy-p-1 respawn
+        //   spawn 2: Turn 4 fresh spawn after transcript edit (no --conversation)
+        assert_eq!(spawns.len(), 3, "spawns={spawns:?}");
+        let argv0: Vec<&str> = spawns[0]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(argv0.windows(2).any(|w| w == ["--print-timeout", "0s"]), "argv0={argv0:?}");
+        assert!(!argv0.contains(&"--conversation"));
+        let argv1: Vec<&str> = spawns[1]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(argv1.windows(2).any(|w| w == ["--conversation", "agy-p-1"]), "argv1={argv1:?}");
+        let argv2: Vec<&str> = spawns[2]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!argv2.contains(&"--conversation"), "argv2={argv2:?}");
+
+        // Turn 1 and Turn 2 ran in the EXACT same PID!
+        assert_eq!(turns[0]["pid"], turns[1]["pid"]);
+        assert!(turns[1]["content"].as_str().unwrap().contains("turn 2 delta"));
+        assert!(!turns[1]["content"].as_str().unwrap().contains("turn 1 prompt"));
+        // Respawned Turn 3 got delta only, not full history
+        let t3_respawn = turns.iter().find(|t| t["is_resume"] == true).unwrap();
+        assert!(t3_respawn["content"].as_str().unwrap().contains("turn 3 CRASH_AFTER_THIS"));
+        assert!(!t3_respawn["content"].as_str().unwrap().contains("turn 1 prompt"));
+        // Post-edit Turn 4 got full edited history
+        let t4 = turns.last().unwrap();
+        assert!(t4["content"].as_str().unwrap().contains("EDITED turn 1 prompt"));
+        assert!(t4["content"].as_str().unwrap().contains("turn 4 after edit"));
     }
 
     #[test]
@@ -12027,8 +12544,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             &agy_mock,
             format!(
                 r#"import json, os, sys
-raw = sys.stdin.read()
-obj = json.loads(raw.strip().splitlines()[-1])
+raw = sys.stdin.readline()
+obj = json.loads(raw.strip())
 content = obj["message"]["content"]
 open({:?}, "w").write(json.dumps({{"cwd": os.getcwd(), "content": content}}))
 print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy-img-1", "status": "SUCCESS", "response": json.dumps({{"content": "red", "tool_calls": []}}), "usage": {{"input_tokens": 10, "output_tokens": 2}}}}}}))
