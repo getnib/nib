@@ -2671,18 +2671,143 @@ fn format_cli_conv(msgs: &[Value]) -> String {
     conv_parts.join("\n\n")
 }
 
-fn format_cli_messages(msgs: &[Value], no_tools: bool) -> (String, String) {
+fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) -> String {
+    if mcp_tools.is_empty() {
+        return if backend == SubBackend::Codex {
+            CODEX_BASH_TOOL_SCHEMA_JSON.to_string()
+        } else {
+            BASH_TOOL_SCHEMA_JSON.to_string()
+        };
+    }
+    let mut names: Vec<Value> = Vec::with_capacity(1 + mcp_tools.len());
+    names.push(json!("bash"));
+    for t in mcp_tools {
+        names.push(json!(t.exposed_name));
+    }
+    let schema = if backend == SubBackend::Codex {
+        json!({
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": r#"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string "" whenever tool_calls is non-empty. Never put a bash or python command here to run it."#
+                },
+                "tool_calls": {
+                    "type": "array",
+                    "description": r#"Tool calls to execute next (bash shell commands or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "enum": names},
+                            "command": {"type": ["string", "null"], "description": r#"Exact shell command when name is "bash"; null for MCP tools."#},
+                            "timeout_s": {"type": ["integer", "null"]},
+                            "background": {"type": ["boolean", "null"]},
+                            "arguments_json": {"type": ["string", "null"], "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool; null for bash."#}
+                        },
+                        "required": ["name", "command", "timeout_s", "background", "arguments_json"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["content", "tool_calls"],
+            "additionalProperties": false
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": r#"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string "" whenever tool_calls is non-empty. Never put a bash or python command here to run it."#
+                },
+                "tool_calls": {
+                    "type": "array",
+                    "description": r#"Tool calls to execute next (bash shell commands or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "enum": names},
+                            "command": {"type": "string", "description": r#"Exact shell command when name is "bash"."#},
+                            "timeout_s": {"type": "integer"},
+                            "background": {"type": "boolean"},
+                            "arguments_json": {"type": "string", "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool."#}
+                        },
+                        "required": ["name"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["content", "tool_calls"],
+            "additionalProperties": false
+        })
+    };
+    schema.to_string()
+}
+
+fn build_agy_bridge_agent_md(mcp_tools: &[mcp::McpToolSpec]) -> String {
+    if mcp_tools.is_empty() {
+        return AGY_BRIDGE_AGENT_MD.to_string();
+    }
+    concat!(
+        "---\n",
+        "name: nib-bridge\n",
+        "description: Stateless model relay for external tool execution.\n",
+        "tools:\n",
+        "  - finish\n",
+        "mainAgent: true\n",
+        "subagent: false\n",
+        "---\n",
+        "You are a stateless model relay with zero built-in workspace, file, or shell tools. ",
+        "Never invoke any native workspace, file, shell, or web tools. ",
+        "Follow the caller's prompt and JSON output schema strictly. ",
+        r#"To run a shell command, call finish with tool_calls: [{"name":"bash","command":"..."}] and content: "". "#,
+        r#"To call a configured MCP tool, call finish with tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{...}"}] and content: "". "#,
+        "Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n"
+    )
+    .to_string()
+}
+
+fn format_cli_messages_with_mcp(
+    msgs: &[Value],
+    no_tools: bool,
+    mcp_tools: &[mcp::McpToolSpec],
+) -> (String, String) {
     let mut sys_parts = Vec::new();
     if no_tools {
         sys_parts.push("STRICT NON-AGENTIC MODE: Reply directly in plain text. Do not call tools or output JSON tool calls.".to_string());
+    } else if mcp_tools.is_empty() {
+        sys_parts.push(
+            concat!(
+                "You are running inside nib's shell-relay JSON schema. ",
+                "Do not call any built-in CLI tools; nib executes every command in the working directory and returns stdout/stderr. ",
+                r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
+                "When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
+            )
+            .to_string(),
+        );
     } else {
         sys_parts.push(
-            "You are running inside nib's shell-relay JSON schema. \
-             Do not call any built-in CLI tools; nib executes every command in the working directory and returns stdout/stderr. \
-             To run a shell command, return `tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}]` (optional `timeout_s`, `background`) with `content: \"\"`. \
-             When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
-                .to_string(),
+            concat!(
+                "You are running inside nib's tool-relay JSON schema. ",
+                "Do not call any built-in CLI tools; nib executes every bash and MCP tool call and returns the output. ",
+                r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
+                r#"To call an MCP tool, return `tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{\"arg\":\"val\"}"}]` with `content: ""`. "#,
+                "When finished with no further tool call needed, return non-empty `content` and `tool_calls: []`."
+            )
+            .to_string(),
         );
+        let mut catalog = vec![
+            "Configured MCP tools (invoke via tool_calls using `name` and JSON-encoded `arguments_json`):".to_string(),
+        ];
+        for t in mcp_tools {
+            let desc = if t.description.is_empty() {
+                format!("MCP tool {} from server {}", t.tool_name, t.server)
+            } else {
+                truncate(&t.description.replace('\n', " "), 240)
+            };
+            catalog.push(format!("- {}: {} | params: {}", t.exposed_name, desc, t.input_schema));
+        }
+        sys_parts.push(catalog.join("\n"));
     }
     for m in msgs {
         if m["role"].as_str().is_some_and(|r| r.eq_ignore_ascii_case("system")) {
@@ -2887,8 +3012,8 @@ fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, 
                             "type": "function",
                             "function": {"name": name, "arguments": args}
                         }));
-                    } else if let Some(cmd) = tc["command"].as_str() {
-                        let name = tc["name"].as_str().unwrap_or("bash");
+                    } else if tc["name"].as_str().unwrap_or("bash") == "bash" && tc["command"].as_str().is_some() {
+                        let cmd = tc["command"].as_str().unwrap();
                         let mut arg_obj = json!({"command": cmd});
                         if let Some(ts) = tc["timeout_s"].as_u64() {
                             arg_obj["timeout_s"] = json!(ts);
@@ -2899,7 +3024,35 @@ fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, 
                         calls.push(json!({
                             "id": format!("sub_{}_{}", now_ms(), i),
                             "type": "function",
-                            "function": {"name": name, "arguments": arg_obj.to_string()}
+                            "function": {"name": "bash", "arguments": arg_obj.to_string()}
+                        }));
+                    } else if let Some(name) = tc["name"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "bash") {
+                        let args_str = match tc.get("arguments_json").or_else(|| tc.get("arguments")) {
+                            Some(Value::String(s)) => {
+                                let t = s.trim();
+                                if t.is_empty() { "{}".to_string() } else { t.to_string() }
+                            }
+                            Some(Value::Object(map)) => Value::Object(map.clone()).to_string(),
+                            _ => {
+                                let mut extra = serde_json::Map::new();
+                                if let Some(obj) = tc.as_object() {
+                                    for (k, v) in obj {
+                                        if !matches!(
+                                            k.as_str(),
+                                            "name" | "command" | "timeout_s" | "background" | "arguments_json" | "arguments" | "id" | "type"
+                                        ) && !v.is_null()
+                                        {
+                                            extra.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                                Value::Object(extra).to_string()
+                            }
+                        };
+                        calls.push(json!({
+                            "id": format!("sub_{}_{}", now_ms(), i),
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_str}
                         }));
                     }
                 }
@@ -4006,8 +4159,10 @@ impl Agent {
             .filter(|m| m["role"].as_str().is_none_or(|r| !r.eq_ignore_ascii_case("system")))
             .cloned()
             .collect();
-        let (sys_prompt, conv_prompt) = format_cli_messages(&msgs, no_tools);
-        let model_key = format!("{sub_model}|{effort}|{no_tools}");
+        let mcp_tools = self.mcp.tools();
+        let (sys_prompt, conv_prompt) = format_cli_messages_with_mcp(&msgs, no_tools, mcp_tools);
+        let cli_schema_json = build_cli_tool_schema(backend, mcp_tools);
+        let model_key = format!("{sub_model}|{effort}|{no_tools}|mcp={}", mcp_tools.len());
 
         let resume_candidate = if allow_resume {
             self.sub_session.as_ref().and_then(|s| {
@@ -4058,8 +4213,7 @@ impl Agent {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let schema = if backend == SubBackend::Codex { CODEX_BASH_TOOL_SCHEMA_JSON } else { BASH_TOOL_SCHEMA_JSON };
-            fs::write(p, schema).map_err(|e| format!("write schema file: {e}"))?;
+            fs::write(p, &cli_schema_json).map_err(|e| format!("write schema file: {e}"))?;
             TempSchemaCleanup(self.ephemeral.then(|| p.clone()))
         } else {
             TempSchemaCleanup(None)
@@ -4073,7 +4227,7 @@ impl Agent {
             };
             let agents_dir = dir.join(".agents").join("agents");
             fs::create_dir_all(&agents_dir).map_err(|e| format!("create agy agents dir: {e}"))?;
-            fs::write(agents_dir.join("nib-bridge.md"), AGY_BRIDGE_AGENT_MD)
+            fs::write(agents_dir.join("nib-bridge.md"), build_agy_bridge_agent_md(mcp_tools))
                 .map_err(|e| format!("write nib-bridge.md: {e}"))?;
             fs::write(agents_dir.join("nib-plain.md"), AGY_PLAIN_AGENT_MD)
                 .map_err(|e| format!("write nib-plain.md: {e}"))?;
@@ -4144,7 +4298,7 @@ impl Agent {
                             c.args(["--effort", &effort]);
                         }
                         if !no_tools {
-                            c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                            c.args(["--json-schema", &cli_schema_json]);
                         }
                         prompt_text.to_string()
                     } else {
@@ -4156,13 +4310,13 @@ impl Agent {
                         }
                         if is_batch {
                             if !no_tools {
-                                c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                                c.args(["--json-schema", &cli_schema_json]);
                             }
                             format!("[SYSTEM]\n{sys_prompt}\n\n{prompt_text}")
                         } else {
                             c.args(["--system-prompt", &sys_prompt]);
                             if !no_tools {
-                                c.args(["--json-schema", BASH_TOOL_SCHEMA_JSON]);
+                                c.args(["--json-schema", &cli_schema_json]);
                             }
                             prompt_text.to_string()
                         }
@@ -10372,6 +10526,386 @@ for line in sys.stdin:
         assert!(r1.1["messages"].as_array().unwrap().iter().any(|m| {
             m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("VAL=42")
         }));
+    }
+
+    #[test]
+    fn test_mcp_sse_mock_server_end_to_end_and_http_fallback() {
+        fn run_sse_case(cfg_type: &str, expect_initial_400: bool) {
+            let tmp = TempDir::new(&format!("mcp-sse-e2e-{cfg_type}"));
+            let root = &tmp.0;
+            let dir = agents_dir(root).join("worker");
+            fs::create_dir_all(root.join(".agents")).unwrap();
+            fs::create_dir_all(dir.join("inbox")).unwrap();
+            fs::create_dir_all(dir.join("out")).unwrap();
+
+            let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mcp_addr = mcp_listener.local_addr().unwrap();
+            let mcp_handle = thread::spawn(move || {
+                // Keep the persistent GET /sse socket open while servicing POST /sse?sessionId=... requests.
+                let mut sse_stream: Option<std::net::TcpStream> = None;
+                let mut handled_calls = 0usize;
+                let mut saw_missing_session_400 = false;
+
+                while handled_calls < 4 {
+                    let (mut stream, _) = mcp_listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    let mut content_len = 0usize;
+                    let mut hdrs = String::new();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        hdrs.push_str(&line);
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        reader.read_exact(&mut buf).unwrap();
+                    }
+                    let low_hdrs = hdrs.to_ascii_lowercase();
+                    assert!(low_hdrs.contains("authorization: bearer sse_tok_99"), "missing auth header: {hdrs}");
+
+                    let parts: Vec<&str> = req_line.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("");
+                    let target = parts.get(1).copied().unwrap_or("");
+
+                    if method == "GET" && target == "/sse" {
+                        let init = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: text/event-stream\r\n",
+                            "Cache-Control: no-cache\r\n",
+                            "Connection: keep-alive\r\n\r\n",
+                            ": keepalive comment\n\n",
+                            "event: endpoint\n",
+                            "data: /sse?sessionId=pw-sess-99\n\n"
+                        );
+                        stream.write_all(init.as_bytes()).unwrap();
+                        stream.flush().unwrap();
+                        sse_stream = Some(stream);
+                        continue;
+                    }
+
+                    if method == "POST" && target == "/sse" {
+                        saw_missing_session_400 = true;
+                        let body = "Missing sessionId";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                        continue;
+                    }
+
+                    assert_eq!(method, "POST");
+                    assert_eq!(target, "/sse?sessionId=pw-sess-99");
+                    let req: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                    let rid = req.get("id").cloned();
+
+                    // Respond 202 Accepted on the POST and deliver the JSON-RPC reply over GET /sse.
+                    let acc = "HTTP/1.1 202 Accepted\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nAccepted";
+                    stream.write_all(acc.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+
+                    handled_calls += 1;
+                    let sse = sse_stream.as_mut().expect("SSE stream must be open");
+                    match req["method"].as_str().unwrap_or("") {
+                        "initialize" => {
+                            let ev = format!(
+                                "event: message\ndata: {}\n\n",
+                                json!({
+                                    "jsonrpc": "2.0", "id": rid,
+                                    "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "playwright-mock", "version": "1.0"}}
+                                })
+                            );
+                            sse.write_all(ev.as_bytes()).unwrap();
+                            sse.flush().unwrap();
+                        }
+                        "notifications/initialized" => {}
+                        "tools/list" => {
+                            let ev = format!(
+                                "event: message\ndata: {}\n\n",
+                                json!({
+                                    "jsonrpc": "2.0", "id": rid,
+                                    "result": {"tools": [{
+                                        "name": "browser_navigate",
+                                        "description": "Navigate browser to URL",
+                                        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+                                    }]}
+                                })
+                            );
+                            sse.write_all(ev.as_bytes()).unwrap();
+                            sse.flush().unwrap();
+                        }
+                        "tools/call" => {
+                            assert_eq!(req["params"]["name"], "browser_navigate");
+                            assert_eq!(req["params"]["arguments"]["url"], "http://example.test/app");
+                            // Emit a server-initiated ping with the same id first to verify response filtering.
+                            let noise = format!(
+                                "event: message\ndata: {}\n\n",
+                                json!({"jsonrpc": "2.0", "id": rid, "method": "ping"})
+                            );
+                            let ev = format!(
+                                "event: message\ndata: {}\n\n",
+                                json!({
+                                    "jsonrpc": "2.0", "id": rid,
+                                    "result": {"content": [{"type": "text", "text": "NAV_OK:example.test"}]}
+                                })
+                            );
+                            sse.write_all(noise.as_bytes()).unwrap();
+                            sse.write_all(ev.as_bytes()).unwrap();
+                            sse.flush().unwrap();
+                        }
+                        other => panic!("unexpected MCP SSE method: {other}"),
+                    }
+                }
+                assert_eq!(saw_missing_session_400, expect_initial_400);
+            });
+
+            fs::write(
+                root.join(".agents/mcp-settings.json"),
+                json!({
+                    "mcpServers": {
+                        "playwright": {
+                            "type": cfg_type,
+                            "url": format!("http://{mcp_addr}/sse"),
+                            "headers": {"Authorization": "Bearer ${NIB_TEST_UNSET_SSE:-sse_tok_99}"}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let (base, req_rx, handle) = spawn_mock_http(vec![
+                (200, json!({
+                    "choices": [{"finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"id": "ms1", "type": "function", "function": {"name": "mcp__playwright__browser_navigate", "arguments": "{\"url\":\"http://example.test/app\"}"}}]
+                    }}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+                })),
+                (200, json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "MCP_SSE_DONE"}}],
+                    "usage": {"prompt_tokens": 22, "completion_tokens": 4}
+                })),
+            ]);
+
+            let mut cfg = defaults();
+            cfg["model"] = json!("test-model");
+            cfg["api_base"] = json!(base);
+            cfg["api_format"] = json!("openai");
+            let mut ag = open_agent(root, dir, false, cfg, None, false, false).unwrap();
+            assert!(ag.mcp.has_tool("mcp__playwright__browser_navigate"));
+            ag.push_msg(json!({"role": "user", "content": "navigate via mcp sse"}));
+            assert_eq!(ag.run(), 0);
+            mcp_handle.join().unwrap();
+            handle.join().unwrap();
+
+            let _r0 = req_rx.recv().unwrap();
+            let r1 = req_rx.recv().unwrap();
+            assert!(r1.1["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("NAV_OK:example.test")
+            }));
+        }
+
+        // 1. Explicit type: "sse" connects via GET /sse directly (zero 400).
+        run_sse_case("sse", false);
+        // 2. Misconfigured type: "http" against a /sse server falls back cleanly after HTTP 400 Missing sessionId.
+        run_sse_case("http", true);
+    }
+
+    #[test]
+    fn test_subscription_cli_mcp_schema_and_normalization() {
+        let mcp_tools = vec![
+            mcp::McpToolSpec {
+                exposed_name: "mcp__playwright__browser_navigate".into(),
+                server: "playwright".into(),
+                tool_name: "browser_navigate".into(),
+                description: "Navigate to a URL".into(),
+                input_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
+            },
+            mcp::McpToolSpec {
+                exposed_name: "mcp__playwright__browser_snapshot".into(),
+                server: "playwright".into(),
+                tool_name: "browser_snapshot".into(),
+                description: "Take accessibility snapshot".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+        ];
+
+        // Empty MCP tools keeps exact original schemas.
+        assert_eq!(build_cli_tool_schema(SubBackend::Codex, &[]), CODEX_BASH_TOOL_SCHEMA_JSON);
+        assert_eq!(build_cli_tool_schema(SubBackend::Claude, &[]), BASH_TOOL_SCHEMA_JSON);
+        assert_eq!(build_cli_tool_schema(SubBackend::Agy, &[]), BASH_TOOL_SCHEMA_JSON);
+
+        // Codex strict schema with MCP tools: every property in required, additionalProperties=false, enum includes MCP tools.
+        let codex_schema: Value = serde_json::from_str(&build_cli_tool_schema(SubBackend::Codex, &mcp_tools)).unwrap();
+        let item = &codex_schema["properties"]["tool_calls"]["items"];
+        assert_eq!(item["additionalProperties"], json!(false));
+        let props = item["properties"].as_object().unwrap();
+        let reqs: Vec<&str> = item["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for k in props.keys() {
+            assert!(reqs.contains(&k.as_str()), "codex strict schema missing required key {k}");
+        }
+        let enum_vals: Vec<&str> = item["properties"]["name"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(enum_vals, vec!["bash", "mcp__playwright__browser_navigate", "mcp__playwright__browser_snapshot"]);
+
+        // System prompt includes MCP tool catalog.
+        let (sys, _) = format_cli_messages_with_mcp(&[json!({"role": "user", "content": "hi"})], false, &mcp_tools);
+        assert!(sys.contains("mcp__playwright__browser_navigate"));
+        assert!(sys.contains("arguments_json"));
+        assert!(build_agy_bridge_agent_md(&mcp_tools).contains("arguments_json"));
+
+        // normalize_cli_output parses flat bash + flat MCP calls (arguments_json string, null args, object args).
+        let structured = json!({
+            "content": "",
+            "tool_calls": [
+                {"name": "bash", "command": "echo hi", "timeout_s": null, "background": null, "arguments_json": null},
+                {"name": "mcp__playwright__browser_navigate", "command": null, "timeout_s": null, "background": null, "arguments_json": "{\"url\":\"http://example.test/app\"}"},
+                {"name": "mcp__playwright__browser_snapshot", "command": null, "timeout_s": null, "background": null, "arguments_json": null}
+            ]
+        });
+        let out = normalize_cli_output(Some(&structured), "", false, Value::Null);
+        let tcs = out["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 3);
+        assert_eq!(tcs[0]["function"]["name"], "bash");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"command\":\"echo hi\"}");
+        assert_eq!(tcs[1]["function"]["name"], "mcp__playwright__browser_navigate");
+        assert_eq!(tcs[1]["function"]["arguments"], "{\"url\":\"http://example.test/app\"}");
+        assert_eq!(tcs[2]["function"]["name"], "mcp__playwright__browser_snapshot");
+        assert_eq!(tcs[2]["function"]["arguments"], "{}");
+
+        // End-to-end subscription CLI (codex) calling an SSE MCP tool via dynamic --output-schema.
+        let py = test_python();
+        let tmp = TempDir::new("sub-cli-mcp-sse");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_handle = thread::spawn(move || {
+            let mut sse_stream: Option<std::net::TcpStream> = None;
+            let mut handled = 0usize;
+            while handled < 4 {
+                let (mut stream, _) = mcp_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                if parts.first().copied() == Some("GET") {
+                    stream.write_all(concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+                        "event: endpoint\ndata: /messages?sessionId=cli-sse-1\n\n"
+                    ).as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    sse_stream = Some(stream);
+                    continue;
+                }
+                assert_eq!(parts.get(1).copied(), Some("/messages?sessionId=cli-sse-1"));
+                let req: Value = serde_json::from_slice(&buf).unwrap();
+                let rid = req.get("id").cloned();
+                stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                handled += 1;
+                let sse = sse_stream.as_mut().unwrap();
+                match req["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        let ev = format!("event: message\ndata: {}\n\n", json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "1.0"}}
+                        }));
+                        sse.write_all(ev.as_bytes()).unwrap();
+                        sse.flush().unwrap();
+                    }
+                    "notifications/initialized" => {}
+                    "tools/list" => {
+                        let ev = format!("event: message\ndata: {}\n\n", json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"tools": [{"name": "ping", "description": "Echo msg", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]}}]}
+                        }));
+                        sse.write_all(ev.as_bytes()).unwrap();
+                        sse.flush().unwrap();
+                    }
+                    "tools/call" => {
+                        let msg_val = req["params"]["arguments"]["msg"].as_str().unwrap_or("");
+                        let ev = format!("event: message\ndata: {}\n\n", json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"content": [{"type": "text", "text": format!("PONG:{msg_val}")}]}
+                        }));
+                        sse.write_all(ev.as_bytes()).unwrap();
+                        sse.flush().unwrap();
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+        });
+
+        fs::write(
+            root.join(".agents/mcp-settings.json"),
+            json!({"mcpServers": {"demo": {"type": "sse", "url": format!("http://{mcp_addr}/sse")}}}).to_string(),
+        ).unwrap();
+
+        let mock_cli = root.join("mock_codex_mcp.py");
+        fs::write(
+            &mock_cli,
+            r#"import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+schema_path = args[args.index("--output-schema") + 1]
+schema = json.loads(Path(schema_path).read_text())
+enum_vals = schema["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"]
+assert "mcp__demo__ping" in enum_vals, f"missing mcp tool in schema enum: {enum_vals}"
+prompt = sys.stdin.read()
+if "PONG:hello" not in prompt:
+    out = {"content": "", "tool_calls": [{"name": "mcp__demo__ping", "command": None, "timeout_s": None, "background": None, "arguments_json": json.dumps({"msg": "hello"})}]}
+else:
+    out = {"content": "CLI_SSE_MCP_OK", "tool_calls": []}
+print(json.dumps({"type": "thread.started", "thread_id": "t_mcp_1"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 10}}))
+"#,
+        ).unwrap();
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("codex/gpt-5.3-codex");
+        cfg["codex_direct"] = json!(false);
+        cfg["sub_cli_cmd"] = json!([py, mock_cli.to_string_lossy().to_string()]);
+        let mut ag = open_agent(root, dir, false, cfg, None, false, false).unwrap();
+        assert!(ag.mcp.has_tool("mcp__demo__ping"));
+        ag.push_msg(json!({"role": "user", "content": "ping demo mcp"}));
+        assert_eq!(ag.run(), 0);
+        mcp_handle.join().unwrap();
+        let tx = ag.request_messages();
+        assert!(tx.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("PONG:hello")));
+        assert!(tx.iter().any(|m| m["role"] == "assistant" && m["content"].as_str().unwrap_or("").contains("CLI_SSE_MCP_OK")));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// MCP client (stdio + HTTP JSON-RPC 2.0) loaded from Agents Standard settings.
+// MCP client (stdio + Streamable HTTP + legacy HTTP+SSE JSON-RPC 2.0) loaded from Agents Standard settings.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -22,6 +22,10 @@ pub enum McpTransport {
         env: BTreeMap<String, String>,
     },
     Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
         url: String,
         headers: BTreeMap<String, String>,
     },
@@ -163,11 +167,16 @@ pub fn load_mcp_servers(
                         }
                     }
                 }
+                let transport = if kind == "sse" {
+                    McpTransport::Sse { url, headers }
+                } else {
+                    McpTransport::Http { url, headers }
+                };
                 out.insert(
                     name.clone(),
                     McpServerConfig {
                         name: name.clone(),
-                        transport: McpTransport::Http { url, headers },
+                        transport,
                     },
                 );
             }
@@ -306,7 +315,9 @@ impl StdioClient {
             }
             match self.rx.recv_timeout(deadline - now) {
                 Ok(msg) => {
-                    if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                    if msg.get("id").and_then(Value::as_u64) == Some(id)
+                        && (msg.get("result").is_some() || msg.get("error").is_some())
+                    {
                         return extract_rpc_result(msg);
                     }
                 }
@@ -567,9 +578,344 @@ impl HttpClient {
     }
 }
 
+pub fn resolve_sse_endpoint_url(base_sse_url: &str, endpoint: &str) -> Result<String, String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return Err("empty MCP SSE endpoint".into());
+    }
+    if ep.starts_with("http://") || ep.starts_with("https://") {
+        return Ok(ep.to_string());
+    }
+    let Some(scheme_end) = base_sse_url.find("://") else {
+        return Err(format!("invalid MCP SSE base URL: {base_sse_url}"));
+    };
+    let scheme = &base_sse_url[..scheme_end];
+    if ep.starts_with("//") {
+        return Ok(format!("{scheme}:{ep}"));
+    }
+    let after_scheme = &base_sse_url[scheme_end + 3..];
+    let auth_len = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let origin = &base_sse_url[..scheme_end + 3 + auth_len];
+    if ep.starts_with('/') {
+        return Ok(format!("{origin}{ep}"));
+    }
+    let base_no_query = base_sse_url.split(['?', '#']).next().unwrap_or(base_sse_url);
+    if ep.starts_with('?') {
+        return Ok(format!("{base_no_query}{ep}"));
+    }
+    let path_part = &base_no_query[origin.len()..];
+    let dir = match path_part.rfind('/') {
+        Some(idx) => &path_part[..=idx],
+        None => "/",
+    };
+    Ok(format!("{origin}{dir}{ep}"))
+}
+
+fn should_fallback_to_sse(url: &str, err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    let path = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    path.ends_with("/sse")
+        || low.starts_with("http 405 ")
+        || low.starts_with("http 404 ")
+        || (low.starts_with("http 400 ") && low.contains("session"))
+}
+
+struct SseClient {
+    post_url: String,
+    headers: BTreeMap<String, String>,
+    rx: mpsc::Receiver<Value>,
+    next_id: u64,
+}
+
+impl SseClient {
+    fn connect(
+        sse_url: String,
+        headers: BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let (endpoint_tx, endpoint_rx) = mpsc::channel::<Result<String, String>>();
+        let (msg_tx, msg_rx) = mpsc::channel::<Value>();
+        let bg_url = sse_url.clone();
+        let bg_headers = headers.clone();
+
+        thread::spawn(move || {
+            let mut ep_tx = Some(endpoint_tx);
+            let agent = ureq::AgentBuilder::new().timeout_connect(timeout).build();
+            let mut req = agent
+                .get(&bg_url)
+                .set("Accept", "text/event-stream")
+                .set("Cache-Control", "no-cache");
+            for (k, v) in &bg_headers {
+                req = req.set(k, v);
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(ureq::Error::Status(code, r)) => {
+                    let mut err_body = String::new();
+                    let _ = r.into_reader().take(4096).read_to_string(&mut err_body);
+                    if let Some(tx) = ep_tx.take() {
+                        let _ = tx.send(Err(format!(
+                            "HTTP {code} from {bg_url}: {}",
+                            err_body.trim()
+                        )));
+                    }
+                    return;
+                }
+                Err(e) => {
+                    if let Some(tx) = ep_tx.take() {
+                        let _ = tx.send(Err(format!("HTTP error connecting to {bg_url}: {e}")));
+                    }
+                    return;
+                }
+            };
+
+            let mut reader = BufReader::new(resp.into_reader());
+            let mut event_name = String::new();
+            let mut data_lines: Vec<String> = Vec::new();
+            let mut line = String::new();
+
+            let dispatch = |ev_name: &mut String,
+                            data_buf: &mut Vec<String>,
+                            ep_tx: &mut Option<mpsc::Sender<Result<String, String>>>|
+             -> bool {
+                if data_buf.is_empty() {
+                    ev_name.clear();
+                    return true;
+                }
+                let data = data_buf.join("\n");
+                data_buf.clear();
+                let ev = if ev_name.is_empty() {
+                    "message"
+                } else {
+                    ev_name.as_str()
+                };
+                let keep_going = if ev == "endpoint" {
+                    if let Some(tx) = ep_tx.take() {
+                        let _ = tx.send(Ok(data.trim().to_string()));
+                    }
+                    true
+                } else if let Ok(val) = serde_json::from_str::<Value>(&data) {
+                    msg_tx.send(val).is_ok()
+                } else {
+                    true
+                };
+                ev_name.clear();
+                keep_going
+            };
+
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = dispatch(&mut event_name, &mut data_lines, &mut ep_tx);
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            if !dispatch(&mut event_name, &mut data_lines, &mut ep_tx) {
+                                break;
+                            }
+                        } else if trimmed.starts_with(':') {
+                            continue;
+                        } else {
+                            let (field, raw_val) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+                            let val = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+                            match field {
+                                "event" => event_name = val.trim().to_string(),
+                                "data" => data_lines.push(val.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(tx) = ep_tx.take() {
+                let _ = tx.send(Err(format!(
+                    "MCP SSE stream from {bg_url} closed before sending endpoint event"
+                )));
+            }
+        });
+
+        let raw_endpoint = match endpoint_rx.recv_timeout(timeout) {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!("timed out waiting for MCP SSE endpoint from {sse_url}"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "MCP SSE stream from {sse_url} closed before sending endpoint event"
+                ));
+            }
+        };
+        let post_url = resolve_sse_endpoint_url(&sse_url, &raw_endpoint)?;
+
+        let mut client = Self {
+            post_url,
+            headers,
+            rx: msg_rx,
+            next_id: 1,
+        };
+        client.initialize(timeout)?;
+        Ok(client)
+    }
+
+    fn post_rpc(
+        &self,
+        req_id: Option<u64>,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        let mut payload = json!({"jsonrpc": "2.0", "method": method});
+        if let Some(id) = req_id {
+            payload["id"] = json!(id);
+        }
+        if let Some(p) = params {
+            payload["params"] = p;
+        }
+
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let mut req = agent
+            .post(&self.post_url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream");
+        for (k, v) in &self.headers {
+            req = req.set(k, v);
+        }
+
+        let resp = match req.send_json(&payload) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                let mut err_body = String::new();
+                let _ = r.into_reader().take(4096).read_to_string(&mut err_body);
+                return Err(format!(
+                    "HTTP {code} from {}: {}",
+                    self.post_url,
+                    err_body.trim()
+                ));
+            }
+            Err(e) => return Err(format!("HTTP error calling {}: {e}", self.post_url)),
+        };
+
+        let ct = resp.content_type().to_ascii_lowercase();
+        let mut body = String::new();
+        let _ = resp
+            .into_reader()
+            .take(4 * 1024 * 1024)
+            .read_to_string(&mut body);
+
+        if req_id.is_none() {
+            return Ok(None);
+        }
+
+        // Standard legacy HTTP+SSE returns 202 Accepted ("Accepted" / empty) and delivers the
+        // JSON-RPC reply over the GET SSE stream. If a hybrid server returns the JSON-RPC reply
+        // inline in the POST response, accept it cleanly too.
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            if ct.contains("application/json") {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if parsed.get("id").and_then(Value::as_u64) == req_id
+                        && (parsed.get("result").is_some() || parsed.get("error").is_some())
+                    {
+                        return extract_rpc_result(parsed).map(Some);
+                    }
+                }
+            } else if ct.contains("text/event-stream") {
+                if let Ok(msg) = parse_mcp_sse_payload(trimmed, req_id) {
+                    if msg.get("id").and_then(Value::as_u64) == req_id {
+                        return extract_rpc_result(msg).map(Some);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let deadline = Instant::now() + timeout;
+        if let Some(inline) = self.post_rpc(Some(id), method, Some(params), timeout)? {
+            return Ok(inline);
+        }
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("timed out waiting for MCP {method}"));
+            }
+            match self.rx.recv_timeout(deadline - now) {
+                Ok(msg) => {
+                    if msg.get("id").and_then(Value::as_u64) == Some(id)
+                        && (msg.get("result").is_some() || msg.get("error").is_some())
+                    {
+                        return extract_rpc_result(msg);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!("timed out waiting for MCP {method}"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("MCP SSE stream closed during {method}"));
+                }
+            }
+        }
+    }
+
+    fn initialize(&mut self, timeout: Duration) -> Result<(), String> {
+        let _ = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "nib", "version": env!("CARGO_PKG_VERSION")}
+            }),
+            timeout,
+        )?;
+        let _ = self.post_rpc(None, "notifications/initialized", None, timeout);
+        Ok(())
+    }
+
+    fn list_tools(&mut self, timeout: Duration) -> Result<Vec<Value>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let params = match cursor {
+                Some(ref c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let res = self.request("tools/list", params, timeout)?;
+            if let Some(arr) = res.get("tools").and_then(Value::as_array) {
+                all.extend(arr.iter().cloned());
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    fn call_tool(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            timeout,
+        )
+    }
+}
+
 enum McpClient {
     Stdio(StdioClient),
     Http(HttpClient),
+    Sse(SseClient),
 }
 
 impl McpClient {
@@ -577,6 +923,7 @@ impl McpClient {
         match self {
             McpClient::Stdio(c) => c.list_tools(timeout),
             McpClient::Http(c) => c.list_tools(timeout),
+            McpClient::Sse(c) => c.list_tools(timeout),
         }
     }
 
@@ -584,6 +931,7 @@ impl McpClient {
         match self {
             McpClient::Stdio(c) => c.call_tool(tool, arguments, timeout),
             McpClient::Http(c) => c.call_tool(tool, arguments, timeout),
+            McpClient::Sse(c) => c.call_tool(tool, arguments, timeout),
         }
     }
 }
@@ -653,11 +1001,40 @@ impl McpManager {
                     }
                 }
                 McpTransport::Http { url, headers } => {
-                    match HttpClient::connect(url, headers, timeout) {
+                    match HttpClient::connect(url.clone(), headers.clone(), timeout) {
                         Ok(c) => McpClient::Http(c),
-                        Err(e) => {
-                            eprintln!("nib: mcp server {name}: {e}");
-                            continue;
+                        Err(http_err) => {
+                            if should_fallback_to_sse(&url, &http_err) {
+                                match SseClient::connect(url, headers, timeout) {
+                                    Ok(c) => McpClient::Sse(c),
+                                    Err(sse_err) => {
+                                        eprintln!("nib: mcp server {name}: {http_err} (SSE fallback failed: {sse_err})");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                eprintln!("nib: mcp server {name}: {http_err}");
+                                continue;
+                            }
+                        }
+                    }
+                }
+                McpTransport::Sse { url, headers } => {
+                    match SseClient::connect(url.clone(), headers.clone(), timeout) {
+                        Ok(c) => McpClient::Sse(c),
+                        Err(sse_err) => {
+                            if sse_err.starts_with("HTTP 405 ") {
+                                match HttpClient::connect(url, headers, timeout) {
+                                    Ok(c) => McpClient::Http(c),
+                                    Err(http_err) => {
+                                        eprintln!("nib: mcp server {name}: {sse_err} (HTTP fallback failed: {http_err})");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                eprintln!("nib: mcp server {name}: {sse_err}");
+                                continue;
+                            }
                         }
                     }
                 }
@@ -866,5 +1243,70 @@ mod tests {
         }];
         assert_eq!(unique_exposed_name("srv", "ping", &existing), "mcp__srv__ping_2");
         assert!(unique_exposed_name(&"a".repeat(50), &"b".repeat(50), &[]).len() <= 64);
+    }
+
+    #[test]
+    fn test_mcp_sse_config_and_endpoint_resolution() {
+        let base = env::temp_dir().join(format!(
+            "nib-mcp-sse-cfg-{}-{}",
+            std::process::id(),
+            super::super::now_ms()
+        ));
+        let root = base.join("project");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        fs::write(
+            root.join(".agents/mcp-settings.json"),
+            r#"{
+                "mcpServers": {
+                    "playwright": {
+                        "type": "sse",
+                        "url": "http://playwright-mcp:3080/sse",
+                        "headers": {"X-Trace": "${TRACE_ID:-t1}"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let servers = load_mcp_servers(&root, None, &|_| None);
+        assert_eq!(
+            servers.get("playwright"),
+            Some(&McpServerConfig {
+                name: "playwright".into(),
+                transport: McpTransport::Sse {
+                    url: "http://playwright-mcp:3080/sse".into(),
+                    headers: BTreeMap::from([("X-Trace".into(), "t1".into())]),
+                }
+            })
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(
+            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "/sse?sessionId=abc-123").unwrap(),
+            "http://playwright-mcp:3080/sse?sessionId=abc-123"
+        );
+        assert_eq!(
+            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "/messages?sessionId=42").unwrap(),
+            "http://127.0.0.1:8080/messages?sessionId=42"
+        );
+        assert_eq!(
+            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "messages?sessionId=42").unwrap(),
+            "http://127.0.0.1:8080/v1/messages?sessionId=42"
+        );
+        assert_eq!(
+            resolve_sse_endpoint_url("http://127.0.0.1:8080/sse", "?sessionId=42").unwrap(),
+            "http://127.0.0.1:8080/sse?sessionId=42"
+        );
+        assert_eq!(
+            resolve_sse_endpoint_url("https://mcp.example.com/sse", "//mcp.example.com:8443/msg").unwrap(),
+            "https://mcp.example.com:8443/msg"
+        );
+        assert_eq!(
+            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "http://other:9000/rpc").unwrap(),
+            "http://other:9000/rpc"
+        );
+        assert!(should_fallback_to_sse(
+            "http://playwright-mcp:3080/sse",
+            "HTTP 400 from http://playwright-mcp:3080/sse: Missing sessionId"
+        ));
     }
 }
