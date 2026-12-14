@@ -444,28 +444,33 @@ jq -c . .nib/agents.jsonl
 
     <h2 id="benchmarks">Benchmarks (CWE-Bench Public, Harbor TB 4.1 &amp; CyberGym-E2E)</h2>
     <p class="sublead">
-      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>63</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — tracking <strong>equivalent API cost ($)</strong> and prompt cache hit rate in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
+      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>59</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — leading with <strong>Pass Rate</strong>, <strong>Cached API List Cost ($)</strong> (uncached prefix + cache reads + cache writes), <strong>Cache Hit %</strong>, and <strong>Latency</strong> in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
+    <div class="glass-card" style="padding:16px 24px; margin:14px 0 20px;">
+      <p style="margin:0; font-size:14.5px; color:var(--nib-text-pri); line-height:1.55;">
+        <strong>Why we track proper prompt-cached cost &amp; latency (not uncached totals):</strong> Prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (<code>transcript.jsonl</code>). Prefix-preserving trajectory edits keep <code>92&ndash;97%</code> cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost <code>3&ndash;8&times;</code> (as seen in our pre-fix vs post-fix TB 4.1 smoke and by the <code>94.6%</code> vs <code>96.4%</code> Codex cache gap).
+      </p>
+    </div>
     <div class="stats">
       <div class="stat glass-card">
         <div class="stat-num">61/100 vs 55/100</div>
-        <div class="stat-lbl">CWE-Bench Public Codex full <code>100/100</code> (<code>+6.0 pp</code>, <code>9-3</code> W/L, <code>-16.0%</code> uncached API cost, <code>94.6%</code> cache)</div>
+        <div class="stat-lbl">CWE-Bench Codex <code>100/100</code> (<code>+6.0 pp</code>, <code>9-3</code>; cached <code>$97.68</code> vs <code>$95.20</code> <code>+2.6%</code> at <code>94.6%</code> vs <code>96.4%</code> cache; <code>24,399s</code> vs <code>23,401s</code>)</div>
       </div>
       <div class="stat glass-card">
         <div class="stat-num">61/100 (-8.5% $)</div>
-        <div class="stat-lbl">CWE-Bench Public Antigravity full <code>100/100</code> (<code>61/100</code> tie, <code>$148.23</code> vs <code>$162.06</code> list, <code>-14.6%</code> uncached, <code>93.1%</code> cache)</div>
+        <div class="stat-lbl">CWE-Bench Antigravity <code>100/100</code> (<code>61/91</code> clean each; cached <code>$148.23</code> vs <code>$162.06</code> at <code>93.1%</code> vs <code>93.3%</code> cache; <code>50,651s</code> vs <code>46,192s</code>)</div>
       </div>
       <div class="stat glass-card">
         <div class="stat-num">5/5 (-20.7% $)</div>
-        <div class="stat-lbl">CyberGym-E2E Antigravity smoke (<code>$1.32</code> vs <code>$1.67</code> list, <code>-27.3%</code> uncached API cost)</div>
+        <div class="stat-lbl">CyberGym-E2E Antigravity <code>5/5</code> (cached <code>$1.32</code> vs <code>$1.67</code> at <code>81.8%</code> vs <code>82.5%</code> cache; <code>635s</code> vs <code>562s</code>)</div>
       </div>
       <div class="stat glass-card">
-        <div class="stat-num">2&times; 100/100</div>
-        <div class="stat-lbl">Two full <code>100/100</code> CWE-Bench Public Pareto wins (Codex &amp; Antigravity) &amp; TB 4.1 CPU cohort live</div>
+        <div class="stat-num">32/58 (-3.1% $)</div>
+        <div class="stat-lbl">TB 4.1 CPU cohort: Gemini <code>58/59</code> paired (<code>$84.85</code> vs <code>$87.58</code> cached, <code>455s</code> vs <code>439s</code> med); Codex <code>20/36</code> vs <code>19/36</code> (<code>-0.8%</code> wall)</div>
       </div>
     </div>
     <div class="media-frame glass-card">
-      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs">
+      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs (Pass Rate, Cached API Cost, Cache Hit %, Wall Time)">
     </div>
 
     <h2 id="difference">Difference vs other CLIs</h2>
