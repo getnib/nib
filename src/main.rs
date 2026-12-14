@@ -5688,6 +5688,7 @@ impl Agent {
                     ("Authorization".into(), format!("Bearer {}", auth.access_token)),
                     ("User-Agent".into(), "codex_cli_rs/0.177.3".into()),
                     ("originator".into(), "codex_cli_rs".into()),
+                    ("session_id".into(), self.codex_session_id.clone()),
                     ("session-id".into(), self.codex_session_id.clone()),
                     ("thread-id".into(), self.codex_session_id.clone()),
                     ("x-client-request-id".into(), self.codex_session_id.clone()),
@@ -5797,6 +5798,7 @@ impl Agent {
             if let Err(e) = self.codex_ws.as_mut().expect("codex_ws initialized").conn.send_text(&payload_str) {
                 self.codex_ws = None;
                 if reused_conn && stale_reconnects == 0 {
+                    self.event("codex_ws_reconnect", json!({"reason": "send", "error": truncate(&e.to_string(), 200)}));
                     stale_reconnects += 1;
                     force_full = true;
                     continue;
@@ -5928,6 +5930,7 @@ impl Agent {
                         }
                         force_full = true;
                         if stale_reconnects == 0 {
+                            self.event("codex_ws_reconnect", json!({"reason": "previous_response_id", "error": truncate(&message, 200)}));
                             stale_reconnects += 1;
                             continue;
                         }
@@ -5966,6 +5969,7 @@ impl Agent {
                 ReadStop::WsErr(e) => {
                     self.codex_ws = None;
                     if reused_conn && !received_any_event && stale_reconnects == 0 {
+                        self.event("codex_ws_reconnect", json!({"reason": "read", "error": truncate(&e.to_string(), 200)}));
                         stale_reconnects += 1;
                         force_full = true;
                         continue;
@@ -13064,6 +13068,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         assert!(h1_lc.contains("authorization: bearer tok_ws_1"), "h1={h1}");
         assert!(h1_lc.contains("chatgpt-account-id: acct_ws_1"), "h1={h1}");
         assert!(h1_lc.contains("openai-beta: responses_websockets=2026-02-06"), "h1={h1}");
+        assert!(h1_lc.contains("session_id:"), "h1={h1}");
         assert!(h1_lc.contains("session-id:"), "h1={h1}");
         assert!(h1_lc.contains("thread-id:"), "h1={h1}");
         assert!(!h1_lc.contains("x-codex-turn-state:"), "h1={h1}");
@@ -13092,6 +13097,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(!evs.contains("codex_ws_fallback"), "unexpected ws fallback: {evs}");
         assert!(!evs.contains("model_error"), "unexpected model_error on silent idle reconnect: {evs}");
+        assert!(evs.contains("codex_ws_reconnect"), "expected codex_ws_reconnect telemetry: {evs}");
         assert_eq!(agent.msgs.last().unwrap()["content"], "ws_all_done");
         let meta = read_meta(&dir);
         assert_eq!(meta["tok_cached"], 1152 + 1280);
