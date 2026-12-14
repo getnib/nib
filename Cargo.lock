@@ -235,9 +235,14 @@ dependencies = [
 name = "nibsh"
 version = "0.2.9"
 dependencies = [
+ "base64",
  "libc",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "ureq",
+ "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

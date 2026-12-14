@@ -24,6 +24,7 @@ use std::{
 };
 
 mod mcp;
+mod ws;
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static INTERACTIVE_CTRL_C: AtomicBool = AtomicBool::new(false);
@@ -2601,15 +2602,273 @@ fn parse_anthropic_sse<R: BufRead>(
     Ok((resp, was_cancelled))
 }
 
+enum ResponsesEventOutcome {
+    Continue,
+    Completed,
+    Error {
+        status: Option<u16>,
+        code: Option<String>,
+        retry_after_s: Option<u64>,
+        message: String,
+    },
+}
+
+struct ResponsesParsed {
+    value: Value,
+    response_id: Option<String>,
+    assistant_items: Vec<Value>,
+}
+
+#[derive(Default)]
+struct ResponsesStreamAcc {
+    items_by_idx: BTreeMap<usize, Value>,
+    fallback_text: String,
+    completed: Option<Value>,
+    turn_state: Option<String>,
+}
+
+fn header_lookup_ci<'a>(headers: &'a Value, name: &str) -> Option<&'a Value> {
+    let obj = headers.as_object()?;
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case(name) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+impl ResponsesStreamAcc {
+    fn feed(
+        &mut self,
+        v: &Value,
+        on_text: &mut dyn FnMut(&str),
+        on_thinking: &mut dyn FnMut(&str),
+    ) -> ResponsesEventOutcome {
+        match v["type"].as_str().unwrap_or("") {
+            "codex.response.metadata" => {
+                if let Some(ts) = header_lookup_ci(&v["headers"], "x-codex-turn-state")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.turn_state = Some(ts.to_string());
+                }
+                ResponsesEventOutcome::Continue
+            }
+            "response.output_text.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                    on_text(d);
+                    self.fallback_text.push_str(d);
+                }
+                ResponsesEventOutcome::Continue
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                    on_thinking(d);
+                }
+                ResponsesEventOutcome::Continue
+            }
+            "response.output_item.done" => {
+                if v["item"].is_object() {
+                    let idx = v["output_index"].as_u64().unwrap_or(self.items_by_idx.len() as u64) as usize;
+                    self.items_by_idx.insert(idx, v["item"].clone());
+                }
+                ResponsesEventOutcome::Continue
+            }
+            "response.completed" | "response.incomplete" => {
+                self.completed = Some(if v["response"].is_object() {
+                    v["response"].clone()
+                } else {
+                    v.clone()
+                });
+                ResponsesEventOutcome::Completed
+            }
+            "response.failed" => {
+                let err = &v["response"]["error"];
+                let status = v["status"].as_u64().map(|n| n as u16);
+                let code = err["code"].as_str().map(String::from);
+                let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+                ResponsesEventOutcome::Error {
+                    status,
+                    code,
+                    retry_after_s: None,
+                    message: format!("model error: {}", truncate(&msg, 600)),
+                }
+            }
+            "error" => {
+                let status = v["status"].as_u64().map(|n| n as u16);
+                let code = v["error"]["code"]
+                    .as_str()
+                    .or_else(|| v["code"].as_str())
+                    .map(String::from);
+                let retry_after_s = header_lookup_ci(&v["headers"], "retry-after").and_then(|val| match val {
+                    Value::String(s) => parse_retry_after(Some(s.as_str())),
+                    Value::Number(n) => n.as_u64().map(|s| s.clamp(1, 300)),
+                    _ => None,
+                });
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["message"].as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| v.to_string());
+                ResponsesEventOutcome::Error {
+                    status,
+                    code,
+                    retry_after_s,
+                    message: format!("model error: {}", truncate(&msg, 600)),
+                }
+            }
+            _ => ResponsesEventOutcome::Continue,
+        }
+    }
+
+    fn finish(self) -> Result<ResponsesParsed, String> {
+        let Some(resp_obj) = self.completed else {
+            return Err("responses stream ended before response.completed".into());
+        };
+        let response_id = resp_obj["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let output_items: Vec<Value> = if !self.items_by_idx.is_empty() {
+            self.items_by_idx.into_values().collect()
+        } else {
+            resp_obj["output"].as_array().cloned().unwrap_or_default()
+        };
+        let mut texts = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut reasoning_items = Vec::new();
+        for item in &output_items {
+            match item["type"].as_str().unwrap_or("") {
+                "reasoning" => {
+                    if item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty()) {
+                        let mut clean = item.clone();
+                        if let Some(obj) = clean.as_object_mut() {
+                            obj.remove("id");
+                        }
+                        reasoning_items.push(clean);
+                    }
+                }
+                "message" => {
+                    if let Some(parts) = item["content"].as_array() {
+                        for p in parts {
+                            if matches!(p["type"].as_str(), Some("output_text") | Some("text") | None) {
+                                if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                                    texts.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                "function_call" => {
+                    let cid = item["call_id"]
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("fc_{}", tool_calls.len()));
+                    let name = item["name"].as_str().unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let args = match &item["arguments"] {
+                        Value::String(s) if !s.is_empty() => s.clone(),
+                        v if v.is_object() => v.to_string(),
+                        _ => "{}".into(),
+                    };
+                    tool_calls.push(json!({
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args}
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let final_text = if texts.is_empty() {
+            self.fallback_text
+        } else {
+            texts.concat()
+        };
+        // Mirror build_responses_input's exact assistant item order so incremental
+        // previous_response_id prefix matching stays bit-for-bit aligned.
+        let mut assistant_items = Vec::with_capacity(reasoning_items.len() + 1 + tool_calls.len());
+        assistant_items.extend(reasoning_items.iter().cloned());
+        if !final_text.is_empty() {
+            assistant_items.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": final_text}]
+            }));
+        }
+        for tc in &tool_calls {
+            assistant_items.push(json!({
+                "type": "function_call",
+                "call_id": tc["id"],
+                "name": tc["function"]["name"],
+                "arguments": tc["function"]["arguments"]
+            }));
+        }
+        let finish = if !tool_calls.is_empty() {
+            "tool_calls"
+        } else if resp_obj["status"].as_str() == Some("incomplete") {
+            "length"
+        } else {
+            "stop"
+        };
+        let mut msg = json!({"role": "assistant", "content": final_text});
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = json!(tool_calls);
+        }
+        if !reasoning_items.is_empty() {
+            msg["responses_reasoning"] = json!(reasoning_items);
+        }
+        let u = &resp_obj["usage"];
+        let pi = u["input_tokens"].as_u64().unwrap_or(0);
+        let cached = u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        let cw_raw = u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
+        let cw_ttl = u["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            + u["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+        let cw = cw_raw.max(cw_ttl);
+        let po = u["output_tokens"].as_u64().unwrap_or(0);
+        let prompt_tok = pi.max(cached);
+        let mut out = json!({
+            "choices": [{"finish_reason": finish, "message": msg}],
+            "usage": {
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": po,
+                "total_tokens": prompt_tok + po,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached,
+                    "cache_write_tokens": cw,
+                    "cache_write_5m_tokens": 0,
+                    "cache_write_1h_tokens": 0
+                }
+            }
+        });
+        if let Some(m) = nonempty_model(&resp_obj["model"]) {
+            out["model"] = json!(m);
+        }
+        Ok(ResponsesParsed {
+            value: out,
+            response_id,
+            assistant_items,
+        })
+    }
+}
+
 fn parse_responses_sse<R: BufRead>(
     mut reader: R,
     cancelled: &dyn Fn() -> bool,
     mut on_text: impl FnMut(&str),
     mut on_thinking: impl FnMut(&str),
 ) -> Result<(Value, bool), String> {
-    let mut items_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
-    let mut fallback_text = String::new();
-    let mut completed: Option<Value> = None;
+    let mut acc = ResponsesStreamAcc::default();
     let mut was_cancelled = false;
     let mut line = String::new();
     loop {
@@ -2644,146 +2903,14 @@ fn parse_responses_sse<R: BufRead>(
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        match v["type"].as_str().unwrap_or("") {
-            "response.output_text.delta" => {
-                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
-                    on_text(d);
-                    fallback_text.push_str(d);
-                }
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
-                    on_thinking(d);
-                }
-            }
-            "response.output_item.done" => {
-                if v["item"].is_object() {
-                    let idx = v["output_index"].as_u64().unwrap_or(items_by_idx.len() as u64) as usize;
-                    items_by_idx.insert(idx, v["item"].clone());
-                }
-            }
-            "response.completed" | "response.incomplete" => {
-                completed = Some(if v["response"].is_object() { v["response"].clone() } else { v.clone() });
-            }
-            "response.failed" => {
-                let err = &v["response"]["error"];
-                let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
-                return Err(format!("model error: {}", truncate(&msg, 600)));
-            }
-            "error" => {
-                let msg = v["error"]["message"]
-                    .as_str()
-                    .or_else(|| v["message"].as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| v.to_string());
-                return Err(format!("model error: {}", truncate(&msg, 600)));
-            }
-            _ => {}
+        if let ResponsesEventOutcome::Error { message, .. } = acc.feed(&v, &mut on_text, &mut on_thinking) {
+            return Err(message);
         }
     }
     if was_cancelled {
         return Ok((Value::Null, true));
     }
-    let Some(resp_obj) = completed else {
-        return Err("responses stream ended before response.completed".into());
-    };
-    let output_items: Vec<Value> = if !items_by_idx.is_empty() {
-        items_by_idx.into_values().collect()
-    } else {
-        resp_obj["output"].as_array().cloned().unwrap_or_default()
-    };
-    let mut texts = Vec::new();
-    let mut tool_calls = Vec::new();
-    let mut reasoning_items = Vec::new();
-    for item in &output_items {
-        match item["type"].as_str().unwrap_or("") {
-            "reasoning" => {
-                if item["encrypted_content"].as_str().is_some_and(|s| !s.is_empty()) {
-                    let mut clean = item.clone();
-                    if let Some(obj) = clean.as_object_mut() {
-                        obj.remove("id");
-                    }
-                    reasoning_items.push(clean);
-                }
-            }
-            "message" => {
-                if let Some(parts) = item["content"].as_array() {
-                    for p in parts {
-                        if matches!(p["type"].as_str(), Some("output_text") | Some("text") | None) {
-                            if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
-                                texts.push(t.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            "function_call" => {
-                let cid = item["call_id"]
-                    .as_str()
-                    .or_else(|| item["id"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("fc_{}", tool_calls.len()));
-                let name = item["name"].as_str().unwrap_or("");
-                if name.is_empty() {
-                    continue;
-                }
-                let args = match &item["arguments"] {
-                    Value::String(s) if !s.is_empty() => s.clone(),
-                    v if v.is_object() => v.to_string(),
-                    _ => "{}".into(),
-                };
-                tool_calls.push(json!({
-                    "id": cid,
-                    "type": "function",
-                    "function": {"name": name, "arguments": args}
-                }));
-            }
-            _ => {}
-        }
-    }
-    let final_text = if texts.is_empty() { fallback_text } else { texts.concat() };
-    let finish = if !tool_calls.is_empty() {
-        "tool_calls"
-    } else if resp_obj["status"].as_str() == Some("incomplete") {
-        "length"
-    } else {
-        "stop"
-    };
-    let mut msg = json!({"role": "assistant", "content": final_text});
-    if !tool_calls.is_empty() {
-        msg["tool_calls"] = json!(tool_calls);
-    }
-    if !reasoning_items.is_empty() {
-        msg["responses_reasoning"] = json!(reasoning_items);
-    }
-    let u = &resp_obj["usage"];
-    let pi = u["input_tokens"].as_u64().unwrap_or(0);
-    let cached = u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
-    let cw_raw = u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0);
-    let cw_ttl = u["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"].as_u64().unwrap_or(0)
-        + u["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"].as_u64().unwrap_or(0);
-    let cw = cw_raw.max(cw_ttl);
-    let po = u["output_tokens"].as_u64().unwrap_or(0);
-    let prompt_tok = pi.max(cached);
-    let mut out = json!({
-        "choices": [{"finish_reason": finish, "message": msg}],
-        "usage": {
-            "prompt_tokens": prompt_tok,
-            "completion_tokens": po,
-            "total_tokens": prompt_tok + po,
-            "prompt_tokens_details": {
-                "cached_tokens": cached,
-                "cache_write_tokens": cw,
-                "cache_write_5m_tokens": 0,
-                "cache_write_1h_tokens": 0
-            }
-        }
-    });
-    if let Some(m) = nonempty_model(&resp_obj["model"]) {
-        out["model"] = json!(m);
-    }
-    Ok((out, false))
+    acc.finish().map(|p| (p.value, false))
 }
 
 fn flush_preview_lines(
@@ -3721,6 +3848,31 @@ enum CodexDirectErr {
     Fatal(String),
 }
 
+enum WsAttemptErr {
+    FallbackHttp(String),
+    FallbackCli(String),
+    Fatal(String),
+}
+
+struct CodexWsState {
+    conn: ws::WsConn,
+    ws_url: String,
+    model: String,
+    effort: String,
+    tools_key: String,
+    last_response_id: Option<String>,
+    known_items: Vec<Value>,
+}
+
+struct CodexWsReq<'a> {
+    sub_model: &'a str,
+    ws_url: &'a str,
+    instructions: &'a str,
+    full_input: &'a [Value],
+    effort: &'a str,
+    tools: Option<&'a [Value]>,
+}
+
 struct TurnUsage {
     pi: u64,
     pc: u64,
@@ -3798,6 +3950,8 @@ struct Agent {
     codex_turn_state: Option<String>,
     codex_cookies: BTreeMap<String, String>,
     codex_http: Option<ureq::Agent>,
+    codex_ws: Option<CodexWsState>,
+    codex_ws_disabled: bool,
 }
 
 impl Agent {
@@ -5183,6 +5337,7 @@ impl Agent {
         self.sub_session = None;
         self.codex_turn_state = None;
         self.codex_cookies.clear();
+        self.codex_ws = None;
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -5240,14 +5395,64 @@ impl Agent {
             .collect()
     }
 
+    fn codex_ws_explicit(&self) -> Option<bool> {
+        match &self.cfg["codex_ws"] {
+            Value::Bool(b) => return Some(*b),
+            Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") => {
+                return Some(false);
+            }
+            Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") => {
+                return Some(true);
+            }
+            _ => {}
+        }
+        match env::var("NIB_CODEX_WS").ok().as_deref().map(str::trim) {
+            Some("0" | "false" | "FALSE" | "off" | "OFF") => Some(false),
+            Some("1" | "true" | "TRUE" | "on" | "ON") => Some(true),
+            _ => None,
+        }
+    }
+
+    fn codex_ws_should_use(&self, url: &str) -> bool {
+        if self.codex_ws_disabled {
+            return false;
+        }
+        match self.codex_ws_explicit() {
+            Some(false) => false,
+            Some(true) => ws::http_to_ws_url(url).is_some_and(|w| !ws::proxy_blocks_ws(&w)),
+            None => {
+                let default_on =
+                    url.starts_with("wss://") || url.starts_with("ws://") || url.starts_with("https://");
+                default_on && ws::http_to_ws_url(url).is_some_and(|w| !ws::proxy_blocks_ws(&w))
+            }
+        }
+    }
+
+    fn capture_codex_cookie_str(&mut self, raw: &str) {
+        let pair = raw.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                self.codex_cookies.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+
     fn capture_codex_cookies(&mut self, r: &ureq::Response) {
         for raw in r.all("set-cookie") {
-            let pair = raw.split(';').next().unwrap_or("").trim();
-            if let Some((k, v)) = pair.split_once('=') {
-                let k = k.trim();
-                let v = v.trim();
-                if !k.is_empty() && !v.is_empty() {
-                    self.codex_cookies.insert(k.to_string(), v.to_string());
+            self.capture_codex_cookie_str(raw);
+        }
+    }
+
+    fn capture_codex_headers(&mut self, headers: &[(String, String)]) {
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                self.capture_codex_cookie_str(v);
+            } else if k.eq_ignore_ascii_case("x-codex-turn-state") {
+                let ts = v.trim();
+                if !ts.is_empty() {
+                    self.codex_turn_state = Some(ts.to_string());
                 }
             }
         }
@@ -5391,6 +5596,365 @@ impl Agent {
         (String::new(), input)
     }
 
+    fn call_codex_responses_ws_with(
+        &mut self,
+        auth: &CodexAuth,
+        req: &CodexWsReq<'_>,
+        indicator: &mut ThinkingIndicator,
+    ) -> Result<(Value, bool), WsAttemptErr> {
+        let tools_key = req
+            .tools
+            .and_then(|t| serde_json::to_string(t).ok())
+            .unwrap_or_default();
+        let mut last = String::new();
+        let mut limited = false;
+        let mut retry_after_s: Option<u64> = None;
+        let mut attempt = 0u64;
+        let mut stale_reconnects = 0u32;
+        let mut force_full = false;
+        loop {
+            if self.cancelled() {
+                self.codex_ws = None;
+                return Err(WsAttemptErr::Fatal("interrupted by user".into()));
+            }
+            let max_attempts = if limited { 5 } else { 3 };
+            if attempt >= max_attempts {
+                break;
+            }
+            if attempt > 0 {
+                let s = if let Some(ra) = retry_after_s.take() {
+                    ra
+                } else if limited {
+                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
+                } else {
+                    2u64.pow(attempt as u32)
+                };
+                let cancel_flag = self.cancel.clone();
+                let use_global = self.use_global_cancel;
+                if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
+                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+                }) {
+                    self.codex_ws = None;
+                    return Err(WsAttemptErr::Fatal("interrupted by user".into()));
+                }
+                *indicator =
+                    ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
+            }
+            let Some(req_timeout) = self.request_timeout_for_budget() else {
+                self.codex_ws = None;
+                return Err(WsAttemptErr::Fatal(
+                    "max_minutes budget exhausted during model request".into(),
+                ));
+            };
+
+            if let Some(ref st) = self.codex_ws {
+                if st.ws_url != req.ws_url
+                    || st.model != req.sub_model
+                    || st.effort != req.effort
+                    || st.tools_key != tools_key
+                {
+                    self.codex_ws = None;
+                }
+            }
+            let reused_conn = self.codex_ws.is_some();
+
+            if self.codex_ws.is_none() {
+                let mut hdrs: Vec<(String, String)> = vec![
+                    ("Authorization".into(), format!("Bearer {}", auth.access_token)),
+                    ("User-Agent".into(), "codex_cli_rs/0.177.3".into()),
+                    ("originator".into(), "codex_cli_rs".into()),
+                    ("session-id".into(), self.codex_session_id.clone()),
+                    ("thread-id".into(), self.codex_session_id.clone()),
+                    ("x-client-request-id".into(), self.codex_session_id.clone()),
+                    ("x-codex-window-id".into(), format!("{}:0", self.codex_session_id)),
+                    ("OpenAI-Beta".into(), "responses_websockets=2026-02-06".into()),
+                ];
+                if let Some(ref acct) = auth.account_id {
+                    hdrs.push(("ChatGPT-Account-Id".into(), acct.clone()));
+                }
+                if let Some(ref ts) = self.codex_turn_state {
+                    hdrs.push(("x-codex-turn-state".into(), ts.clone()));
+                }
+                if let Some(cookie_hdr) = self.codex_cookie_header() {
+                    hdrs.push(("Cookie".into(), cookie_hdr));
+                }
+                let connect_timeout = req_timeout.min(Duration::from_secs(30));
+                match ws::WsConn::connect(req.ws_url, &hdrs, connect_timeout) {
+                    Ok((conn, resp_hdrs)) => {
+                        self.capture_codex_headers(&resp_hdrs);
+                        self.codex_ws = Some(CodexWsState {
+                            conn,
+                            ws_url: req.ws_url.to_string(),
+                            model: req.sub_model.to_string(),
+                            effort: req.effort.to_string(),
+                            tools_key: tools_key.clone(),
+                            last_response_id: None,
+                            known_items: Vec::new(),
+                        });
+                    }
+                    Err(ws::WsError::HandshakeStatus { status, headers, body }) => {
+                        self.capture_codex_headers(&headers);
+                        let msg = format!("WS HTTP {status}: {}", truncate(&body, 600));
+                        if status == 401 {
+                            return Err(WsAttemptErr::FallbackCli(msg));
+                        }
+                        if status == 429 {
+                            retry_after_s = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                                .and_then(|(_, v)| parse_retry_after(Some(v.as_str())));
+                            limited = true;
+                            last = msg;
+                            self.event("model_error", json!({"attempt": attempt, "error": last}));
+                            attempt += 1;
+                            continue;
+                        }
+                        if status >= 500 || status == 408 {
+                            last = msg;
+                            self.event("model_error", json!({"attempt": attempt, "error": last}));
+                            attempt += 1;
+                            continue;
+                        }
+                        self.codex_ws_disabled = true;
+                        return Err(WsAttemptErr::FallbackHttp(msg));
+                    }
+                    Err(ws::WsError::Cancelled) => {
+                        return Err(WsAttemptErr::Fatal("interrupted by user".into()));
+                    }
+                    Err(e) => {
+                        return Err(WsAttemptErr::FallbackHttp(format!("ws connect: {e}")));
+                    }
+                }
+            }
+
+            let (use_prev_id, payload_str) = {
+                let st = self.codex_ws.as_ref().expect("codex_ws initialized");
+                let prev = if !force_full {
+                    st.last_response_id.as_ref().and_then(|pid| {
+                        let klen = st.known_items.len();
+                        if klen > 0
+                            && req.full_input.len() > klen
+                            && req.full_input[..klen] == st.known_items[..]
+                        {
+                            Some((pid.clone(), &req.full_input[klen..]))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let payload_input = match &prev {
+                    Some((_, delta)) => Value::Array(delta.to_vec()),
+                    None => Value::Array(req.full_input.to_vec()),
+                };
+                let mut payload = json!({
+                    "type": "response.create",
+                    "model": req.sub_model,
+                    "instructions": req.instructions,
+                    "input": payload_input,
+                    "reasoning": {"effort": req.effort},
+                    "store": false,
+                    "include": ["reasoning.encrypted_content"],
+                    "prompt_cache_key": self.codex_session_id,
+                });
+                if let Some((ref pid, _)) = prev {
+                    payload["previous_response_id"] = json!(pid);
+                }
+                if let Some(ts) = req.tools {
+                    payload["tools"] = Value::Array(ts.to_vec());
+                    payload["tool_choice"] = json!("auto");
+                    payload["parallel_tool_calls"] = json!(true);
+                }
+                (prev.is_some(), payload.to_string())
+            };
+
+            if let Err(e) = self.codex_ws.as_mut().expect("codex_ws initialized").conn.send_text(&payload_str) {
+                self.codex_ws = None;
+                if reused_conn && stale_reconnects == 0 {
+                    stale_reconnects += 1;
+                    force_full = true;
+                    continue;
+                }
+                last = format!("ws send: {e}");
+                self.event("model_error", json!({"attempt": attempt, "error": last}));
+                attempt += 1;
+                continue;
+            }
+
+            let interactive = self.interactive;
+            let mut streamed = false;
+            let cancel_flag = self.cancel.clone();
+            let use_global = self.use_global_cancel;
+            let is_canc = || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
+            let acp_sink = self.acp_sink.clone();
+            let deadline = Instant::now() + req_timeout;
+            let mut acc = ResponsesStreamAcc::default();
+            let mut received_any_event = false;
+
+            enum ReadStop {
+                Completed,
+                ApiErr {
+                    status: Option<u16>,
+                    code: Option<String>,
+                    retry_after_s: Option<u64>,
+                    message: String,
+                },
+                WsErr(ws::WsError),
+            }
+
+            let stop = {
+                let conn = &mut self.codex_ws.as_mut().expect("codex_ws initialized").conn;
+                loop {
+                    match conn.read_text(deadline, &is_canc) {
+                        Ok(txt) => {
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+                            let ev_type = v["type"].as_str().unwrap_or("");
+                            if matches!(
+                                ev_type,
+                                "response.created"
+                                    | "response.in_progress"
+                                    | "response.output_item.added"
+                                    | "response.output_item.done"
+                                    | "response.output_text.delta"
+                                    | "response.reasoning_summary_text.delta"
+                                    | "response.reasoning_text.delta"
+                                    | "response.completed"
+                                    | "response.incomplete"
+                                    | "response.failed"
+                                    | "error"
+                            ) {
+                                received_any_event = true;
+                            }
+                            let mut on_text = |chunk: &str| {
+                                stream_text_delta(acp_sink.as_ref(), interactive, indicator, &mut streamed, chunk);
+                            };
+                            let mut on_thinking = |chunk: &str| {
+                                indicator.pulse_thinking(chunk);
+                            };
+                            match acc.feed(&v, &mut on_text, &mut on_thinking) {
+                                ResponsesEventOutcome::Continue => {}
+                                ResponsesEventOutcome::Completed => break ReadStop::Completed,
+                                ResponsesEventOutcome::Error {
+                                    status,
+                                    code,
+                                    retry_after_s,
+                                    message,
+                                } => {
+                                    break ReadStop::ApiErr {
+                                        status,
+                                        code,
+                                        retry_after_s,
+                                        message,
+                                    };
+                                }
+                            }
+                        }
+                        Err(e) => break ReadStop::WsErr(e),
+                    }
+                }
+            };
+
+            if let Some(ts) = acc.turn_state.take() {
+                self.codex_turn_state = Some(ts);
+            }
+
+            match stop {
+                ReadStop::Completed => match acc.finish() {
+                    Ok(parsed) => {
+                        if let Some(ref mut st) = self.codex_ws {
+                            st.last_response_id = parsed.response_id;
+                            let mut next_known = req.full_input.to_vec();
+                            next_known.extend(parsed.assistant_items);
+                            st.known_items = next_known;
+                        }
+                        return Ok((parsed.value, streamed));
+                    }
+                    Err(e) => {
+                        self.codex_ws = None;
+                        if failure_reason(&e) == "context_overflow" {
+                            return Err(WsAttemptErr::Fatal(e));
+                        }
+                        last = e;
+                    }
+                },
+                ReadStop::ApiErr {
+                    status,
+                    code,
+                    retry_after_s: ra,
+                    message,
+                } => {
+                    if failure_reason(&message) == "context_overflow" {
+                        self.codex_ws = None;
+                        return Err(WsAttemptErr::Fatal(message));
+                    }
+                    let is_prev_err = use_prev_id
+                        && (matches!(status, Some(400 | 404))
+                            || code
+                                .as_deref()
+                                .is_some_and(|c| c.to_ascii_lowercase().contains("previous_response"))
+                            || message.to_ascii_lowercase().contains("previous_response"));
+                    if is_prev_err {
+                        if let Some(ref mut st) = self.codex_ws {
+                            st.last_response_id = None;
+                            st.known_items.clear();
+                        }
+                        force_full = true;
+                        if stale_reconnects == 0 {
+                            stale_reconnects += 1;
+                            continue;
+                        }
+                        last = message;
+                        self.event("model_error", json!({"attempt": attempt, "error": last}));
+                        attempt += 1;
+                        continue;
+                    }
+                    if matches!(status, Some(400 | 422)) && self.should_trigger_transcript_revert() {
+                        self.codex_ws = None;
+                        return Err(WsAttemptErr::Fatal(message));
+                    }
+                    if status == Some(401) {
+                        self.codex_ws = None;
+                        return Err(WsAttemptErr::FallbackCli(message));
+                    }
+                    if status == Some(429) {
+                        limited = true;
+                        retry_after_s = ra;
+                        last = message;
+                        self.event("model_error", json!({"attempt": attempt, "error": last}));
+                        attempt += 1;
+                        continue;
+                    }
+                    if status.is_some_and(|c| c < 500 && c != 429 && c != 408) {
+                        self.codex_ws = None;
+                        return Err(WsAttemptErr::FallbackHttp(message));
+                    }
+                    self.codex_ws = None;
+                    last = message;
+                }
+                ReadStop::WsErr(ws::WsError::Cancelled) => {
+                    self.codex_ws = None;
+                    return Err(WsAttemptErr::Fatal("interrupted by user".into()));
+                }
+                ReadStop::WsErr(e) => {
+                    self.codex_ws = None;
+                    if reused_conn && !received_any_event && stale_reconnects == 0 {
+                        stale_reconnects += 1;
+                        force_full = true;
+                        continue;
+                    }
+                    last = format!("{e}");
+                }
+            }
+            self.event("model_error", json!({"attempt": attempt, "error": last}));
+            attempt += 1;
+        }
+        self.codex_ws = None;
+        Err(WsAttemptErr::FallbackHttp(last))
+    }
+
     fn call_codex_responses_with(&mut self, sub_model: &str, indicator: &mut ThinkingIndicator) -> Result<(Value, bool), CodexDirectErr> {
         if self.codex_session_id.is_empty() {
             self.codex_session_id = new_uuid_v4(&self.dir);
@@ -5405,11 +5969,40 @@ impl Agent {
             .unwrap_or_else(|| DEFAULT_CODEX_RESPONSES_URL.into());
         let (instructions, input) = self.build_responses_input();
         let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
+        let tools_opt = if no_tools { None } else { Some(self.build_responses_tools()) };
         let effort = self.cfg["reasoning_effort"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("medium");
+            .unwrap_or("medium")
+            .to_string();
+
+        if self.codex_ws_should_use(&url) {
+            if let Some(ws_url) = ws::http_to_ws_url(&url) {
+                let ws_req = CodexWsReq {
+                    sub_model,
+                    ws_url: &ws_url,
+                    instructions: &instructions,
+                    full_input: &input,
+                    effort: &effort,
+                    tools: tools_opt.as_deref(),
+                };
+                match self.call_codex_responses_ws_with(&auth, &ws_req, indicator) {
+                    Ok(res) => return Ok(res),
+                    Err(WsAttemptErr::Fatal(e)) => return Err(CodexDirectErr::Fatal(e)),
+                    Err(WsAttemptErr::FallbackCli(e)) => return Err(CodexDirectErr::Fallback(e)),
+                    Err(WsAttemptErr::FallbackHttp(reason)) => {
+                        self.codex_ws = None;
+                        self.event(
+                            "codex_ws_fallback",
+                            json!({"model": sub_model, "reason": truncate(&reason, 200)}),
+                        );
+                    }
+                }
+            }
+        }
+
+        let http_url = ws::ws_to_http_url(&url);
         let mut body = json!({
             "model": sub_model,
             "instructions": instructions,
@@ -5420,8 +6013,8 @@ impl Agent {
             "stream": true,
             "prompt_cache_key": self.codex_session_id,
         });
-        if !no_tools {
-            body["tools"] = Value::Array(self.build_responses_tools());
+        if let Some(tools) = tools_opt {
+            body["tools"] = Value::Array(tools);
             body["parallel_tool_calls"] = json!(true);
         }
 
@@ -5459,12 +6052,16 @@ impl Agent {
             };
             let client = self.codex_http.get_or_insert_with(|| ureq::AgentBuilder::new().build());
             let mut req = client
-                .post(&url)
+                .post(&http_url)
                 .timeout(req_timeout)
                 .set("Authorization", &format!("Bearer {}", auth.access_token))
                 .set("User-Agent", "codex_cli_rs/0.177.3")
                 .set("originator", "codex_cli_rs")
                 .set("session_id", &self.codex_session_id)
+                .set("session-id", &self.codex_session_id)
+                .set("thread-id", &self.codex_session_id)
+                .set("x-client-request-id", &self.codex_session_id)
+                .set("x-codex-window-id", &format!("{}:0", self.codex_session_id))
                 .set("Accept", "text/event-stream");
             if let Some(ref acct) = auth.account_id {
                 req = req.set("ChatGPT-Account-Id", acct);
@@ -5867,6 +6464,7 @@ impl Agent {
                                 self.sub_session = None;
                                 self.codex_turn_state = None;
                                 self.codex_cookies.clear();
+                                self.codex_ws = None;
                                 self.turn = self.turn.saturating_sub(1);
                                 self.event("transcript_edit_reverted", json!({"error": truncate(&e, 400)}));
                                 self.push_msg(json!({
@@ -6645,6 +7243,8 @@ fn open_agent_with_state(
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
         codex_http: None,
+        codex_ws: None,
+        codex_ws_disabled: false,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
     let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
@@ -6725,6 +7325,8 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
         codex_http: None,
+        codex_ws: None,
+        codex_ws_disabled: false,
     }
 }
 
@@ -7915,6 +8517,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.codex_session_id = new_uuid_v4(&agent.dir);
             agent.codex_turn_state = None;
             agent.codex_cookies.clear();
+            agent.codex_ws = None;
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
@@ -8524,6 +9127,8 @@ mod tests {
             codex_turn_state: None,
             codex_cookies: BTreeMap::new(),
             codex_http: None,
+            codex_ws: None,
+            codex_ws_disabled: false,
         }
     }
 
@@ -12237,6 +12842,316 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let evs = fs::read_to_string(fb_dir.join("events.jsonl")).unwrap();
         assert!(evs.contains("\"kind\":\"codex_direct_fallback\""), "events={evs}");
         assert_eq!(fb_agent.msgs.last().unwrap()["content"], "cli_fb_done");
+    }
+
+    fn ws_test_read_http_req(sock: &mut std::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = sock.read(&mut tmp).unwrap();
+            assert!(n > 0, "unexpected eof reading http headers");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..hdr_end - 4]).to_string();
+        let req_line = head.lines().next().unwrap_or("").to_string();
+        (req_line, head)
+    }
+
+    fn ws_test_accept(sock: &mut std::net::TcpStream, head: &str, extra_hdrs: &[(&str, &str)]) {
+        let key = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("sec-websocket-key") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("missing Sec-WebSocket-Key");
+        let accept = ws::expected_accept_key(&key);
+        let mut resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n"
+        );
+        for (k, v) in extra_hdrs {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str("\r\n");
+        sock.write_all(resp.as_bytes()).unwrap();
+        sock.flush().unwrap();
+    }
+
+    fn ws_test_read_json(sock: &mut std::net::TcpStream) -> Value {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).unwrap();
+        let opcode = hdr[0] & 0x0F;
+        assert_eq!(opcode, 0x1, "expected text frame");
+        assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
+        let len_code = hdr[1] & 0x7F;
+        let len = match len_code {
+            0..=125 => len_code as usize,
+            126 => {
+                let mut b = [0u8; 2];
+                sock.read_exact(&mut b).unwrap();
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                sock.read_exact(&mut b).unwrap();
+                u64::from_be_bytes(b) as usize
+            }
+            _ => unreachable!(),
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    fn ws_test_send_frame(sock: &mut std::net::TcpStream, opcode: u8, payload: &[u8]) {
+        let mut out = Vec::new();
+        out.push(0x80 | (opcode & 0x0F));
+        let len = payload.len();
+        if len < 126 {
+            out.push(len as u8);
+        } else if len <= 65535 {
+            out.push(126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).unwrap();
+        sock.flush().unwrap();
+    }
+
+    fn ws_test_send_json(sock: &mut std::net::TcpStream, v: &Value) {
+        let s = v.to_string();
+        ws_test_send_frame(sock, 0x1, s.as_bytes());
+    }
+
+    #[test]
+    fn test_codex_ws_persistent_incremental_reconnect_and_fallback() {
+        let tmp = TempDir::new("codex-ws-direct");
+        let root = &tmp.0;
+        let auth_path = root.join("auth.json");
+        fs::write(
+            &auth_path,
+            json!({"tokens": {"access_token": "tok_ws_1", "account_id": "acct_ws_1"}}).to_string(),
+        )
+        .unwrap();
+
+        // Subtest A: Persistent WS with incremental previous_response_id, then silent idle drop + reconnect carrying Cookie & x-codex-turn-state.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Value)>();
+        let server = thread::spawn(move || {
+            // Connection 1: handles Turn 1 (full) + Turn 2 (incremental), then closes to force reconnect before Turn 3.
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_line1, h1) = ws_test_read_http_req(&mut s1);
+            ws_test_accept(&mut s1, &h1, &[("Set-Cookie", "__oailb=ws_lb_1; Path=/; HttpOnly")]);
+            let req1 = ws_test_read_json(&mut s1);
+            tx.send((h1, req1)).unwrap();
+
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "codex.response.metadata", "headers": {"x-codex-turn-state": "ts_ws_1"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_ws_1", "encrypted_content": "enc_ws_1"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "call_id": "call_ws_1", "name": "bash", "arguments": "{\"command\":\"echo ws_step1\"}"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.completed", "response": {"id": "resp_ws_1", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 20}}}),
+            );
+
+            // Turn 2 on SAME connection -> expect incremental previous_response_id!
+            let req2 = ws_test_read_json(&mut s1);
+            tx.send((String::new(), req2)).unwrap();
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "codex.response.metadata", "headers": {"x-codex-turn-state": "ts_ws_2"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_ws_2", "name": "bash", "arguments": "{\"command\":\"echo ws_step2\"}"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.completed", "response": {"id": "resp_ws_2", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1350, "input_tokens_details": {"cached_tokens": 1152}, "output_tokens": 18}}}),
+            );
+            // Simulate idle drop while bash runs
+            ws_test_send_frame(&mut s1, 0x8, &1001u16.to_be_bytes());
+            drop(s1);
+
+            // Connection 2: Turn 3 reconnect carrying Cookie + x-codex-turn-state, full input, no previous_response_id
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_line2, h2) = ws_test_read_http_req(&mut s2);
+            ws_test_accept(&mut s2, &h2, &[]);
+            let req3 = ws_test_read_json(&mut s2);
+            tx.send((h2, req3)).unwrap();
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.output_text.delta", "delta": "ws_all_done"}),
+            );
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ws_all_done"}]}}),
+            );
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.completed", "response": {"id": "resp_ws_3", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1500, "input_tokens_details": {"cached_tokens": 1280}, "output_tokens": 12}}}),
+            );
+        });
+
+        let dir = agents_dir(root).join("cdx_ws_a");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!("codex/gpt-6.3-astra");
+        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        cfg["codex_responses_url"] = json!(format!("ws://{addr}/backend-api/codex/responses"));
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "run ws steps"})]);
+        assert_eq!(agent.run(), 0);
+        server.join().unwrap();
+
+        let (h1, r1) = rx.recv().unwrap();
+        let (_, r2) = rx.recv().unwrap();
+        let (h2, r3) = rx.recv().unwrap();
+
+        let h1_lc = h1.to_ascii_lowercase();
+        assert!(h1_lc.contains("authorization: bearer tok_ws_1"), "h1={h1}");
+        assert!(h1_lc.contains("chatgpt-account-id: acct_ws_1"), "h1={h1}");
+        assert!(h1_lc.contains("openai-beta: responses_websockets=2026-02-06"), "h1={h1}");
+        assert!(h1_lc.contains("session-id:"), "h1={h1}");
+        assert!(h1_lc.contains("thread-id:"), "h1={h1}");
+        assert!(!h1_lc.contains("x-codex-turn-state:"), "h1={h1}");
+        assert!(!h1_lc.contains("cookie:"), "h1={h1}");
+
+        assert_eq!(r1["type"], "response.create");
+        assert!(r1.get("previous_response_id").is_none(), "r1={r1}");
+
+        // Turn 2 must send ONLY delta function_call_output with previous_response_id!
+        assert_eq!(r2["previous_response_id"], "resp_ws_1", "r2={r2}");
+        let r2_in = r2["input"].as_array().unwrap();
+        assert_eq!(r2_in.len(), 1, "expected 1 delta item, got {r2_in:?}");
+        assert_eq!(r2_in[0]["type"], "function_call_output");
+        assert_eq!(r2_in[0]["call_id"], "call_ws_1");
+        assert!(r2_in[0]["output"].as_str().unwrap().contains("ws_step1"));
+
+        // Reconnect must carry updated x-codex-turn-state & Cookie and send full input without previous_response_id
+        let h2_lc = h2.to_ascii_lowercase();
+        assert!(h2_lc.contains("x-codex-turn-state: ts_ws_2"), "h2={h2}");
+        assert!(h2_lc.contains("cookie: __oailb=ws_lb_1"), "h2={h2}");
+        assert!(r3.get("previous_response_id").is_none(), "r3={r3}");
+        let r3_in = r3["input"].as_array().unwrap();
+        assert!(r3_in.iter().any(|it| it["type"] == "function_call_output" && it["call_id"] == "call_ws_2"));
+        assert!(r3_in.iter().any(|it| it["type"] == "reasoning" && it["encrypted_content"] == "enc_ws_1"));
+
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!evs.contains("codex_ws_fallback"), "unexpected ws fallback: {evs}");
+        assert!(!evs.contains("model_error"), "unexpected model_error on silent idle reconnect: {evs}");
+        assert_eq!(agent.msgs.last().unwrap()["content"], "ws_all_done");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["tok_cached"], 1152 + 1280);
+
+        // Subtest B: Stale previous_response_id 400 error recovers automatically with full input on same WS.
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let (tx_b, rx_b) = std::sync::mpsc::channel::<Value>();
+        let server_b = thread::spawn(move || {
+            let (mut s, _) = listener_b.accept().unwrap();
+            let (_, h) = ws_test_read_http_req(&mut s);
+            ws_test_accept(&mut s, &h, &[]);
+            let r1 = ws_test_read_json(&mut s);
+            tx_b.send(r1).unwrap();
+            ws_test_send_json(
+                &mut s,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_b1", "name": "bash", "arguments": "{\"command\":\"echo b1\"}"}}),
+            );
+            ws_test_send_json(
+                &mut s,
+                &json!({"type": "response.completed", "response": {"id": "resp_b1", "status": "completed", "usage": {"input_tokens": 500, "output_tokens": 10}}}),
+            );
+            let r2 = ws_test_read_json(&mut s);
+            tx_b.send(r2).unwrap();
+            ws_test_send_json(
+                &mut s,
+                &json!({"type": "error", "status": 400, "error": {"code": "previous_response_not_found", "message": "Previous response not found"}}),
+            );
+            let r2_retry = ws_test_read_json(&mut s);
+            tx_b.send(r2_retry).unwrap();
+            ws_test_send_json(
+                &mut s,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "recovered_full"}]}}),
+            );
+            ws_test_send_json(
+                &mut s,
+                &json!({"type": "response.completed", "response": {"id": "resp_b2", "status": "completed", "usage": {"input_tokens": 600, "input_tokens_details": {"cached_tokens": 512}, "output_tokens": 8}}}),
+            );
+        });
+        let dir_b = agents_dir(root).join("cdx_ws_b");
+        fs::create_dir_all(dir_b.join("inbox")).unwrap();
+        fs::create_dir_all(dir_b.join("out")).unwrap();
+        let mut cfg_b = defaults();
+        cfg_b["model"] = json!("codex/gpt-6.3-astra");
+        cfg_b["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        cfg_b["codex_responses_url"] = json!(format!("ws://{addr_b}/backend-api/codex/responses"));
+        let mut agent_b = test_agent(dir_b, cfg_b, vec![json!({"role": "user", "content": "test prev recovery"})]);
+        assert_eq!(agent_b.run(), 0);
+        server_b.join().unwrap();
+        let _b1 = rx_b.recv().unwrap();
+        let b2 = rx_b.recv().unwrap();
+        let b2_retry = rx_b.recv().unwrap();
+        assert_eq!(b2["previous_response_id"], "resp_b1");
+        assert!(b2_retry.get("previous_response_id").is_none());
+        assert!(b2_retry["input"].as_array().unwrap().len() > 2);
+        assert_eq!(agent_b.msgs.last().unwrap()["content"], "recovered_full");
+
+        // Subtest C: WS non-101 upgrade rejection (404) falls back cleanly to HTTP SSE and latches codex_ws_disabled.
+        let sse_fb = [
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "http_fb_done"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 400, "output_tokens": 5}}}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+        let (fb_url, _fb_rx, fb_handle) = spawn_mock_raw_http(vec![
+            (404, "text/plain", vec![], "ws not supported".into()),
+            (200, "text/event-stream", vec![], sse_fb),
+        ]);
+        let dir_c = agents_dir(root).join("cdx_ws_c");
+        fs::create_dir_all(dir_c.join("inbox")).unwrap();
+        fs::create_dir_all(dir_c.join("out")).unwrap();
+        let mut cfg_c = defaults();
+        cfg_c["model"] = json!("codex/gpt-6.3-astra");
+        cfg_c["codex_ws"] = json!(true);
+        cfg_c["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        cfg_c["codex_responses_url"] = json!(fb_url);
+        let mut agent_c = test_agent(dir_c.clone(), cfg_c, vec![json!({"role": "user", "content": "hi"})]);
+        assert_eq!(agent_c.run(), 0);
+        fb_handle.join().unwrap();
+        let evs_c = fs::read_to_string(dir_c.join("events.jsonl")).unwrap();
+        assert!(evs_c.contains("\"kind\":\"codex_ws_fallback\""), "evs_c={evs_c}");
+        assert!(agent_c.codex_ws_disabled);
+        assert_eq!(agent_c.msgs.last().unwrap()["content"], "http_fb_done");
     }
 
     #[test]
