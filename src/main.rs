@@ -67,6 +67,8 @@ mod win {
 
     pub type Handle = *mut c_void;
     pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
@@ -86,6 +88,7 @@ mod win {
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
         fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
@@ -159,6 +162,16 @@ mod win {
         ok && code == STILL_ACTIVE
     }
 
+    pub fn terminate_pid(pid: u32) {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !h.is_null() {
+            unsafe {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+
     pub fn lock_file(h: Handle) {
         let mut ov: Overlapped = unsafe { std::mem::zeroed() };
         unsafe { LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, u32::MAX, u32::MAX, &mut ov) };
@@ -228,6 +241,8 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib -n <name> "task" &                       start an agent in the background
   nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set chat-scoped goal.md (+ registry)
+  nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--no-timer] [--json]
+                                               read, schedule, or clear a self-wake timer
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
@@ -240,7 +255,7 @@ A task sent to a running agent is a message: it arrives before the agent's
 next step and the command returns at once. A stopped agent wakes and continues
 from its transcript.
 
-Interactive commands: /help /diff /cost /model /goal /clear /exit · !<sh> · \ multiline
+Interactive commands: /help /diff /cost /model /goal /wake /clear /exit · !<sh> · \ multiline
 Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI)
 API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
 DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
@@ -248,7 +263,7 @@ Settings: .nib/config.json (then ~/.config/nib/config.json).
 Rules: AGENTS.md files load into the system message. Skills are folders with a
 SKILL.md; each one's name and description go into the system message and the
 agent reads the file when the work matches. skills=off disables them.
-State: NIB_STATE_DIR (default: <root>/.nib)/agents/NAME/{transcript.jsonl,goal.md,events.jsonl,meta.json,inbox/,out/}
+State: NIB_STATE_DIR (default: <root>/.nib)/agents/NAME/{transcript.jsonl,goal.md,wake.json,events.jsonl,meta.json,inbox/,out/}
 Registry: NIB_STATE_DIR/agents.jsonl, one line per agent: name, pid, parent, task, status.
 Env: NIB_ROOT overrides project root; NIB_STATE_DIR overrides state/transcripts only.
 Stop an agent with: kill <pid>. Edit a transcript under its lock:
@@ -815,7 +830,9 @@ fn update_goal_state_in(
             "started": now,
         });
     }
+    let cur_wake = read_wake_state(&dir);
     apply_goal_fields_to_json(&mut meta, next_goal.as_deref(), next_status.as_deref(), name);
+    apply_wake_fields_to_json(&mut meta, cur_wake.as_ref());
     meta["updated_ms"] = json!(now);
     write_atomic(&dir.join("meta.json"), &meta.to_string());
 
@@ -838,6 +855,7 @@ fn update_goal_state_in(
         })
     });
     apply_goal_fields_to_json(&mut reg_entry, next_goal.as_deref(), next_status.as_deref(), name);
+    apply_wake_fields_to_json(&mut reg_entry, cur_wake.as_ref());
     registry_set(&reg, &reg_entry);
 
     if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
@@ -869,7 +887,647 @@ fn update_goal_state_in(
         "goal": next_goal,
         "goalStatus": next_status,
         "goalFile": file,
+        "nextWakeAt": cur_wake.as_ref().map(|w| w.wake_at.as_str()),
+        "nextWakeAtMs": cur_wake.as_ref().map(|w| w.wake_at_ms),
+        "nextWakeReason": cur_wake.as_ref().and_then(|w| w.reason.as_deref()),
     }))
+}
+
+const WAKE_FILE: &str = "wake.json";
+const WAKE_LOCK: &str = "wake.lock";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeState {
+    wake_at: String,
+    wake_at_ms: u64,
+    reason: Option<String>,
+    set_at_ms: u64,
+    token: String,
+    timer_pid: Option<u32>,
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from/to-days algorithms (exact proleptic Gregorian days since 1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = y + i64::from(m <= 2);
+    (y, m, d)
+}
+
+fn format_iso_utc(ms: u64, include_seconds: bool) -> String {
+    let total_secs = (ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400) as u32;
+    let (y, mo, d) = civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    if include_seconds {
+        format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    } else {
+        format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}Z")
+    }
+}
+
+fn format_wake_line(wake: &WakeState, now: u64) -> String {
+    let include_seconds = wake.wake_at_ms.saturating_sub(now) < 120_000;
+    let ts = format_iso_utc(wake.wake_at_ms, include_seconds);
+    match wake.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("next wake: {ts} (reason: {r})"),
+        None => format!("next wake: {ts}"),
+    }
+}
+
+fn parse_u32_exact(s: &str, len: usize) -> Option<u32> {
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Parse ISO-8601 / RFC3339 UTC or offset timestamp into epoch milliseconds.
+/// Accepts `YYYY-MM-DDTHH:MMZ`, `YYYY-MM-DDTHH:MM:SSZ`, fractional seconds, and `±HH:MM` / `±HHMM` offsets.
+fn parse_iso8601_utc_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.len() < 16 {
+        return Err(format!("invalid ISO-8601 timestamp '{raw}'"));
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return Err(format!("invalid ISO-8601 timestamp '{raw}'"));
+    }
+    let year = parse_u32_exact(&s[0..4], 4).ok_or_else(|| format!("invalid year in '{raw}'"))? as i64;
+    let month = parse_u32_exact(&s[5..7], 2).ok_or_else(|| format!("invalid month in '{raw}'"))?;
+    let day = parse_u32_exact(&s[8..10], 2).ok_or_else(|| format!("invalid day in '{raw}'"))?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(format!("date out of range in '{raw}'"));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(format!("invalid day in '{raw}'"));
+    }
+    let time_tz = &s[11..];
+    if time_tz.len() < 6 || time_tz.as_bytes()[2] != b':' {
+        return Err(format!("invalid time in '{raw}'"));
+    }
+    let hour = parse_u32_exact(&time_tz[0..2], 2).ok_or_else(|| format!("invalid hour in '{raw}'"))?;
+    let minute = parse_u32_exact(&time_tz[3..5], 2).ok_or_else(|| format!("invalid minute in '{raw}'"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("time out of range in '{raw}'"));
+    }
+    let mut pos = 5usize;
+    let mut second = 0u32;
+    let mut frac_ms = 0u64;
+    if time_tz.as_bytes().get(pos) == Some(&b':') {
+        if time_tz.len() < pos + 3 {
+            return Err(format!("invalid seconds in '{raw}'"));
+        }
+        second = parse_u32_exact(&time_tz[pos + 1..pos + 3], 2)
+            .ok_or_else(|| format!("invalid seconds in '{raw}'"))?;
+        if second > 59 {
+            return Err(format!("seconds out of range in '{raw}'"));
+        }
+        pos += 3;
+        if time_tz.as_bytes().get(pos) == Some(&b'.') {
+            pos += 1;
+            let fstart = pos;
+            while pos < time_tz.len() && time_tz.as_bytes()[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let frac = &time_tz[fstart..pos];
+            if frac.is_empty() {
+                return Err(format!("invalid fractional seconds in '{raw}'"));
+            }
+            let mut val = 0u64;
+            let mut scale = 100u64;
+            for b in frac.bytes().take(3) {
+                val += u64::from(b - b'0') * scale;
+                scale /= 10;
+            }
+            frac_ms = val;
+        }
+    }
+    let tz = &time_tz[pos..];
+    let offset_secs: i64 = if tz == "Z" || tz == "z" {
+        0
+    } else if tz.starts_with('+') || tz.starts_with('-') {
+        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+        let rest = &tz[1..];
+        let (oh, om) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+            (
+                parse_u32_exact(&rest[0..2], 2).ok_or_else(|| format!("invalid timezone offset in '{raw}'"))?,
+                parse_u32_exact(&rest[3..5], 2).ok_or_else(|| format!("invalid timezone offset in '{raw}'"))?,
+            )
+        } else if rest.len() == 4 {
+            (
+                parse_u32_exact(&rest[0..2], 2).ok_or_else(|| format!("invalid timezone offset in '{raw}'"))?,
+                parse_u32_exact(&rest[2..4], 2).ok_or_else(|| format!("invalid timezone offset in '{raw}'"))?,
+            )
+        } else {
+            return Err(format!("invalid timezone offset in '{raw}'"));
+        };
+        if oh > 23 || om > 59 {
+            return Err(format!("timezone offset out of range in '{raw}'"));
+        }
+        sign * (i64::from(oh) * 3600 + i64::from(om) * 60)
+    } else {
+        return Err(format!("missing UTC 'Z' or timezone offset in '{raw}'"));
+    };
+    let days = days_from_civil(year, month, day);
+    let utc_secs = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)))
+        .and_then(|v| v.checked_sub(offset_secs))
+        .ok_or_else(|| format!("timestamp overflow in '{raw}'"))?;
+    if utc_secs < 0 {
+        return Err(format!("timestamp before Unix epoch in '{raw}'"));
+    }
+    (utc_secs as u64)
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(frac_ms))
+        .ok_or_else(|| format!("timestamp overflow in '{raw}'"))
+}
+
+/// Parse a relative duration such as `30s`, `15m`, `1h30m`, `1h30m15s`, `2d`, `500ms`.
+fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty duration".into());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms = 0u64;
+    let mut parts = 0usize;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("invalid duration '{raw}' (expected e.g. 30s, 15m, 1h30m)"));
+        }
+        let n: u64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("duration out of range in '{raw}'"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return Err(format!("missing unit in duration '{raw}' (use ms, s, m, h, or d)"));
+        }
+        let unit = s[unit_start..i].to_ascii_lowercase();
+        let mult: u64 = match unit.as_str() {
+            "ms" => 1,
+            "s" | "sec" | "secs" => 1_000,
+            "m" | "min" | "mins" => 60_000,
+            "h" | "hr" | "hrs" => 3_600_000,
+            "d" | "day" | "days" => 86_400_000,
+            _ => return Err(format!("unknown duration unit '{unit}' in '{raw}'")),
+        };
+        let part_ms = n
+            .checked_mul(mult)
+            .ok_or_else(|| format!("duration overflow in '{raw}'"))?;
+        total_ms = total_ms
+            .checked_add(part_ms)
+            .ok_or_else(|| format!("duration overflow in '{raw}'"))?;
+        parts += 1;
+    }
+    if parts == 0 || total_ms == 0 {
+        return Err("duration must be greater than 0".into());
+    }
+    const MAX_WAKE_DELAY_MS: u64 = 365 * 86_400_000;
+    if total_ms > MAX_WAKE_DELAY_MS {
+        return Err("duration exceeds maximum of 365d".into());
+    }
+    Ok(total_ms)
+}
+
+/// Parse an implicit wake footer on the final non-empty line of an assistant message:
+/// `^next wake:\s*<ISO-8601>(?:\s*\(reason:\s*(.+?)\))?$` (case-insensitive on `next wake:` / `reason:`).
+fn parse_wake_footer(content: &str) -> Option<(u64, Option<String>)> {
+    let last = content.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let mut parts = last.splitn(2, ':');
+    let head = parts.next()?.trim();
+    let after_colon = parts.next()?.trim();
+    let head_words: Vec<&str> = head.split_whitespace().collect();
+    if head_words.len() != 2
+        || !head_words[0].eq_ignore_ascii_case("next")
+        || !head_words[1].eq_ignore_ascii_case("wake")
+    {
+        return None;
+    }
+    if after_colon.is_empty() {
+        return None;
+    }
+    let split_idx = after_colon
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(after_colon.len());
+    let ts_raw = &after_colon[..split_idx];
+    let tail = after_colon[split_idx..].trim();
+    let wake_at_ms = parse_iso8601_utc_ms(ts_raw).ok()?;
+    if tail.is_empty() {
+        return Some((wake_at_ms, None));
+    }
+    if !tail.starts_with('(') || !tail.ends_with(')') {
+        return None;
+    }
+    let inner = tail[1..tail.len() - 1].trim();
+    let colon = inner.find(':')?;
+    let key = inner[..colon].trim();
+    if !key.eq_ignore_ascii_case("reason") {
+        return None;
+    }
+    let reason = inner[colon + 1..].trim();
+    if reason.is_empty() {
+        return None;
+    }
+    Some((wake_at_ms, Some(reason.to_string())))
+}
+
+fn external_wake_scheduler_enabled() -> bool {
+    env::var("NIB_EXTERNAL_WAKE_SCHEDULER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn kill_pid(pid: u32) {
+    if pid <= 1 || pid == process::id() {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        win::terminate_pid(pid);
+    }
+}
+
+fn read_wake_state(dir: &Path) -> Option<WakeState> {
+    let raw = fs::read_to_string(dir.join(WAKE_FILE)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let wake_at = v["wake_at"].as_str()?.trim().to_string();
+    let wake_at_ms = v["wake_at_ms"].as_u64()?;
+    if wake_at.is_empty() || wake_at_ms == 0 {
+        return None;
+    }
+    let reason = v["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let set_at_ms = v["set_at_ms"].as_u64().unwrap_or(0);
+    let token = v["token"].as_str().unwrap_or("").to_string();
+    let timer_pid = v["timer_pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+    Some(WakeState {
+        wake_at,
+        wake_at_ms,
+        reason,
+        set_at_ms,
+        token,
+        timer_pid,
+    })
+}
+
+fn wake_to_json_file(w: &WakeState) -> Value {
+    json!({
+        "wake_at": w.wake_at,
+        "wake_at_ms": w.wake_at_ms,
+        "reason": w.reason,
+        "set_at_ms": w.set_at_ms,
+        "token": w.token,
+        "timer_pid": w.timer_pid,
+    })
+}
+
+fn apply_wake_fields_to_json(obj: &mut Value, wake: Option<&WakeState>) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    if let Some(w) = wake {
+        map.insert("next_wake_at".into(), json!(w.wake_at));
+        map.insert("next_wake_at_ms".into(), json!(w.wake_at_ms));
+        map.insert(
+            "next_wake_reason".into(),
+            w.reason.as_deref().map(|r| json!(r)).unwrap_or(Value::Null),
+        );
+    } else {
+        map.insert("next_wake_at".into(), Value::Null);
+        map.insert("next_wake_at_ms".into(), Value::Null);
+        map.insert("next_wake_reason".into(), Value::Null);
+    }
+}
+
+fn wake_rpc_payload(name: &str, wake: Option<&WakeState>) -> Value {
+    json!({
+        "name": name,
+        "nextWakeAt": wake.map(|w| w.wake_at.as_str()),
+        "nextWakeAtMs": wake.map(|w| w.wake_at_ms),
+        "nextWakeReason": wake.and_then(|w| w.reason.as_deref()),
+    })
+}
+
+fn resolve_wake_timer_exe() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        env::current_exe().ok().or_else(|| Some(PathBuf::from("nib")))
+    }
+}
+
+fn spawn_wake_timer(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    wake_at_ms: u64,
+    token: &str,
+) -> Result<Option<u32>, String> {
+    let Some(exe) = resolve_wake_timer_exe() else {
+        return Ok(None);
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("__wake-wait")
+        .arg("--dir")
+        .arg(state_dir)
+        .arg("--root")
+        .arg(root)
+        .arg("-n")
+        .arg(name)
+        .arg("--at-ms")
+        .arg(wake_at_ms.to_string())
+        .arg("--token")
+        .arg(token)
+        .current_dir(root)
+        .env("NIB_ROOT", root)
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if state_dir != root.join(".nib") {
+        cmd.env("NIB_STATE_DIR", state_dir);
+    } else {
+        cmd.env_remove("NIB_STATE_DIR");
+    }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(win::CREATE_NEW_PROCESS_GROUP | win::DETACHED_PROCESS);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot spawn wake timer: {e}"))?;
+    Ok(Some(child.id()))
+}
+
+fn sync_wake_to_meta_and_registry(
+    root: &Path,
+    state_dir: &Path,
+    dir: &Path,
+    name: &str,
+    wake: Option<&WakeState>,
+    now: u64,
+) {
+    let (goal, goal_status, _) = read_goal_state(dir, name);
+    let mut meta = read_meta(dir);
+    if !meta.is_object() {
+        meta = json!({
+            "status": "stopped",
+            "pid": process::id(),
+            "parent": Value::Null,
+            "started": now,
+        });
+    }
+    apply_goal_fields_to_json(&mut meta, goal.as_deref(), goal_status.as_deref(), name);
+    apply_wake_fields_to_json(&mut meta, wake);
+    meta["updated_ms"] = json!(now);
+    write_atomic(&dir.join("meta.json"), &meta.to_string());
+
+    let reg = state_dir.join("agents.jsonl");
+    let meter = if state_dir == root.join(".nib") {
+        format!(".nib/agents/{name}/meta.json")
+    } else {
+        dir.join("meta.json").to_string_lossy().into_owned()
+    };
+    let mut reg_entry = registry_entry(&reg, name).unwrap_or_else(|| {
+        json!({
+            "name": name,
+            "pid": Value::Null,
+            "parent": Value::Null,
+            "task": goal.as_deref().map(goal_summary).unwrap_or_default(),
+            "status": "stopped",
+            "reason": Value::Null,
+            "started": now,
+            "meter": meter,
+        })
+    });
+    apply_goal_fields_to_json(&mut reg_entry, goal.as_deref(), goal_status.as_deref(), name);
+    apply_wake_fields_to_json(&mut reg_entry, wake);
+    registry_set(&reg, &reg_entry);
+}
+
+fn set_wake_state_in(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    wake_at_ms: u64,
+    reason: Option<&str>,
+    allow_timer: bool,
+    source: &str,
+) -> Result<WakeState, String> {
+    validate_agent_name(name)?;
+    let dir = agents_dir_in(state_dir).join(name);
+    fs::create_dir_all(dir.join("inbox"))
+        .and_then(|_| fs::create_dir_all(dir.join("out")))
+        .map_err(|e| format!("cannot create agent dir: {e}"))?;
+
+    let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
+        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    if let Some(prev) = read_wake_state(&dir) {
+        if let Some(pid) = prev.timer_pid {
+            kill_pid(pid);
+        }
+    }
+    let now = now_ms() as u64;
+    let wake_at = format_iso_utc(wake_at_ms, true);
+    let clean_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate(s, 300).to_string());
+    let token = new_uuid_v4(&dir);
+    let mut state = WakeState {
+        wake_at,
+        wake_at_ms,
+        reason: clean_reason,
+        set_at_ms: now,
+        token: token.clone(),
+        timer_pid: None,
+    };
+    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
+
+    if allow_timer && !external_wake_scheduler_enabled() {
+        match spawn_wake_timer(root, state_dir, name, wake_at_ms, &token) {
+            Ok(Some(pid)) => {
+                state.timer_pid = Some(pid);
+                write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    sync_wake_to_meta_and_registry(root, state_dir, &dir, name, Some(&state), now);
+
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(
+            ev,
+            "{}",
+            json!({
+                "t": now,
+                "kind": "wake",
+                "source": source,
+                "wake_at": state.wake_at,
+                "wake_at_ms": state.wake_at_ms,
+                "reason": state.reason,
+                "timer_pid": state.timer_pid,
+                "cleared": false,
+            })
+        );
+    }
+
+    Ok(state)
+}
+
+/// Clear any pending wake for `name`, killing its detached timer process if alive.
+/// Returns `Ok(true)` if a pending wake existed and was cleared, `Ok(false)` if none was set.
+fn clear_wake_state_in(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    source: &str,
+) -> Result<bool, String> {
+    validate_agent_name(name)?;
+    let dir = agents_dir_in(state_dir).join(name);
+    let wake_path = dir.join(WAKE_FILE);
+    let has_file = wake_path.is_file();
+    let meta_has_wake = !read_meta(&dir)["next_wake_at"].is_null();
+    if !has_file && !meta_has_wake {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create agent dir: {e}"))?;
+    let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
+        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    let prev = read_wake_state(&dir);
+    if let Some(ref w) = prev {
+        if let Some(pid) = w.timer_pid {
+            kill_pid(pid);
+        }
+    }
+    let existed = prev.is_some() || wake_path.is_file() || !read_meta(&dir)["next_wake_at"].is_null();
+    if let Err(e) = fs::remove_file(&wake_path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("cannot remove {WAKE_FILE}: {e}"));
+        }
+    }
+    let now = now_ms() as u64;
+    if existed {
+        sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
+        if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+            let _ = writeln!(
+                ev,
+                "{}",
+                json!({
+                    "t": now,
+                    "kind": "wake",
+                    "source": source,
+                    "wake_at": Value::Null,
+                    "wake_at_ms": Value::Null,
+                    "reason": Value::Null,
+                    "cleared": true,
+                })
+            );
+        }
+    }
+    Ok(existed)
+}
+
+/// True if an explicit wake action (`nib wake`, `--clear`, ACP, or REPL) ran after `offset_bytes`.
+fn wake_touched_explicitly_since(dir: &Path, offset_bytes: u64) -> bool {
+    let Ok(mut f) = fs::File::open(dir.join("events.jsonl")) else {
+        return false;
+    };
+    use std::io::Seek;
+    if f.seek(io::SeekFrom::Start(offset_bytes)).is_err() {
+        return false;
+    }
+    let mut tail = String::new();
+    if f.read_to_string(&mut tail).is_err() {
+        return false;
+    }
+    let mut touched = false;
+    for line in tail.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            match v["kind"].as_str() {
+                Some("wake") => {
+                    touched = !matches!(v["source"].as_str(), Some("incoming_message") | Some("wake_fire"));
+                }
+                Some("wake_fire") => {
+                    touched = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    touched
 }
 
 fn new_uuid_v4(seed: &Path) -> String {
@@ -3943,6 +4601,10 @@ struct Agent {
     /// Chat-scoped goal text (from `.nib/agents/<name>/goal.md`) and status.
     goal: Option<String>,
     goal_status: Option<String>,
+    /// Scheduled self-wake (from `.nib/agents/<name>/wake.json`).
+    next_wake_at: Option<String>,
+    next_wake_at_ms: Option<u64>,
+    next_wake_reason: Option<String>,
     /// When the agent was first started. It carries over when a ping wakes it.
     started_ms: u64,
     /// The error behind the last `errored` status, as the meter records it.
@@ -4158,6 +4820,16 @@ impl Agent {
         let goal_changed = disk_goal != self.goal || eff_status != self.goal_status;
         self.goal = disk_goal;
         self.goal_status = eff_status;
+        let disk_wake = read_wake_state(&self.dir);
+        let disk_wake_at = disk_wake.as_ref().map(|w| w.wake_at.clone());
+        let disk_wake_at_ms = disk_wake.as_ref().map(|w| w.wake_at_ms);
+        let disk_wake_reason = disk_wake.as_ref().and_then(|w| w.reason.clone());
+        let wake_changed = disk_wake_at != self.next_wake_at
+            || disk_wake_at_ms != self.next_wake_at_ms
+            || disk_wake_reason != self.next_wake_reason;
+        self.next_wake_at = disk_wake_at;
+        self.next_wake_at_ms = disk_wake_at_ms;
+        self.next_wake_reason = disk_wake_reason;
         let goal_file = self
             .goal
             .as_ref()
@@ -4173,6 +4845,7 @@ impl Agent {
             "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
             "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
+            "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
             "by_model": Value::Object(by_model_json)
         });
         if !self.codex_session_id.is_empty()
@@ -4200,7 +4873,8 @@ impl Agent {
                     "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
                     "started": self.started_ms, "meter": meter,
-                    "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file
+                    "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
+                    "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason
                 }),
             );
         }
@@ -4209,7 +4883,18 @@ impl Agent {
                 "sessionUpdate": "goal_update",
                 "goal": self.goal,
                 "goalStatus": self.goal_status,
-                "goalFile": goal_file
+                "goalFile": goal_file,
+                "nextWakeAt": self.next_wake_at,
+                "nextWakeAtMs": self.next_wake_at_ms,
+                "nextWakeReason": self.next_wake_reason
+            }));
+        }
+        if wake_changed && self.acp_sink.is_some() {
+            self.emit_acp(json!({
+                "sessionUpdate": "wake_update",
+                "nextWakeAt": self.next_wake_at,
+                "nextWakeAtMs": self.next_wake_at_ms,
+                "nextWakeReason": self.next_wake_reason
             }));
         }
         readable
@@ -6429,6 +7114,11 @@ impl Agent {
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
         let (start_turn, start_cost) = (self.turn, self.cost);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
+        let run_start_events_len = if self.ephemeral {
+            0
+        } else {
+            fs::metadata(self.dir.join("events.jsonl")).map(|m| m.len()).unwrap_or(0)
+        };
         let mut reverted_edit = false;
         loop {
             if self.handle_interrupt() {
@@ -6603,6 +7293,21 @@ impl Agent {
                 continue;
             }
             if calls.is_empty() {
+                if !self.ephemeral && !wake_touched_explicitly_since(&self.dir, run_start_events_len) {
+                    if let Some((wake_at_ms, wake_reason)) = parse_wake_footer(&content) {
+                        if wake_at_ms > now_ms() as u64 {
+                            let _ = set_wake_state_in(
+                                &self.root,
+                                &self.state_dir,
+                                &self.name,
+                                wake_at_ms,
+                                wake_reason.as_deref(),
+                                true,
+                                "footer",
+                            );
+                        }
+                    }
+                }
                 self.event("stop", json!({"reason": "done"}));
                 if self.acp_sink.is_some() {
                     if !streamed && !content.trim().is_empty() {
@@ -7218,6 +7923,7 @@ fn open_agent_with_state(
         .map(String::from)
         .unwrap_or_else(|| new_uuid_v4(&dir));
     let (init_goal, init_goal_status, _) = read_goal_state(&dir, &name);
+    let init_wake = read_wake_state(&dir);
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
@@ -7245,6 +7951,9 @@ fn open_agent_with_state(
         task: prev_task,
         goal: init_goal,
         goal_status: init_goal_status,
+        next_wake_at: init_wake.as_ref().map(|w| w.wake_at.clone()),
+        next_wake_at_ms: init_wake.as_ref().map(|w| w.wake_at_ms),
+        next_wake_reason: init_wake.as_ref().and_then(|w| w.reason.clone()),
         started_ms: prev_meta["started"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| now_ms() as u64),
         last_error: String::new(),
         model_served: nonempty_model(&prev_meta["model_served"]),
@@ -7327,6 +8036,9 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         task: String::new(),
         goal: None,
         goal_status: None,
+        next_wake_at: None,
+        next_wake_at_ms: None,
+        next_wake_reason: None,
         started_ms: now_ms() as u64,
         last_error: String::new(),
         model_served: None,
@@ -7971,7 +8683,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                             "agentCapabilities": {
                                 "loadSession": true,
                                 "promptCapabilities": {"embeddedContext": true},
-                                "_meta": {"nib": {"goal": true, "editableTranscript": true}}
+                                "_meta": {"nib": {"goal": true, "wake": true, "editableTranscript": true}}
                             },
                             "agentInfo": {
                                 "name": "nib",
@@ -8043,6 +8755,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let models_val = acp_available_models(&cfg, &providers);
                 let opts_val = acp_config_options(&cfg, &providers);
                 let goal_val = acp_goal_value(&dir, &sid);
+                let wake_val = read_wake_state(&dir);
                 sessions.insert(
                     sid.clone(),
                     AcpSession {
@@ -8055,9 +8768,24 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 );
                 if let Some(rid) = id {
                     let res = if is_load {
-                        json!({"models": models_val, "configOptions": opts_val, "goal": goal_val})
+                        json!({
+                            "models": models_val,
+                            "configOptions": opts_val,
+                            "goal": goal_val,
+                            "nextWakeAt": wake_val.as_ref().map(|w| w.wake_at.as_str()),
+                            "nextWakeAtMs": wake_val.as_ref().map(|w| w.wake_at_ms),
+                            "nextWakeReason": wake_val.as_ref().and_then(|w| w.reason.as_deref()),
+                        })
                     } else {
-                        json!({"sessionId": sid, "models": models_val, "configOptions": opts_val, "goal": goal_val})
+                        json!({
+                            "sessionId": sid,
+                            "models": models_val,
+                            "configOptions": opts_val,
+                            "goal": goal_val,
+                            "nextWakeAt": wake_val.as_ref().map(|w| w.wake_at.as_str()),
+                            "nextWakeAtMs": wake_val.as_ref().map(|w| w.wake_at_ms),
+                            "nextWakeReason": wake_val.as_ref().and_then(|w| w.reason.as_deref()),
+                        })
                     };
                     write_rpc_line(&shared_writer, &json!({"jsonrpc": "2.0", "id": rid, "result": res}));
                 }
@@ -8137,7 +8865,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     }));
                 }
             }
-            "session/get_goal" => {
+            "session/get_goal" | "nib/goal_get" => {
                 let sid = params["sessionId"].as_str().unwrap_or("");
                 let Some(sess) = sessions.get(sid) else {
                     if let Some(rid) = id {
@@ -8146,15 +8874,23 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     continue;
                 };
                 let (goal, goal_status, goal_file) = read_goal_state(&sess.dir, sid);
+                let wake = read_wake_state(&sess.dir);
                 if let Some(rid) = id {
                     write_rpc_line(&shared_writer, &json!({
                         "jsonrpc": "2.0",
                         "id": rid,
-                        "result": {"goal": goal, "goalStatus": goal_status, "goalFile": goal_file}
+                        "result": {
+                            "goal": goal,
+                            "goalStatus": goal_status,
+                            "goalFile": goal_file,
+                            "nextWakeAt": wake.as_ref().map(|w| w.wake_at.as_str()),
+                            "nextWakeAtMs": wake.as_ref().map(|w| w.wake_at_ms),
+                            "nextWakeReason": wake.as_ref().and_then(|w| w.reason.as_deref()),
+                        }
                     }));
                 }
             }
-            "session/set_goal" => {
+            "session/set_goal" | "nib/goal_set" => {
                 let sid = params["sessionId"].as_str().unwrap_or("");
                 let Some(sess) = sessions.get(sid) else {
                     if let Some(rid) = id {
@@ -8180,6 +8916,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 let notify = params["notify"].as_bool().unwrap_or(true);
                 match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, None, notify) {
                     Ok(res) => {
+                        let wake = read_wake_state(&sess.dir);
                         write_rpc_line(&shared_writer, &json!({
                             "jsonrpc": "2.0",
                             "method": "session/update",
@@ -8190,6 +8927,9 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                                     "goal": res["goal"],
                                     "goalStatus": res["goalStatus"],
                                     "goalFile": res["goalFile"],
+                                    "nextWakeAt": wake.as_ref().map(|w| w.wake_at.as_str()),
+                                    "nextWakeAtMs": wake.as_ref().map(|w| w.wake_at_ms),
+                                    "nextWakeReason": wake.as_ref().and_then(|w| w.reason.as_deref()),
                                 }
                             }
                         }));
@@ -8201,7 +8941,112 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                                     "goal": res["goal"],
                                     "goalStatus": res["goalStatus"],
                                     "goalFile": res["goalFile"],
+                                    "nextWakeAt": wake.as_ref().map(|w| w.wake_at.as_str()),
+                                    "nextWakeAtMs": wake.as_ref().map(|w| w.wake_at_ms),
+                                    "nextWakeReason": wake.as_ref().and_then(|w| w.reason.as_deref()),
                                 }
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(rid) = id {
+                            write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
+                        }
+                    }
+                }
+            }
+            "nib/wake_get" | "session/get_wake" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                let wake = read_wake_state(&sess.dir);
+                if let Some(rid) = id {
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": wake_rpc_payload(sid, wake.as_ref()),
+                    }));
+                }
+            }
+            "nib/wake_set" | "session/set_wake" => {
+                let sid = params["sessionId"].as_str().unwrap_or("");
+                let Some(sess) = sessions.get(sid) else {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
+                    }
+                    continue;
+                };
+                let clear = params["clear"].as_bool().unwrap_or(false)
+                    || (params.get("wakeAt").is_some_and(Value::is_null)
+                        && params.get("delaySec").is_none_or(Value::is_null));
+                let wake_at_str = params["wakeAt"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let delay_sec = params.get("delaySec").and_then(|v| {
+                    v.as_f64().or_else(|| v.as_u64().map(|u| u as f64))
+                });
+                let reason = params["reason"].as_str();
+                let no_timer = params["noTimer"].as_bool().unwrap_or(false);
+                if clear && (wake_at_str.is_some() || delay_sec.is_some()) {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"clear cannot be combined with wakeAt or delaySec"}}));
+                    }
+                    continue;
+                }
+                if wake_at_str.is_some() && delay_sec.is_some() {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"specify either wakeAt or delaySec, not both"}}));
+                    }
+                    continue;
+                }
+                let op_res: Result<Option<WakeState>, String> = if clear {
+                    clear_wake_state_in(&sess.root, &sess.state_dir, sid, "acp").map(|_| None)
+                } else if let Some(ts) = wake_at_str {
+                    match parse_iso8601_utc_ms(ts) {
+                        Ok(ms) if ms > now_ms() as u64 => {
+                            set_wake_state_in(&sess.root, &sess.state_dir, sid, ms, reason, !no_timer, "acp").map(Some)
+                        }
+                        Ok(_) => Err("wakeAt must be in the future".into()),
+                        Err(e) => Err(e),
+                    }
+                } else if let Some(sec) = delay_sec {
+                    if !sec.is_finite() || sec <= 0.0 {
+                        Err("delaySec must be > 0".into())
+                    } else {
+                        let delay_ms = (sec * 1000.0).round() as u64;
+                        let target = (now_ms() as u64).saturating_add(delay_ms.max(1));
+                        set_wake_state_in(&sess.root, &sess.state_dir, sid, target, reason, !no_timer, "acp").map(Some)
+                    }
+                } else {
+                    Err("must specify wakeAt, delaySec, or clear=true".into())
+                };
+                match op_res {
+                    Ok(wake) => {
+                        if let Ok(mut ag) = sess.agent.try_lock() {
+                            ag.next_wake_at = wake.as_ref().map(|w| w.wake_at.clone());
+                            ag.next_wake_at_ms = wake.as_ref().map(|w| w.wake_at_ms);
+                            ag.next_wake_reason = wake.as_ref().and_then(|w| w.reason.clone());
+                        }
+                        write_rpc_line(&shared_writer, &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "wake_update",
+                                    "nextWakeAt": wake.as_ref().map(|w| w.wake_at.as_str()),
+                                    "nextWakeAtMs": wake.as_ref().map(|w| w.wake_at_ms),
+                                    "nextWakeReason": wake.as_ref().and_then(|w| w.reason.as_deref()),
+                                }
+                            }
+                        }));
+                        if let Some(rid) = id {
+                            write_rpc_line(&shared_writer, &json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": wake_rpc_payload(sid, wake.as_ref()),
                             }));
                         }
                     }
@@ -8221,25 +9066,70 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
             "session/prompt" => {
                 let sid = params["sessionId"].as_str().unwrap_or("").to_string();
                 let prompt_text = acp_extract_prompt_text(params);
+                let is_self_wake = params["isSelfWake"].as_bool().unwrap_or(false)
+                    || params["selfWake"].as_bool().unwrap_or(false)
+                    || params["_meta"]["selfWake"].as_bool().unwrap_or(false)
+                    || params["source"].as_str() == Some("self_wake");
                 let Some(sess) = sessions.get(&sid) else {
                     if let Some(rid) = id {
                         write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown sessionId"}}));
                     }
                     continue;
                 };
+                let cleared_due_self_wake = if !is_self_wake {
+                    clear_wake_state_in(&sess.root, &sess.state_dir, &sid, "incoming_message").unwrap_or(false)
+                } else if let Some(cur) = read_wake_state(&sess.dir) {
+                    let token_match = params["wakeToken"]
+                        .as_str()
+                        .is_some_and(|t| !t.is_empty() && t == cur.token);
+                    if cur.wake_at_ms <= now_ms() as u64 || token_match {
+                        clear_wake_state_in(&sess.root, &sess.state_dir, &sid, "wake_fire").unwrap_or(false)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if cleared_due_self_wake {
+                    write_rpc_line(&shared_writer, &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "wake_update",
+                                "nextWakeAt": Value::Null,
+                                "nextWakeAtMs": Value::Null,
+                                "nextWakeReason": Value::Null,
+                            }
+                        }
+                    }));
+                }
                 sess.cancel.store(false, Ordering::SeqCst);
                 let agent_arc = sess.agent.clone();
                 let w_arc = shared_writer.clone();
                 workers.push(thread::spawn(move || {
-                    let rc = if let Ok(mut ag) = agent_arc.lock() {
+                    let (rc, wake_at, wake_at_ms, wake_reason) = if let Ok(mut ag) = agent_arc.lock() {
                         if ag.cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&ag.cfg["model_cmd"]).is_none() {
-                            -1
+                            (-1, None, None, None)
                         } else {
+                            if !is_self_wake || cleared_due_self_wake {
+                                ag.next_wake_at = None;
+                                ag.next_wake_at_ms = None;
+                                ag.next_wake_reason = None;
+                            }
                             ag.push_msg(json!({"role": "user", "content": prompt_text.clone()}));
-                            ag.run()
+                            let rc = ag.run();
+                            let w = read_wake_state(&ag.dir);
+                            (
+                                rc,
+                                w.as_ref().map(|x| x.wake_at.clone()),
+                                w.as_ref().map(|x| x.wake_at_ms),
+                                w.and_then(|x| x.reason),
+                            )
                         }
                     } else {
-                        -2
+                        (-2, None, None, None)
                     };
                     if let Some(rid) = id {
                         if rc == -1 {
@@ -8252,7 +9142,16 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                                 2 => "max_turn_requests",
                                 _ => "end_turn",
                             };
-                            write_rpc_line(&w_arc, &json!({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": reason}}));
+                            write_rpc_line(&w_arc, &json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "stopReason": reason,
+                                    "nextWakeAt": wake_at,
+                                    "nextWakeAtMs": wake_at_ms,
+                                    "nextWakeReason": wake_reason,
+                                }
+                            }));
                         }
                     }
                 }));
@@ -8332,7 +9231,12 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json"] {
+    if let Some(prev) = read_wake_state(dir) {
+        if let Some(pid) = prev.timer_pid {
+            kill_pid(pid);
+        }
+    }
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -8430,6 +9334,8 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             println!("  /model [NAME]       show or switch model for next turn");
             println!("  /goal [TEXT|status S|clear]");
             println!("                      read, set, or update chat goal.md + registry");
+            println!("  /wake [DUR|ISO [REASON]|clear]");
+            println!("                      read, schedule, or clear a self-wake timer");
             println!("  /clear              reset conversation history for a new task");
             println!("  /exit | /quit       save state and exit");
             println!("  !<cmd>              run a local shell command without calling the model");
@@ -8614,6 +9520,54 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 }
             }
         }
+        "/wake" => {
+            if rest.is_empty() {
+                if let Some(w) = read_wake_state(&agent.dir) {
+                    println!("{}", format_wake_line(&w, now_ms() as u64));
+                } else {
+                    println!("no wake scheduled");
+                }
+            } else if rest == "clear" {
+                match clear_wake_state_in(root, &agent.state_dir, &agent.name, "repl") {
+                    Ok(_) => {
+                        agent.next_wake_at = None;
+                        agent.next_wake_at_ms = None;
+                        agent.next_wake_reason = None;
+                        agent.save("running", None);
+                        println!("wake cleared");
+                    }
+                    Err(e) => println!("wake error: {e}"),
+                }
+            } else {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let spec = parts.next().unwrap_or("").trim();
+                let reason = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                let now = now_ms() as u64;
+                let target_ms = parse_duration_ms(spec)
+                    .map(|d| now.saturating_add(d))
+                    .or_else(|_| {
+                        parse_iso8601_utc_ms(spec).and_then(|ms| {
+                            if ms > now {
+                                Ok(ms)
+                            } else {
+                                Err("wake time must be in the future".into())
+                            }
+                        })
+                    });
+                match target_ms.and_then(|ms| {
+                    set_wake_state_in(root, &agent.state_dir, &agent.name, ms, reason, true, "repl")
+                }) {
+                    Ok(w) => {
+                        agent.next_wake_at = Some(w.wake_at.clone());
+                        agent.next_wake_at_ms = Some(w.wake_at_ms);
+                        agent.next_wake_reason = w.reason.clone();
+                        agent.save("running", None);
+                        println!("{}", format_wake_line(&w, now_ms() as u64));
+                    }
+                    Err(e) => println!("wake error: {e}"),
+                }
+            }
+        }
         "/exit" | "/quit" => {
             agent.save("stopped", None);
             return SlashAction::Exit;
@@ -8694,6 +9648,10 @@ fn run_interactive_loop(agent: &mut Agent, root: &Path, name: &str, reader: &mut
     }
 
     let run_prompt = |agent: &mut Agent, prompt_text: &str| {
+        let _ = clear_wake_state_in(root, &agent.state_dir, &agent.name, "incoming_message");
+        agent.next_wake_at = None;
+        agent.next_wake_at_ms = None;
+        agent.next_wake_reason = None;
         if agent.task.is_empty() {
             agent.task = truncate(prompt_text, 200).to_string();
         }
@@ -8885,10 +9843,14 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         die("empty task");
     }
     let dir = agents_dir_in(&state_dir).join(&name);
+    let is_self_wake = env::var("NIB_WAKE_FIRE").ok().as_deref() == Some("1");
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
         if parsed.fresh {
             die(&format!("agent {name} is already running; --fresh needs a stopped agent"));
+        }
+        if !is_self_wake {
+            let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
         }
         send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
         eprintln!("nib: sent to {name} (running)");
@@ -8907,6 +9869,8 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         fs::create_dir_all(dir.join("inbox")).and_then(|_| fs::create_dir_all(dir.join("out"))).unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
         if parsed.fresh {
             clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
+        } else if !is_self_wake {
+            let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
         }
         setup_agent_env(root, &state_dir, &name);
         #[cfg(unix)]
@@ -8982,8 +9946,20 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if task.is_none() && !clear && status.is_none() {
         let dir = agents_dir_in(&state_dir).join(&name);
         let (goal, goal_status, goal_file) = read_goal_state(&dir, &name);
+        let wake = read_wake_state(&dir);
         if json_out {
-            println!("{}", json!({"name": name, "goal": goal, "goalStatus": goal_status, "goalFile": goal_file}));
+            println!(
+                "{}",
+                json!({
+                    "name": name,
+                    "goal": goal,
+                    "goalStatus": goal_status,
+                    "goalFile": goal_file,
+                    "nextWakeAt": wake.as_ref().map(|w| w.wake_at.as_str()),
+                    "nextWakeAtMs": wake.as_ref().map(|w| w.wake_at_ms),
+                    "nextWakeReason": wake.as_ref().and_then(|w| w.reason.as_deref()),
+                })
+            );
         } else if let Some(g) = goal {
             println!("{} ({}):\n{g}", goal_file.unwrap_or_else(|| GOAL_FILE.into()), goal_status.unwrap_or_else(|| "active".into()));
         } else {
@@ -9016,6 +9992,331 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     0
 }
 
+
+fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
+    let mut name = parent.unwrap_or_else(|| "main".to_string());
+    let mut at_arg: Option<String> = None;
+    let mut in_arg: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut positional_reason: Vec<String> = Vec::new();
+    let mut clear = false;
+    let mut no_timer = false;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(v) = a.strip_prefix("--at=") {
+            at_arg = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--in=") {
+            in_arg = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--reason=") {
+            reason = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--name=") {
+            name = v.to_string();
+            i += 1;
+            continue;
+        }
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
+                return 0;
+            }
+            "-n" | "--name" => {
+                let Some(v) = args.get(i + 1) else {
+                    die(&format!("missing value for {a}"));
+                };
+                name = v.clone();
+                i += 2;
+            }
+            "--at" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --at");
+                };
+                at_arg = Some(v.clone());
+                i += 2;
+            }
+            "--in" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --in");
+                };
+                in_arg = Some(v.clone());
+                i += 2;
+            }
+            "-r" | "--reason" => {
+                let Some(v) = args.get(i + 1) else {
+                    die(&format!("missing value for {a}"));
+                };
+                reason = Some(v.clone());
+                i += 2;
+            }
+            "--clear" => {
+                clear = true;
+                i += 1;
+            }
+            "--no-timer" => {
+                no_timer = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => {
+                if !a.starts_with('-') {
+                    positional_reason.push(a.clone());
+                    i += 1;
+                } else {
+                    die(&format!("unexpected argument: {a}"));
+                }
+            }
+        }
+    }
+    validate_agent_name(&name).unwrap_or_else(|e| die(&e));
+    if reason.is_none() && !positional_reason.is_empty() {
+        reason = Some(positional_reason.join(" "));
+    }
+    if clear && (at_arg.is_some() || in_arg.is_some() || reason.is_some()) {
+        die("--clear cannot be combined with --at, --in, or --reason");
+    }
+    if at_arg.is_some() && in_arg.is_some() {
+        die("--at and --in cannot be combined");
+    }
+    let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = find_state_dir(root, &launch_cwd);
+    let dir = agents_dir_in(&state_dir).join(&name);
+
+    if !clear && at_arg.is_none() && in_arg.is_none() {
+        if reason.is_some() {
+            die("--reason requires --at or --in");
+        }
+        let wake = read_wake_state(&dir);
+        if json_out {
+            println!("{}", wake_rpc_payload(&name, wake.as_ref()));
+        } else if let Some(w) = wake {
+            println!("{}", format_wake_line(&w, now_ms() as u64));
+        } else {
+            println!("(no wake scheduled for {name})");
+        }
+        return 0;
+    }
+
+    if clear {
+        clear_wake_state_in(root, &state_dir, &name, "cli").unwrap_or_else(|e| die(&e));
+        if json_out {
+            println!("{}", wake_rpc_payload(&name, None));
+        } else {
+            println!("nib: cleared wake for {name}");
+        }
+        return 0;
+    }
+
+    let now = now_ms() as u64;
+    let wake_at_ms = if let Some(ts) = at_arg {
+        let ms = parse_iso8601_utc_ms(&ts).unwrap_or_else(|e| die(&e));
+        if ms <= now {
+            die("wake time must be in the future");
+        }
+        ms
+    } else if let Some(dur) = in_arg {
+        let dur_ms = parse_duration_ms(&dur).unwrap_or_else(|e| die(&e));
+        now.saturating_add(dur_ms)
+    } else {
+        unreachable!()
+    };
+
+    let wake = set_wake_state_in(
+        root,
+        &state_dir,
+        &name,
+        wake_at_ms,
+        reason.as_deref(),
+        !no_timer,
+        "cli",
+    )
+    .unwrap_or_else(|e| die(&e));
+    if json_out {
+        println!("{}", wake_rpc_payload(&name, Some(&wake)));
+    } else {
+        println!("{}", format_wake_line(&wake, now_ms() as u64));
+    }
+    0
+}
+
+fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &str) -> i32 {
+    if validate_agent_name(name).is_err() || token.is_empty() {
+        return 1;
+    }
+    let dir = agents_dir_in(state_dir).join(name);
+    loop {
+        let now = now_ms() as u64;
+        if now >= at_ms {
+            break;
+        }
+        // Periodically verify our token is still active so cancelled timers exit promptly.
+        match read_wake_state(&dir) {
+            Some(w) if w.token == token => {}
+            _ => return 0,
+        }
+        let rem = at_ms.saturating_sub(now);
+        thread::sleep(Duration::from_millis(rem.min(2000)));
+    }
+
+    let fired: Option<(String, Option<String>, Option<String>)> = {
+        let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) else {
+            return 1;
+        };
+        let Some(cur) = read_wake_state(&dir) else {
+            return 0;
+        };
+        if cur.token != token {
+            return 0;
+        }
+        let saved_model = read_meta(&dir)["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let _ = fs::remove_file(dir.join(WAKE_FILE));
+        let now = now_ms() as u64;
+        sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
+        if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+            let _ = writeln!(
+                ev,
+                "{}",
+                json!({
+                    "t": now,
+                    "kind": "wake_fire",
+                    "wake_at": cur.wake_at,
+                    "wake_at_ms": cur.wake_at_ms,
+                    "reason": cur.reason,
+                    "token": token,
+                })
+            );
+        }
+        Some((cur.wake_at, cur.reason, saved_model))
+    };
+
+    let Some((wake_at, reason, saved_model)) = fired else {
+        return 0;
+    };
+    let wake_msg = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("[scheduled self-wake] {r} (scheduled for {wake_at})"),
+        None => format!("[scheduled self-wake] scheduled wake reached ({wake_at})"),
+    };
+    let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
+    let mut cmd = Command::new(&exe);
+    cmd.arg("-n").arg(name);
+    let cfg = load_config_in(root, state_dir, &[]);
+    if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
+        if let Some(m) = saved_model.as_deref() {
+            cmd.arg("-m").arg(m);
+        }
+    }
+    cmd.arg(&wake_msg)
+        .current_dir(root)
+        .env("NIB_ROOT", root)
+        .env("NIB_WAKE_FIRE", "1")
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::null());
+    if state_dir != root.join(".nib") {
+        cmd.env("NIB_STATE_DIR", state_dir);
+    } else {
+        cmd.env_remove("NIB_STATE_DIR");
+    }
+    let _ = fs::create_dir_all(dir.join("out"));
+    if let Ok(log) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("out").join("nib.log"))
+    {
+        if let Ok(log2) = log.try_clone() {
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    match cmd.status() {
+        Ok(st) => st.code().unwrap_or(0),
+        Err(_) => 1,
+    }
+}
+
+fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
+    let mut dir_arg: Option<PathBuf> = None;
+    let mut root_arg: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut at_ms: Option<u64> = None;
+    let mut token: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --dir");
+                };
+                dir_arg = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--root" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --root");
+                };
+                root_arg = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "-n" | "--name" => {
+                let Some(v) = args.get(i + 1) else {
+                    die(&format!("missing value for {a}"));
+                };
+                name = Some(v.clone());
+                i += 2;
+            }
+            "--at-ms" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --at-ms");
+                };
+                at_ms = Some(v.parse::<u64>().unwrap_or_else(|_| die("invalid --at-ms")));
+                i += 2;
+            }
+            "--token" => {
+                let Some(v) = args.get(i + 1) else {
+                    die("missing value for --token");
+                };
+                token = Some(v.clone());
+                i += 2;
+            }
+            _ => die(&format!("unexpected argument: {a}")),
+        }
+    }
+    let state_dir = dir_arg.unwrap_or_else(|| die("missing --dir"));
+    let root = root_arg.unwrap_or_else(|| {
+        if state_dir.file_name().and_then(|s| s.to_str()) == Some(".nib") {
+            state_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_root.to_path_buf())
+        } else {
+            default_root.to_path_buf()
+        }
+    });
+    let name = name.unwrap_or_else(|| die("missing -n NAME"));
+    let at_ms = at_ms.unwrap_or_else(|| die("missing --at-ms"));
+    let token = token.unwrap_or_else(|| die("missing --token"));
+    run_wake_wait(&root, &state_dir, &name, at_ms, &token)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
@@ -9036,6 +10337,8 @@ fn main() {
         Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..], parent),
         Some("-p") | Some("--print") => cmd_task(&root, &args[1..], parent),
         Some("goal") => cmd_goal(&root, &args[1..], parent),
+        Some("wake") => cmd_wake(&root, &args[1..], parent),
+        Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
         Some("--acp") => cmd_acp(&root),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
@@ -9129,6 +10432,9 @@ mod tests {
             task: String::new(),
             goal: None,
             goal_status: None,
+            next_wake_at: None,
+            next_wake_at_ms: None,
+            next_wake_reason: None,
             started_ms: now_ms() as u64,
             last_error: String::new(),
             model_served: None,
@@ -13820,4 +15126,430 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert_eq!(msgs[3]["content"], "binoutend");
         assert!(!serde_json::to_string(&msgs).unwrap().contains("\\u0000"));
     }
+
+    #[test]
+    fn test_wake_time_duration_and_footer_parsing() {
+        // ISO-8601 / RFC3339 parsing & formatting
+        let ms_min = parse_iso8601_utc_ms("2026-12-14T17:05Z").unwrap();
+        let ms_sec = parse_iso8601_utc_ms("2026-12-14T17:05:00Z").unwrap();
+        assert_eq!(ms_min, ms_sec);
+        assert_eq!(format_iso_utc(ms_min, false), "2026-12-14T17:05Z");
+        assert_eq!(format_iso_utc(ms_min, true), "2026-12-14T17:05:00Z");
+
+        // Offsets convert to UTC accurately
+        let ms_off_pos = parse_iso8601_utc_ms("2026-12-14T22:35:00+05:30").unwrap();
+        let ms_off_neg = parse_iso8601_utc_ms("2026-12-14T09:05:00-08:00").unwrap();
+        let ms_off_compact = parse_iso8601_utc_ms("2026-12-14T09:05:00-0800").unwrap();
+        assert_eq!(ms_off_pos, ms_min);
+        assert_eq!(ms_off_neg, ms_min);
+        assert_eq!(ms_off_compact, ms_min);
+
+        // Fractional seconds & leap year handling
+        let ms_frac = parse_iso8601_utc_ms("2028-02-29T00:00:01.25Z").unwrap();
+        assert_eq!(ms_frac % 1000, 250);
+        assert!(parse_iso8601_utc_ms("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_iso8601_utc_ms("2026-12-14T17:05").is_err());
+
+        // format_wake_line: includes seconds if <2m away, omits seconds if >=2m away
+        let w = WakeState {
+            wake_at: format_iso_utc(ms_min + 30_000, true),
+            wake_at_ms: ms_min + 30_000,
+            reason: Some("check CI".into()),
+            set_at_ms: ms_min,
+            token: "tok".into(),
+            timer_pid: None,
+        };
+        assert_eq!(
+            format_wake_line(&w, ms_min),
+            "next wake: 2026-12-14T17:05:30Z (reason: check CI)"
+        );
+        assert_eq!(
+            format_wake_line(&w, ms_min - 180_000),
+            "next wake: 2026-12-14T17:05Z (reason: check CI)"
+        );
+
+        // Duration parsing
+        assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+        assert_eq!(parse_duration_ms("15m").unwrap(), 900_000);
+        assert_eq!(parse_duration_ms("1h30m").unwrap(), 5_400_000);
+        assert_eq!(parse_duration_ms("1h30m15s").unwrap(), 5_415_000);
+        assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_duration_ms("2d").unwrap(), 2 * 86_400_000);
+        assert!(parse_duration_ms("0s").is_err());
+        assert!(parse_duration_ms("15").is_err());
+        assert!(parse_duration_ms("").is_err());
+
+        // Implicit footer parsing
+        let (t1, r1) = parse_wake_footer("All set.\n\nnext wake: 2026-12-14T17:05Z (reason: check deploy)\n\n").unwrap();
+        assert_eq!(t1, ms_min);
+        assert_eq!(r1.as_deref(), Some("check deploy"));
+
+        let (t2, r2) = parse_wake_footer("Done.\nNEXT   WAKE:   2026-12-14T17:05:00Z").unwrap();
+        assert_eq!(t2, ms_min);
+        assert!(r2.is_none());
+
+        let (t3, r3) = parse_wake_footer("Done.\nNext Wake: 2026-12-14T09:05:00-08:00 (REASON: wait for PR (ci))").unwrap();
+        assert_eq!(t3, ms_min);
+        assert_eq!(r3.as_deref(), Some("wait for PR (ci)"));
+
+        // Non-final line must NOT match
+        assert!(parse_wake_footer("next wake: 2026-12-14T17:05Z\nActually never mind.").is_none());
+        // Malformed parenthetical must NOT match
+        assert!(parse_wake_footer("next wake: 2026-12-14T17:05Z (not a reason)").is_none());
+    }
+
+    #[test]
+    fn test_wake_primitive_cli_state_repl_and_acp() {
+        let tmp = TempDir::new("wake-primitive");
+        let root = &tmp.0;
+        let reg = root.join(".nib/agents.jsonl");
+        let dir = agents_dir(root).join("worker");
+
+        // 1. CLI --in + --reason + --no-timer writes wake.json, meta.json, agents.jsonl
+        assert_eq!(
+            cmd_wake(
+                root,
+                &[
+                    "-n".into(),
+                    "worker".into(),
+                    "--in".into(),
+                    "15m".into(),
+                    "--reason".into(),
+                    "check benchmark".into(),
+                    "--no-timer".into(),
+                ],
+                None,
+            ),
+            0
+        );
+        let w1 = read_wake_state(&dir).expect("wake.json written");
+        assert_eq!(w1.reason.as_deref(), Some("check benchmark"));
+        assert!(w1.wake_at_ms > now_ms() as u64);
+        assert!(!w1.token.is_empty());
+        assert!(w1.timer_pid.is_none());
+        let raw_w: Value = serde_json::from_str(&fs::read_to_string(dir.join(WAKE_FILE)).unwrap()).unwrap();
+        assert_eq!(raw_w["wake_at"], w1.wake_at);
+        assert_eq!(raw_w["wake_at_ms"], w1.wake_at_ms);
+        assert_eq!(raw_w["reason"], "check benchmark");
+        assert!(raw_w["set_at_ms"].as_u64().unwrap() > 0);
+        assert_eq!(raw_w["token"], w1.token);
+        assert!(raw_w["timer_pid"].is_null());
+
+        let meta = read_meta(&dir);
+        assert_eq!(meta["next_wake_at"], w1.wake_at);
+        assert_eq!(meta["next_wake_at_ms"], w1.wake_at_ms);
+        assert_eq!(meta["next_wake_reason"], "check benchmark");
+        let re = registry_entry(&reg, "worker").unwrap();
+        assert_eq!(re["next_wake_at"], w1.wake_at);
+        assert_eq!(re["next_wake_at_ms"], w1.wake_at_ms);
+        assert_eq!(re["next_wake_reason"], "check benchmark");
+
+        // 2. Updating goal preserves wake fields in meta.json & agents.jsonl
+        assert_eq!(cmd_goal(root, &["-n".into(), "worker".into(), "Finish release".into()], None), 0);
+        assert_eq!(read_meta(&dir)["next_wake_at"], w1.wake_at);
+        assert_eq!(registry_entry(&reg, "worker").unwrap()["next_wake_reason"], "check benchmark");
+
+        // 3. CLI --at with positional reason replaces wake and generates new token
+        let future_iso = format_iso_utc((now_ms() as u64) + 3_600_000, true);
+        assert_eq!(
+            cmd_wake(
+                root,
+                &[
+                    "-n".into(),
+                    "worker".into(),
+                    "--at".into(),
+                    future_iso.clone(),
+                    "--no-timer".into(),
+                    "hourly".into(),
+                    "sweep".into(),
+                ],
+                None,
+            ),
+            0
+        );
+        let w2 = read_wake_state(&dir).unwrap();
+        assert_eq!(w2.wake_at, future_iso);
+        assert_eq!(w2.reason.as_deref(), Some("hourly sweep"));
+        assert_ne!(w2.token, w1.token);
+
+        // 4. CLI --clear removes wake.json and clears meta.json + agents.jsonl
+        assert_eq!(cmd_wake(root, &["-n".into(), "worker".into(), "--clear".into()], None), 0);
+        assert!(!dir.join(WAKE_FILE).exists());
+        assert!(read_meta(&dir)["next_wake_at"].is_null());
+        assert!(read_meta(&dir)["next_wake_at_ms"].is_null());
+        assert!(read_meta(&dir)["next_wake_reason"].is_null());
+        let re_cleared = registry_entry(&reg, "worker").unwrap();
+        assert!(re_cleared["next_wake_at"].is_null());
+        assert!(re_cleared["next_wake_at_ms"].is_null());
+        assert!(re_cleared["next_wake_reason"].is_null());
+
+        // 5. REPL /wake arm & /wake clear
+        let mut ag = test_agent(dir.clone(), defaults(), vec![]);
+        ag.root = root.to_path_buf();
+        ag.state_dir = root.join(".nib");
+        ag.registry = reg.clone();
+        assert!(matches!(handle_slash(&mut ag, root, "/wake 20m check logs"), SlashAction::Continue));
+        assert!(ag.next_wake_at.is_some());
+        assert_eq!(ag.next_wake_reason.as_deref(), Some("check logs"));
+        assert_eq!(read_wake_state(&dir).unwrap().reason.as_deref(), Some("check logs"));
+        assert!(matches!(handle_slash(&mut ag, root, "/wake clear"), SlashAction::Continue));
+        assert!(ag.next_wake_at.is_none());
+        assert!(read_wake_state(&dir).is_none());
+
+        // 6. ACP: initialize capability, nib/wake_set, nib/wake_get, nib/goal_get, wake_update,
+        //    session/prompt cancels pending wake on external message, and isSelfWake preserves future wake.
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (base, _req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Handled external message."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5}
+            })),
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Self wake acknowledged."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5}
+            })),
+        ]);
+        fs::create_dir_all(root.join(".nib")).unwrap();
+        fs::write(
+            root.join(".nib/config.json"),
+            json!({"api_base": base, "api_key": "k", "model": "mock-m", "api_format": "openai"}).to_string(),
+        )
+        .unwrap();
+
+        let cwd_s = root.to_string_lossy().to_string();
+        let acp_in1 = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "ACP wake goal"}})
+        );
+        let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines1[0]["result"]["agentCapabilities"]["_meta"]["nib"]["wake"], true);
+        let sid = lines1[1]["result"]["sessionId"].as_str().unwrap().to_string();
+        assert!(lines1[1]["result"]["nextWakeAt"].is_null());
+
+        let acp_in2 = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "nib/wake_set", "params": {"sessionId": &sid, "delaySec": 900, "reason": "poll CI", "noTimer": true}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "nib/wake_get", "params": {"sessionId": &sid}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "nib/goal_get", "params": {"sessionId": &sid}}),
+            // External message MUST cancel pending wake BEFORE running turn
+            json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": &sid, "prompt": [{"type": "text", "text": "user interrupts early"}]}}),
+        );
+        let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+
+        let acp_in3 = format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 8, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
+            // Re-arm and send isSelfWake=true (future wake must NOT be cancelled as incoming_message)
+            json!({"jsonrpc": "2.0", "id": 9, "method": "nib/wake_set", "params": {"sessionId": &sid, "delaySec": 1800, "reason": "later check", "noTimer": true}}),
+            json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"sessionId": &sid, "isSelfWake": true, "prompt": [{"type": "text", "text": "[scheduled self-wake] ping"}]}}),
+        );
+        let out3 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone())), 0);
+        handle.join().unwrap();
+
+        let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let set_resp = lines2.iter().find(|v| v["id"] == 4).unwrap();
+        assert!(set_resp["result"]["nextWakeAt"].as_str().is_some());
+        assert_eq!(set_resp["result"]["nextWakeReason"], "poll CI");
+        let get_resp = lines2.iter().find(|v| v["id"] == 5).unwrap();
+        assert_eq!(get_resp["result"]["nextWakeAt"], set_resp["result"]["nextWakeAt"]);
+        let goal_resp = lines2.iter().find(|v| v["id"] == 6).unwrap();
+        assert_eq!(goal_resp["result"]["goal"], "ACP wake goal");
+        assert_eq!(goal_resp["result"]["nextWakeAt"], set_resp["result"]["nextWakeAt"]);
+        assert_eq!(goal_resp["result"]["nextWakeReason"], "poll CI");
+        // External prompt cleared the wake
+        let ext_prompt = lines2.iter().find(|v| v["id"] == 7).unwrap();
+        assert_eq!(ext_prompt["result"]["stopReason"], "end_turn");
+        assert!(ext_prompt["result"]["nextWakeAt"].is_null());
+        assert!(lines2.iter().any(|v| v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "wake_update"
+            && v["params"]["update"]["nextWakeAt"].is_null()));
+
+        let lines3: Vec<Value> = String::from_utf8(out3.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // Self-wake prompt kept the future wake
+        let self_prompt = lines3.iter().find(|v| v["id"] == 10).unwrap();
+        assert_eq!(self_prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(self_prompt["result"]["nextWakeReason"], "later check");
+    }
+
+    #[test]
+    fn test_wake_implicit_footer_and_explicit_override() {
+        let tmp = TempDir::new("wake-footer");
+        let root = &tmp.0;
+        let state_dir = root.join(".nib");
+        let reg = state_dir.join("agents.jsonl");
+        let future_ms = (now_ms() as u64) + 600_000;
+        let future_iso = format_iso_utc(future_ms, true);
+        let past_iso = "2020-01-01T00:00:00Z";
+
+        let (base, _req_rx, handle) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": format!("Build started.\n\nNext Wake: {future_iso} (reason: check build)")}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": format!("Old timestamp.\nnext wake: {past_iso} (reason: stale)")}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_key"] = json!("k");
+        cfg["model"] = json!("mock-m");
+        cfg["api_format"] = json!("openai");
+
+        // 1. Future footer auto-arms wake.json, meta.json, agents.jsonl
+        let dir1 = agents_dir(root).join("auto");
+        fs::create_dir_all(dir1.join("out")).unwrap();
+        let mut ag1 = test_agent(dir1.clone(), cfg.clone(), vec![json!({"role": "user", "content": "start build"})]);
+        ag1.name = "auto".into();
+        ag1.root = root.to_path_buf();
+        ag1.state_dir = state_dir.clone();
+        ag1.registry = reg.clone();
+        assert_eq!(ag1.run(), 0);
+        let w = read_wake_state(&dir1).expect("footer should arm wake");
+        assert_eq!(w.wake_at, future_iso);
+        assert_eq!(w.reason.as_deref(), Some("check build"));
+        assert_eq!(read_meta(&dir1)["next_wake_at"], future_iso);
+        assert_eq!(registry_entry(&reg, "auto").unwrap()["next_wake_reason"], "check build");
+
+        // 2. Past footer does NOT arm wake
+        let dir2 = agents_dir(root).join("past");
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let mut ag2 = test_agent(dir2.clone(), cfg, vec![json!({"role": "user", "content": "stale"})]);
+        ag2.name = "past".into();
+        ag2.root = root.to_path_buf();
+        ag2.state_dir = state_dir.clone();
+        ag2.registry = reg.clone();
+        assert_eq!(ag2.run(), 0);
+        assert!(read_wake_state(&dir2).is_none());
+
+        // 3. Explicit wake clear logged during the turn suppresses footer re-arm
+        let off = fs::metadata(dir1.join("events.jsonl")).map(|m| m.len()).unwrap_or(0);
+        assert!(clear_wake_state_in(root, &state_dir, "auto", "cli").unwrap());
+        assert!(wake_touched_explicitly_since(&dir1, off));
+        // An incoming_message clear resets touched so a subsequent footer can arm again
+        let _ = set_wake_state_in(root, &state_dir, "auto", future_ms, Some("tmp"), false, "cli").unwrap();
+        assert!(clear_wake_state_in(root, &state_dir, "auto", "incoming_message").unwrap());
+        assert!(!wake_touched_explicitly_since(&dir1, off));
+
+        handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wake_cancel_on_external_ping_and_fast_timer_fire() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("wake-timer");
+        let root = &tmp.0;
+        let state_dir = root.join(".nib");
+        let reg = state_dir.join("agents.jsonl");
+        let dir = agents_dir(root).join("timertest");
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        // 1. Cancel-on-external-ping kills an active timer_pid and clears wake.json/meta.json/agents.jsonl
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sleep_pid = sleeper.id();
+        let future_ms = (now_ms() as u64) + 300_000;
+        let mut w = set_wake_state_in(root, &state_dir, "timertest", future_ms, Some("wait"), false, "cli").unwrap();
+        w.timer_pid = Some(sleep_pid);
+        write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+
+        // Simulate running agent in registry so cmd_task takes the running-agent ping path
+        registry_set(
+            &reg,
+            &json!({
+                "name": "timertest",
+                "pid": process::id(),
+                "parent": Value::Null,
+                "task": "t",
+                "status": "running",
+                "reason": Value::Null,
+                "started": now_ms() as u64,
+                "meter": ".nib/agents/timertest/meta.json",
+                "next_wake_at": w.wake_at,
+                "next_wake_at_ms": w.wake_at_ms,
+                "next_wake_reason": w.reason,
+            }),
+        );
+        assert_eq!(cmd_task(root, &["-n".into(), "timertest".into(), "external interrupt".into()], None), 0);
+        // Reap the killed sleeper and verify it terminated promptly
+        let _ = sleeper.wait();
+        assert!(!alive(sleep_pid as i64));
+        assert!(!dir.join(WAKE_FILE).exists());
+        assert!(read_meta(&dir)["next_wake_at"].is_null());
+        assert!(registry_entry(&reg, "timertest").unwrap()["next_wake_at"].is_null());
+
+        // 2. Real fast timer fire via run_wake_wait: sleeps ~150ms, clears wake.json, invokes NIB_WAKE_BIN
+        let log_file = root.join("fired.log");
+        let fake_nib = root.join("fake-nib.sh");
+        fs::write(
+            &fake_nib,
+            format!(
+                "#!/bin/sh\nprintf 'FIRE=%s ARGS=%s\\n' \"$NIB_WAKE_FIRE\" \"$*\" >> \"{}\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_nib, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_wake_bin = env::var_os("NIB_WAKE_BIN");
+        env::set_var("NIB_WAKE_BIN", &fake_nib);
+        let target_ms = (now_ms() as u64) + 150;
+        let armed = set_wake_state_in(root, &state_dir, "timertest", target_ms, Some("fast fire"), false, "cli").unwrap();
+        assert_eq!(run_wake_wait(root, &state_dir, "timertest", target_ms, &armed.token), 0);
+
+        assert!(!dir.join(WAKE_FILE).exists());
+        assert!(read_meta(&dir)["next_wake_at"].is_null());
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("FIRE=1"), "expected NIB_WAKE_FIRE=1, got: {logged}");
+        assert!(logged.contains("-n timertest"), "expected -n timertest, got: {logged}");
+        assert!(logged.contains("[scheduled self-wake] fast fire"), "got: {logged}");
+
+        // 3. Stale/cancelled token in run_wake_wait must NOT fire (zero duplicate turns)
+        let _ = fs::remove_file(&log_file);
+        let target2 = (now_ms() as u64) + 120;
+        let _armed2 = set_wake_state_in(root, &state_dir, "timertest", target2, Some("real"), false, "cli").unwrap();
+        assert_eq!(run_wake_wait(root, &state_dir, "timertest", target2, "stale-wrong-token"), 0);
+        assert!(!log_file.exists(), "stale token must never fire");
+        match prev_wake_bin {
+            Some(v) => env::set_var("NIB_WAKE_BIN", v),
+            None => env::remove_var("NIB_WAKE_BIN"),
+        }
+    }
+
 }

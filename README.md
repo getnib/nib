@@ -7,7 +7,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
 
-**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with eleven primitives and nothing on top: one binary, one `bash` tool, and every piece of state in a plain file.
+**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and every piece of state in a plain file.
 
 ## Thesis
 
@@ -96,26 +96,28 @@ In an interactive session `nib` streams the reply, prints each command before it
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
 | 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
-| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, and `goal_status`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
-| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, and `goal_status`. Anyone can read it. |
+| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
+| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, `goal_status`, and `next_wake_*`. Anyone can read it. |
 | 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
 | 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Includes nib's built-in intro ([`docs/default-agents.md`](docs/default-agents.md)). Follows [agentsstandard.com](https://agentsstandard.com). |
 | 7 | **Skills** | Every `SKILL.md` under the skill folders adds its name and description to the system message. The agent reads the body when a task needs it. [agentskills.io](https://agentskills.io) format. |
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
 | 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the only built-in tool. Every call has a timeout, and `background=true` returns a PID and log file. `-m` and the provider settings choose the model. |
-| 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal. [agentclientprotocol.com](https://agentclientprotocol.com). |
+| 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal or scheduled wake. [agentclientprotocol.com](https://agentclientprotocol.com). |
 | 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. |
+| 12 | **Self-Wake** | `.nib/agents/<name>/wake.json`, `nib wake` CLI / `/wake` REPL (plus implicit final-line `next wake: <ISO-8601> (reason: ...)` parsing), `next_wake_at` / `next_wake_at_ms` / `next_wake_reason` in `.nib/agents.jsonl` and `meta.json`, and ACP (`nib/wake_get`, `nib/wake_set`, `wake_update`). Spawns a lightweight detached timer in standalone mode (disabled with `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1`). Any incoming external message automatically cancels a pending wake. |
 
 ```text
 .nib/
-  agents.jsonl              # registry, one line per agent (incl. goal & goal_status)
+  agents.jsonl              # registry, one line per agent (incl. goal, goal_status & next_wake_*)
   AGENTS.md                 # nib's short built-in intro -> docs/default-agents.md
   config.json               # settings
   agents/<name>/
     transcript.jsonl        # the conversation, one message per line
     transcript.lock         # lock for transcript edits
     goal.md                 # chat-scoped goal document
-    meta.json               # the meter (incl. goal & goal_status)
+    wake.json               # scheduled self-wake state (if armed)
+    meta.json               # the meter (incl. goal, goal_status & next_wake_*)
     AGENTS.md               # this agent's rules (optional)
     inbox/                  # plain folder, yours to use
     out/                    # full tool output
@@ -298,6 +300,9 @@ It stops. The process exits when the turn is done, and a ping resumes it from it
 
 **How does `nib goal` work?**
 `Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`.
+
+**How does `nib wake` work?**
+`Self-Wake` is Primitive #12: an agent can schedule a one-shot wake with `nib wake --in 15m --reason "check CI"` (or `--at <ISO-8601>`, `--clear`, `/wake` in REPL, ACP `nib/wake_set`, or by ending a final reply with `next wake: <ISO-8601> (reason: ...)`). State lives in `.nib/agents/<name>/wake.json` and surfaces in `meta.json`, `.nib/agents.jsonl`, and ACP (`nextWakeAt`, `nextWakeAtMs`, `nextWakeReason`). In standalone mode, `nib` spawns a lightweight detached timer process (`NIB_EXTERNAL_WAKE_SCHEDULER=1` or `--no-timer` delegates timing to an external host). Any incoming external message cancels the pending wake automatically so there are zero duplicate turns.
 
 **Why so few primitives?**
 Because `bash` and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply: run a model loop, reach an agent that has exited, and know who is running.
