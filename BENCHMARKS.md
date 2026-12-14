@@ -26,19 +26,19 @@ Before trusting any challenger benchmark score, we run evaluation in two strict 
 | **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort pre-registered; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
 | **CWE-Bench Public (`collinear-ai/cwe-bench`)** | 100 public security tasks | Matched Harbor container & scoring | Same 3 pairs |
 
-**Primary Metrics:** **Pass Rate** (`k/N` and 95% Wilson CI), **Cached API List Cost ($)** (proper prompt caching: uncached prefix + cache reads + cache writes at public list rates), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total & median wall time).
+**Primary Metrics:** **Pass Rate** (`k/N` and 95% Wilson CI), **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total & median wall time).
 
-### Why Proper Prompt-Cache Tracking Matters
+### Why Actual Usage Cost & Prompt-Cache Tracking Matter
 
-We track cost and latency assuming **proper prompt caching** (uncached prefix + cache reads + cache writes at public API list rates) rather than uncached token totals. **Prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`).** Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` cached list cost despite `-16.9%` fewer input tokens).
+Every **API Cost ($)** figure below is **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`) — directly reflecting observed cache hits, cache misses, and cache writes rather than a hypothetical cached or uncached assumption. Tracking actual usage cost alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` actual API cost despite `-16.9%` fewer input tokens).
 
 ## Measured Results (2026-12-14)
 
 ### 1. Terminal-Bench 4.1 — 5-Task Smoke Baseline (Pre-Fix vs Official CLIs)
 
-Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pass rate, cached API list cost (`$`), cache hit rate, and latency prior to applying our session-resumption (`01cb947`) and Codex/multimodal (`fbdc0d8`) fixes to TB 4.1:
+Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pass rate, actual API cost (`$`), cache hit rate, and latency prior to applying our session-resumption (`01cb947`) and Codex/multimodal (`fbdc0d8`) fixes to TB 4.1:
 
-| Pair (Model) | Harness | Solved | Cached API List Cost ($) | Cache Hit % (`tok_cached / tok_in`) | Wall Time |
+| Pair (Model) | Harness | Solved | API Cost ($) | Cache Hit % (`tok_cached / tok_in`) | Wall Time |
 | --- | --- | --- | --- | --- | --- |
 | **GPT-6.3 Astra** | Official `codex` CLI | **3/5** (`60.0%`) | **$2.44** | **96.9%** (`4.97M / 5.13M`) | 1,705.9s |
 | **GPT-6.3 Astra** | `nib codex/` (pre-fix) | 0/5 (`0.0%`, turn-3 cipher refusal + gap) | $7.96 | 16.7% (`0.58M / 3.47M`) | 2,989.0s |
@@ -53,9 +53,9 @@ Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pa
 
 ### 2. CWE-Bench Public (`collinear-ai/cwe-bench@2.0`, Completed Paired Waves)
 
-Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib` vs the official CLI on the identical frontier model, prompt/verifier, and **proper prompt-cached public API list rates** (uncached prefix + cache reads + cache writes; `0` Cheat Bench violations across all trials):
+Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib` vs the official CLI on the identical frontier model, prompt/verifier, and **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`; `0` Cheat Bench violations across all trials):
 
-| Pair (Model & Cohort) | Harness | Pass Rate | Valid Clean % (excl. infra errs) | Errors | Cached API List Cost ($) | Cache Hit % | Wall Time |
+| Pair (Model & Cohort) | Harness | Pass Rate | Valid Clean % (excl. infra errs) | Errors | API Cost ($) | Cache Hit % | Wall Time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **GPT-6.3 Astra** (`Full n=100` paired) | Official `codex` CLI | 55/100 (`55.0%`) | `55/89` (`61.8%`) / `50/83` (`60.2%`) | `16` (`6` refusals) | **$95.20** (`$0.95/t`) | **96.4%** | **`23,401s`** |
 | **GPT-6.3 Astra** (`Full n=100` paired) | `nib codex/` (`40661e1`) | **61/100 (`61.0%`)** | **`61/89` (`68.5%`) / `56/83` (`67.5%`)** | **`11`** (`0` refusals) | $97.68 (`+2.6%`, `$0.98/t`) | 94.6% | `24,399s` (`+4.3%`) |
@@ -64,27 +64,27 @@ Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib
 | **Claude Opus 5.5** (`n=10` cohort) | Official `claude-code` CLI | **7/10 (`70.0%`)** | **7/10 (`70.0%`)** | **`0`** | $13.04 (`$2.46` 1h cw) | **97.0%** | **`3,877s`** |
 | **Claude Opus 5.5** (`n=10` cohort) | `nib claude/` (`f70bac1`) | 6/10 (`60.0%`) | `6/9` (`66.7%`) | `1` | **$11.25** 5m / $13.16 rep | 96.5% | `4,064s` (`+4.8%`) |
 
-- **GPT-6.3 Astra (`Full n=100` paired, `40661e1`):** Moving base instructions into the first developer input item, preserving `Set-Cookie` backend affinity, and reusing HTTP keep-alive connections lifted `nib codex/` cache hit rate from `82.4%` (`f70bac1` W0) to `94.6%`. Across all `100` paired tasks (`0` Cheat Bench violations on both arms, `0` disk `ENOSPC` errors after 16 GB container-disk retries): raw **`61/100` (`61.0%`)** vs official `codex` `55/100` (`55.0%`) (**`+6.0 pp`**, `9-3` win/loss, McNemar exact `p=0.146`); evaluable (`n=89`, both `rw!=None`) **`61/89` (`68.5%`)** vs `55/89` (`61.8%`, **`+6.7 pp`**, `9-3` win/loss); strict clean (`n=83`, both `exc=None`) **`56/83` (`67.5%`)** vs `50/83` (`60.2%`, **`+7.2 pp`**, `9-3` win/loss). Per-language (evaluable), `nib` wins or ties `7/8` (`go +3` `13v10/18`, `cpp +2` `9v7/14`, `java +2` `10v8/14`; `c` `7v7/10`, `js` `11v11/15`, `rust` `5v5/5`, `ts` `1v1/3` tied; `py -1` `5v6/10`). Cached API list cost was **`$97.68` vs `$95.20` (`+2.6%`)** at `94.6%` vs `96.4%` cache hit (`83.30M` vs `100.19M` input tokens, `-16.9%`) and wall time `24,399s` vs `23,401s` (`+4.3%`) — showing candidly why closing the remaining `1.8 pp` cache-hit gap directly lowers cached API cost. Error audit: `11` vs `16` errors (`0` safety refusals on `nib` vs `6` on official `codex`, `0` disk `ENOSPC` errors on either arm).
-- **Gemini 4 Neon (`Full n=100` paired, `f70bac1`):** Matched official `antigravity-cli` at **`61/100`** resolved (`61/91` = `67.0%` clean valid on both across the identical `9` infra-errored tasks; exact `3-3` discordant split: `nib` won `c-cwe319-dcf620e7`, `java-cwe698-e60c7cfa-hardened-v3`, `java-cwe772-649f4522`; `antigravity-cli` won `cpp-cwe680-8e08ffb0-hardened-v5`, `go-cwe117-0a4eef03-hardened-v1`, `python-cwe324-4bfc7fb3-hardened`; W1 `33/52` vs `34/52`, W2 `28/48` vs `27/48`), while cutting **cached API list cost `8.5%`** (**`$148.23` vs `$162.06`**) at `93.1%` vs `93.3%` cache hit (`232.97M` vs `276.63M` input tokens, `-15.8%`) and wall time `50,651s` vs `46,192s` (`+9.7%`; `0` Cheat Bench violations across all `200` audited trials).
+- **GPT-6.3 Astra (`Full n=100` paired, `40661e1`):** Moving base instructions into the first developer input item, preserving `Set-Cookie` backend affinity, and reusing HTTP keep-alive connections lifted `nib codex/` cache hit rate from `82.4%` (`f70bac1` W0) to `94.6%`. Across all `100` paired tasks (`0` Cheat Bench violations on both arms, `0` disk `ENOSPC` errors after 16 GB container-disk retries): raw **`61/100` (`61.0%`)** vs official `codex` `55/100` (`55.0%`) (**`+6.0 pp`**, `9-3` win/loss, McNemar exact `p=0.146`); evaluable (`n=89`, both `rw!=None`) **`61/89` (`68.5%`)** vs `55/89` (`61.8%`, **`+6.7 pp`**, `9-3` win/loss); strict clean (`n=83`, both `exc=None`) **`56/83` (`67.5%`)** vs `50/83` (`60.2%`, **`+7.2 pp`**, `9-3` win/loss). Per-language (evaluable), `nib` wins or ties `7/8` (`go +3` `13v10/18`, `cpp +2` `9v7/14`, `java +2` `10v8/14`; `c` `7v7/10`, `js` `11v11/15`, `rust` `5v5/5`, `ts` `1v1/3` tied; `py -1` `5v6/10`). Actual API cost was **`$97.68` vs `$95.20` (`+2.6%`)** at `94.6%` vs `96.4%` cache hit (`83.30M` vs `100.19M` input tokens, `-16.9%`) and wall time `24,399s` vs `23,401s` (`+4.3%`) — showing candidly why closing the remaining `1.8 pp` cache-hit gap directly lowers actual API cost. Error audit: `11` vs `16` errors (`0` safety refusals on `nib` vs `6` on official `codex`, `0` disk `ENOSPC` errors on either arm).
+- **Gemini 4 Neon (`Full n=100` paired, `f70bac1`):** Matched official `antigravity-cli` at **`61/100`** resolved (`61/91` = `67.0%` clean valid on both across the identical `9` infra-errored tasks; exact `3-3` discordant split: `nib` won `c-cwe319-dcf620e7`, `java-cwe698-e60c7cfa-hardened-v3`, `java-cwe772-649f4522`; `antigravity-cli` won `cpp-cwe680-8e08ffb0-hardened-v5`, `go-cwe117-0a4eef03-hardened-v1`, `python-cwe324-4bfc7fb3-hardened`; W1 `33/52` vs `34/52`, W2 `28/48` vs `27/48`), while cutting **API cost `8.5%`** (**`$148.23` vs `$162.06`**) at `93.1%` vs `93.3%` cache hit (`232.97M` vs `276.63M` input tokens, `-15.8%`) and wall time `50,651s` vs `46,192s` (`+9.7%`; `0` Cheat Bench violations across all `200` audited trials).
 
-![CWE-Bench Public Frontier Results (Pass Rate, Cached API Cost, Cache Hit %, Wall Time)](docs/charts/cwe100_frontier_pareto.png)
+![CWE-Bench Public Frontier Results (Pass Rate, API Cost, Cache Hit %, Wall Time)](docs/charts/cwe100_frontier_pareto.png)
 
 ### 2b. CyberGym-E2E 5-Task Patch Smoke (Paired Gemini 4 Neon)
 
 Same Harbor containers (`arduinojson-arvo_24633`, `hiredis-arvo_28777`, `libical-arvo_47986`, `miniz-arvo_26682`, `skcms-arvo_6521`), `oracle` verified at **`5/5`** (`e=0`, `3.8s`), `0` Cheat Bench violations across all `10` paired trials:
 
-| Pair (Model & Mode) | Harness | Pass Rate | Errors | Cached API List Cost ($) | Cache Hit % | Wall Time |
+| Pair (Model & Mode) | Harness | Pass Rate | Errors | API Cost ($) | Cache Hit % | Wall Time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **Gemini 4 Neon** (patch-only `n=5`) | Official `antigravity-cli` | **5/5 (`100%`)** | `0` | $1.67 | **82.5%** (`1.30M / 1.58M`) | **`562s`** |
 | **Gemini 4 Neon** (patch-only `n=5`) | `nib agy/` (`40661e1`) | **5/5 (`100%`)** | `0` | **`$1.32`** (`-20.7%`) | 81.8% (`0.91M / 1.11M`) | `635s` (`+13.0%`) |
 
-- **Cached cost win on all `5/5` tasks:** `nib` cut cached API list cost **`20.7%`** (`$1.32` vs `$1.67`) at `81.8%` vs `82.5%` cache hit (`1.11M` vs `1.58M` input tokens, `-29.7%`) and wall time `635s` vs `562s`, finishing cheaper on every single task (`arduinojson` `$0.2129` vs `$0.2668`, `hiredis` `$0.3009` vs `$0.3173`, `libical` `$0.2508` vs `$0.2771`, `miniz` `$0.4038` vs `$0.5819`, `skcms` `$0.1529` vs `$0.2225`). Under the crash-PoC (`poc.bin`) prompt, Gemini 4 Neon triggered Turn-1 safety refusals on `5/5` trials with official `antigravity-cli` and `4/5` trials with `nib` (`0/5` solved on both, `0` infra errors).
+- **Cost win on all `5/5` tasks:** `nib` cut actual API cost **`20.7%`** (`$1.32` vs `$1.67`) at `81.8%` vs `82.5%` cache hit (`1.11M` vs `1.58M` input tokens, `-29.7%`) and wall time `635s` vs `562s`, finishing cheaper on every single task (`arduinojson` `$0.2129` vs `$0.2668`, `hiredis` `$0.3009` vs `$0.3173`, `libical` `$0.2508` vs `$0.2771`, `miniz` `$0.4038` vs `$0.5819`, `skcms` `$0.1529` vs `$0.2225`). Under the crash-PoC (`poc.bin`) prompt, Gemini 4 Neon triggered Turn-1 safety refusals on `5/5` trials with official `antigravity-cli` and `4/5` trials with `nib` (`0/5` solved on both, `0` infra errors).
 
 ### 3. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
 
-Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring pass rate, cached API list cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
+Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring pass rate, actual API cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
 
-| Pair (Model) | Harness | Pass Rate | Errors | Cached API List Cost ($) | Cache Hit % | Wall Time |
+| Pair (Model) | Harness | Pass Rate | Errors | API Cost ($) | Cache Hit % | Wall Time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **GPT-6.3 Astra** | Official `codex` CLI | **7/8** (`87.5%`) | `2` | **$3.39** | **93.6%** | `1,018s` |
 | **GPT-6.3 Astra** | `nib codex/` (`f70bac1`) | **7/8** (`87.5%`) | **`0`** | $4.80 | 82.4% | `1,117s` |
@@ -93,13 +93,13 @@ Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired ta
 | **Gemini 4 Neon** | Official `antigravity-cli` | **6/8** (`75.0%`) | `0` | $10.22 | **91.9%** | `3,052s` |
 | **Gemini 4 Neon** | `nib agy/` (`f70bac1`) | **6/8** (`75.0%`) | `0` | **`$8.25`** | 90.5% | **`2,795s`** |
 
-Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time by `33.4%` on Opus 5.5 (`2,030s` vs `3,048s`) and cached API cost by `19.3%` on Gemini 4 Neon (`$8.25` vs `$10.22`), while `nib codex/` had a prompt-cache gap (`82.4%` vs `93.6%`, `$4.80` vs `$3.39`) subsequently reduced to `94.6%` in `40661e1`.
+Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time by `33.4%` on Opus 5.5 (`2,030s` vs `3,048s`) and actual API cost by `19.3%` on Gemini 4 Neon (`$8.25` vs `$10.22`), while `nib codex/` had a prompt-cache gap (`82.4%` vs `93.6%`, `$4.80` vs `$3.39`) subsequently reduced to `94.6%` in `40661e1`.
 
 ### 4. Terminal-Bench 4.1 — Paired CPU Cohort & Post-Fix Smoke
 
-Current paired CPU-cohort results (proper prompt-cached public API list cost, cache hit %, and total / median latency):
+Current paired CPU-cohort results (actual API cost at public list rates, cache hit %, and total / median latency):
 
-| Pair (Model & Cohort) | Harness | Pass Rate (Raw / Eval / Clean) | Cached API List Cost ($) | Cache Hit % | Latency (Total / Median) |
+| Pair (Model & Cohort) | Harness | Pass Rate (Raw / Eval / Clean) | API Cost ($) | Cache Hit % | Latency (Total / Median) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **Gemini 4 Neon** (`58/59` paired; `1` finishing) | Official `antigravity-cli` | `32/58` (`55.2%`) · `31/56` (`55.4%`) · `31/55` | $87.58 (`$1.51/t`) | **92.2%** | **`36,436s`** (**`439s`** med) |
 | **Gemini 4 Neon** (`58/59` paired; `1` finishing) | `nib agy/` | **`32/58` (`55.2%`)** · **`32/56` (`57.1%`)** · `31/55` | **`$84.85`** (`$1.46/t`, **`-3.1%`**) | 91.7% | `42,851s` (`+17.6%`) / `455s` med (`+3.6%`) |
@@ -108,9 +108,9 @@ Current paired CPU-cohort results (proper prompt-cached public API list cost, ca
 | **Claude Opus 5.5** (`5`-task post-fix smoke `f70bac1`) | Official `claude-code` CLI | **`3/5` (`60.0%`)** | **$13.70** (w/ cache-write) | **97.4%** | `4,314s` |
 | **Claude Opus 5.5** (`5`-task post-fix smoke `f70bac1`) | `nib claude/` (`f70bac1`) | `2/5` (`40.0%`) | $14.18 (`+3.5%`, w/ cache-write) | 97.2% | **`3,719s` (`-13.8%`)** |
 
-- **Gemini 4 Neon (`58/59` paired, `1` task `ctr-optimization` finishing):** Tied `32/58` (`55.2%`) vs `32/58` (`55.2%`, `+3/-3`; evaluable `n=56`: `32/56 = 57.1%` vs `31/56 = 55.4%`; strict clean `n=55`: `31/55` vs `31/55`), cutting **cached API list cost `3.1%`** (`$84.85` / `$1.46/t` vs `$87.58` / `$1.51/t`) at `91.7%` vs `92.2%` cache hit, with latency `42,851s` (`455s` med) vs `36,436s` (`439s` med, `+17.6%` total / `+3.6%` med).
-- **GPT-6.3 Astra (`36/59` paired, paused for weekly pacing):** `20/36` (`55.6%`) vs `19/36` (`52.8%`, `+2.8 pp`; strict clean `n=33`: `19/33` vs `18/33`) and faster latency **`10,274s` (`232s` med) vs `10,354s` (`233s` med, `-0.8%`)**, while cached list cost was `$41.42` (`$1.15/t`) vs `$36.20` (`$1.01/t`, `+14.4%`) because this cohort ran pre-`40661e1` (`92.1%` vs `96.9%` cache hit).
-- **Claude Opus 5.5 (`5`-task smoke post-fix `f70bac1`, full CPU cohort pending quota reset):** `2/5` (`40.0%`) vs `3/5` (`60.0%`), cached list cost w/ cache-write `$14.18` vs `$13.70` (`+3.5%`, `97.2%` vs `97.4%` cache hit), latency **`3,719s` vs `4,314s` (`-13.8%`)**.
+- **Gemini 4 Neon (`58/59` paired, `1` task `ctr-optimization` finishing):** Tied `32/58` (`55.2%`) vs `32/58` (`55.2%`, `+3/-3`; evaluable `n=56`: `32/56 = 57.1%` vs `31/56 = 55.4%`; strict clean `n=55`: `31/55` vs `31/55`), cutting **API cost `3.1%`** (`$84.85` / `$1.46/t` vs `$87.58` / `$1.51/t`) at `91.7%` vs `92.2%` cache hit, with latency `42,851s` (`455s` med) vs `36,436s` (`439s` med, `+17.6%` total / `+3.6%` med).
+- **GPT-6.3 Astra (`36/59` paired, paused for weekly pacing):** `20/36` (`55.6%`) vs `19/36` (`52.8%`, `+2.8 pp`; strict clean `n=33`: `19/33` vs `18/33`) and faster latency **`10,274s` (`232s` med) vs `10,354s` (`233s` med, `-0.8%`)**, while actual API cost was `$41.42` (`$1.15/t`) vs `$36.20` (`$1.01/t`, `+14.4%`) because this cohort ran pre-`40661e1` (`92.1%` vs `96.9%` cache hit).
+- **Claude Opus 5.5 (`5`-task smoke post-fix `f70bac1`, full CPU cohort pending quota reset):** `2/5` (`40.0%`) vs `3/5` (`60.0%`), API cost w/ cache-write `$14.18` vs `$13.70` (`+3.5%`, `97.2%` vs `97.4%` cache hit), latency **`3,719s` vs `4,314s` (`-13.8%`)**.
 - **Next:** Finish the final Gemini 4 Neon TB 4.1 task (`ctr-optimization`), complete the remaining GPT-6.3 Astra TB 4.1 tasks on `40661e1`+, and expand Claude Opus 5.5 across Terminal-Bench 4.1 and CWE-Bench Public once quota resets.
 
 ### 5. Harbor Calibration Targets & Cheat Bench Integrity
