@@ -1,30 +1,45 @@
 # Pricing & Prompt Caching
 
-`nib` keeps the core prompt tiny (~200 words) and avoids silent hidden compaction so Frontier models keep full prefix caching and visibility into equivalent API spend.
+`nib` keeps the core prompt tiny and avoids silent hidden compaction so Frontier models keep full prefix caching and visibility into equivalent API spend.
 
 ## Public API List Prices (`$ / 1M tokens`)
 
-Subscription backends (`claude/*`, `codex/*`, `agy/*`) incur `$0` marginal API charge on an active subscription, so `nib` records `api_cost_usd` alongside `cost_usd` using public list rates (or your `.nib/config.json` overrides):
+Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge on an active subscription (bounded by weekly/5h caps), while `nib` records exact equivalent API spend (`api_cost_usd`) alongside `cost_usd` in `meta.json` using public list rates (or your `.nib/config.json` overrides):
 
-| Model family | Input | Cached Read | Cache Write (5m / 1h) | Output | >272K Input Tier |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `gpt-6.3-astra` / `gpt-6.2-astra` | `$8.00` | `$0.40` | `$8.00` | `$40.00` | `$16.00 / $0.80 / $60.00` |
-| `gpt-6-astra` | `$10.00` | `$1.00` | `$10.00` | `$50.00` | `$20.00 / $2.00 / $75.00` |
-| `claude-fable-5-2` | `$8.00` | `$0.20` | `$10.00 / $16.00` | `$40.00` | flat |
-| `claude-opus-5-5` | `$4.00` | `$0.20` | `$5.00 / $8.00` | `$20.00` | flat |
-| `claude-sonnet-5-5` | `$2.00` | `$0.20` | `$2.50 / $4.00` | `$10.00` | flat |
-| `gemini-4-neon` | `$3.00` | `$0.15` | `$3.00` | `$15.00` | flat |
-| `gemini-4-carbon` / `argon` | `$2.00` | `$0.10` | `$2.00` | `$10.00` | flat |
-| `deepseek-chat` / `reasoner` | `$0.28` | `$0.028` | `$0.28` | `$0.42` | flat |
+| Model family | Subscription / Backend | Input | Cached Read | Cache Write (5m / 1h) | Output | >272K Input Tier |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `claude-fable-5-2` | `claude/*` (Claude) | `$8.00` | `$0.20` | `$10.00 / $16.00` | `$40.00` | flat |
+| `claude-opus-5-5` | `claude/*` (Claude) | `$4.00` | `$0.20` | `$5.00 / $8.00` | `$20.00` | flat |
+| `claude-sonnet-5-5` | `claude/*` (Claude) | `$2.00` | `$0.20` | `$2.50 / $4.00` | `$10.00` | flat |
+| `gpt-6.3-astra` / `gpt-6.2-astra` | `codex/*` (OpenAI/ChatGPT) | `$8.00` | `$0.40` | `$8.00` | `$40.00` | `$16.00 / $0.80 / $60.00` |
+| `gpt-6-astra` | `codex/*` (OpenAI/ChatGPT) | `$10.00` | `$1.00` | `$10.00` | `$50.00` | `$20.00 / $2.00 / $75.00` |
+| `gemini-4-neon` | `agy/*` (Gemini/Antigravity) | `$3.00` | `$0.15` | `$3.00` | `$15.00` | flat |
+| `gemini-4-carbon` / `argon` | `agy/*` (Gemini/Antigravity) | `$2.00` | `$0.10` | `$2.00` | `$10.00` | flat |
+| `glm-5.4` / `glm-5.3-flash` | `glm/*` (Z.ai/GLM) | `$0.50` | `$0.05` | `$0.50` | `$2.00` | flat |
+| `deepseek-chat` / `reasoner` | `deepseek` | `$0.28` | `$0.028` | `$0.28` | `$0.42` | flat |
 
 Override any rate in `.nib/config.json` (`price_in_per_m`, `price_cached_per_m`, `price_out_per_m`, or `model_prices`).
 
-## How Prompt Caching Works Across Providers
+## Prompt Cache TTL & How It Works
+
+| Provider / Backend | Cache TTL | Cached Read Cost | Cache Write Surcharge | Affinity & Prefix Behavior |
+| --- | --- | --- | --- | --- |
+| **Claude (`claude/*`)** | `5m` default / `1h` extended (sliding, resets on hit) | `5%` of input (`95%` off) | `1.25x` (`5m`) / `2.0x` (`1h`) | Exact prefix match; rolling cache breakpoints protect earlier turns when editing tail turns |
+| **OpenAI / Codex (`codex/*`)** | `~5–10m` in-memory (up to `1h` off-peak / `24h` extended retention) | `5%–10%` of input | `0` (`1.0x` input) | Byte-identical prefix + persistent `session_id` / `prompt_cache_key` / `x-codex-turn-state` |
+| **Gemini / Antigravity (`agy/*`)** | `~3–5m` implicit sliding (up to `1h` explicit) | `5%` of input | `0` (`1.0x` input) | Reusing the backend conversation handle keeps `89%–96%` cache hit rates |
+| **GLM (`glm/*`)** | `~5m` implicit sliding prefix cache | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
+| **DeepSeek (`deepseek`)** | `~5m` implicit sliding prefix cache | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
 
 1. **Prefix invariance comes first:** Keep the system message, tool schema, and early conversation messages identical byte-for-byte across turns. Any edit at turn `k` invalidates cached suffixes from turn `k` onward while preserving prefixes `< k`.
-2. **Anthropic / Claude (`5m` & `1h` TTL):** Cache reads cost `5%` of uncached input (`$0.20/M` vs `$4-$8/M`), while `1h` cache creation costs `2.0x` input. Keep static rules fixed; use rolling cache breakpoints so tail edits only rebuild the recent slice.
-3. **OpenAI / Codex (`prompt_cache_key` + affinity):** Cached reads cost `5%-10%` of input (`$0.40/M` vs `$8/M`). Reusing a single `session_id`, `prompt_cache_key`, `instructions`, and sticky turn state (`x-codex-turn-state`) routes every turn to the same cache replica and avoids `~12.5K`-token wrapper prefixes.
-4. **Gemini / Antigravity:** Reusing the backend conversation handle keeps Turn-2+ cache hits around `89%-96%`.
+2. **Claude (`5m` & `1h` TTL):** Sliding TTL resets on every hit. Cache reads cost `5%` of uncached input (`$0.20/M` vs `$4–$8/M`), while `1h` cache creation costs `2.0x` input. Keep static rules fixed; rolling cache breakpoints protect earlier turns when editing tail turns.
+3. **OpenAI / Codex (`prompt_cache_key` + affinity):** Cached reads cost `5%–10%` of input (`$0.40/M` vs `$8/M`) with `0` write surcharge. Reusing a single `session_id`, `prompt_cache_key`, `instructions`, and sticky turn state (`x-codex-turn-state`) routes every turn to the same cache replica and avoids `~12.5K`-token wrapper prefixes.
+4. **Gemini / Antigravity & GLM / DeepSeek:** Gemini/Antigravity implicit sliding caches last `~3–5m` (up to `1h` explicit) at `5%` read cost; reusing the backend conversation handle keeps Turn-2+ hits at `89%–96%`. GLM and DeepSeek use `~5m` implicit sliding prefix caches at `10%` read cost with `0` write surcharge.
+
+## Compaction & Self-Wake Cache Tradeoff
+
+- **Never mutate static prefix turns unnecessarily:** Editing turn `k` in `transcript.jsonl` invalidates only suffix `>= k`, leaving earlier cached blocks intact.
+- **Short wakes (`<5m`, within TTL):** A one-shot self-wake or peer ping that lands within the provider's cache TTL reuses the warm prefix cache immediately.
+- **Longer self-wakes (`15m–2h`, past TTL):** The next wake cold-rebuilds the prefix once anyway. When context is large, compact noisy completed turns *before* going to sleep so the cold rebuild after wake is small and fast.
 
 ## Reading the Meter
 

@@ -7,7 +7,7 @@ You are running in `nib`, a harness with twelve primitives and nothing on top. T
 - **nib**: `nib -n <name> "task" &` starts an agent in the background from bash. A `nib` started from a `bash` tool call writes its output to `.nib/agents/<name>/out/nib.log`, so the call returns at once.
 - **Ping**: `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step. A stopped agent wakes and continues from its transcript.
 - **Registry**: `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` (finished its turn or was killed; wakes on ping) or `errored`, with a reason. `jq -c . .nib/agents.jsonl` lists the agents. A `running` line with a dead pid means the agent died; treat it as `errored`.
-- **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cost, turn, status, minutes, context tokens used against the model's limit, `goal`, `goal_status`, and `next_wake_*`. Read it before you start or stop an agent.
+- **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cached tokens, `api_cost_usd`, turn, status, minutes, context tokens used against the model's limit, `goal`, `goal_status`, and `next_wake_*`. Read it before you start or stop an agent (see **API Costs & Prompt Caching** below).
 - **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one chat-completions message per line. `nib` reads it again before every model step, so you, another agent or a person can edit it. One editor at a time: `flock .nib/agents/<name>/transcript.lock <command>`, and write with a temp file followed by a rename. `nib` never holds the lock during a model call, so a reply in flight is appended after your edit. To reach an agent now, ping it.
 - **AGENTS.md**: rules load from the Agents Standard tiers, then this file, then `.nib/agents/<name>/AGENTS.md`. They reload every step.
 - **Skills**: folders with a `SKILL.md`. Names and descriptions are in your system message; read the body when a task needs it.
@@ -15,7 +15,7 @@ You are running in `nib`, a harness with twelve primitives and nothing on top. T
 - **Bash tool and model config**: `bash(command, timeout_s?, background?)` is the only built-in tool. `-m` picks the model.
 - **ACP**: `nib --acp` lets an editor or an orchestrator drive the agent and read or update its goal or scheduled wake.
 - **Goal**: `.nib/agents/<name>/goal.md`, edited or updated with `nib goal [-n <name>] [--status active|done|paused|--clear] [text|@file|-]` and exposed in `.nib/agents.jsonl`, `meta.json`, and ACP. Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — when updated externally it arrives once as a user message, and you manage it yourself in `transcript.jsonl` and `goal.md`.
-- **Self-Wake**: `.nib/agents/<name>/wake.json`, managed with `nib wake [-n <name>] [--at <ISO-8601>|--in <dur>|--clear] [--reason <text>]` (or by ending a reply with `next wake: <ISO-8601> (reason: <text>)`) and exposed as `next_wake_at`, `next_wake_at_ms`, and `next_wake_reason` in `meta.json`, `.nib/agents.jsonl`, and ACP (`nib/wake_get`, `nib/wake_set`). Standalone `nib` spawns a lightweight detached timer (`--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` delegates scheduling to an external host). Any incoming external message cancels a pending wake before running the turn.
+- **Self-Wake**: one-shot only (repeatable crons are intentionally disabled). State lives in `.nib/agents/<name>/wake.json`, managed with `nib wake [-n <name>] [--at <ISO-8601>|--in <dur>|--clear] [--reason <text>]` (or by ending a reply with `next wake: <ISO-8601> (reason: <text>)`) and exposed as `next_wake_at`, `next_wake_at_ms`, and `next_wake_reason` in `meta.json`, `.nib/agents.jsonl`, and ACP (`nib/wake_get`, `nib/wake_set`). Standalone `nib` spawns a lightweight detached one-shot timer (`--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` delegates scheduling to an external host). Any incoming external message cancels a pending wake before running the turn.
 
 ## Concepts
 
@@ -24,13 +24,32 @@ Concepts are files and conventions. None of them is a command.
 - **Spawn**: `nib -n <name> "task" &` from bash. The registry records the new agent and who started it.
 - **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected for you, so check yours when you wake, and ping an agent when it must look now.
 - **Idle is stopped**: exit when your turn is done. You cost nothing while stopped, and a ping wakes you with your transcript intact. Do not wait in a loop.
-- **Crons**: run a script or timer every few minutes that calls `nib -n <name> "tick"` to ping the agent.
+- **No repeatable crons (one-shot wake only)**: repeatable crons cause runaway loops and stale ticks, so `nib` intentionally disables them. An agent wakes only when it scheduled a one-shot Self-Wake (Primitive #12) upon stopping, or when another agent or user pings it (`nib -n <name> "msg"`), and any incoming ping cancels a pending self-wake automatically.
 - **Stop**: kill the pid from the registry.
 - **Compaction**: watch the meter. When the context nears its limit, take the lock and edit your own transcript to summarise or drop old turns, and keep the goal. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow`; another agent or a person edits the transcript and pings it awake. See `docs/context-and-swarms.md` for compaction and subagent patterns.
 - **Fork and rewind**: copy files. `cp transcript.jsonl` keeps a point to return to, and `cp -r` of the agent folder forks it.
 - **Roles**: an agent's rules live in `.nib/agents/<name>/AGENTS.md`, and team rules in the project `AGENTS.md`. Write a new agent's `AGENTS.md` before you spawn it.
 - **Swarms**: start agents with `nib ... &`, read the registry and their meters, and ping them.
-- **Budgets**: watch the meters of the agents you started, and stop them by pid. See `docs/pricing-and-caching.md` for list rates and prompt caching.
+- **Budgets**: watch the meters of the agents you started, and stop them by pid. Use **API Costs & Prompt Caching** below (and `docs/pricing-and-caching.md`) to budget token spend and keep prefix caches hot.
 - **Plugins**: a folder of skills, an `AGENTS.md` and an `mcp.json`.
+
+## API Costs & Prompt Caching
+
+Public API list prices (`$ / 1M` tokens: uncached input / cached read / cache write / output):
+
+- `claude/*` (Claude subscription): `claude-fable-5-2` (`$8 / $0.20 / $10 (5m) · $16 (1h) / $40`), `claude-opus-5-5` (`$4 / $0.20 / $5 (5m) · $8 (1h) / $20`), `claude-sonnet-5-5` (`$2 / $0.20 / $2.50 (5m) · $4 (1h) / $10`).
+- `codex/*` (OpenAI/ChatGPT subscription): `gpt-6.3-astra` / `gpt-6.2-astra` (`$8 / $0.40 / $8 / $40`; >272K `$16 / $0.80 / $60`), `gpt-6-astra` (`$10 / $1.00 / $10 / $50`; >272K `$20 / $2.00 / $75`).
+- `agy/*` (Gemini/Antigravity subscription): `gemini-4-neon` (`$3 / $0.15 / $3 / $15`), `gemini-4-carbon` / `argon` (`$2 / $0.10 / $2 / $10`).
+- `glm/*` (Z.ai/GLM subscription): `glm-5.4` / `glm-5.3-flash` (`$0.50 / $0.05 / $0.50 / $2.00`).
+- `deepseek`: `deepseek-chat` / `reasoner` (`$0.28 / $0.028 / $0.28 / $0.42`).
+
+Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge on an active subscription (bounded by weekly/5h caps), while `meta.json` tracks exact equivalent API spend (`api_cost_usd`).
+
+**Prompt Cache TTL & How It Works:**
+- **Claude (`5m` default / `1h` extended TTL):** Sliding TTL reset on hit; cached reads cost `5%` of input (`95%` off), writes cost `1.25x` (`5m`) or `2.0x` (`1h`). Exact prefix match; rolling cache breakpoints protect earlier turns when editing tail turns.
+- **OpenAI / Codex (`~5–10m` in-memory TTL, up to `1h` off-peak / `24h` extended retention):** Cached reads cost `5%–10%` of input (`0` write surcharge). Requires byte-identical prefix + persistent `session_id` / `prompt_cache_key` / `x-codex-turn-state`.
+- **Gemini / Antigravity (`~3–5m` implicit sliding TTL; up to `1h` explicit):** Cached reads cost `5%` of input (`0` write surcharge). Reusing the backend conversation handle keeps `89%–96%` cache hit rates.
+- **GLM / DeepSeek (`~5m` implicit sliding prefix cache):** Cached reads cost `10%` of input (`0` write surcharge).
+- **Practical rule for transcript edits & self-wake:** Never mutate static prefix turns unnecessarily — editing turn `k` invalidates only suffix `>= k`. Wakes within TTL (`<5m`) reuse warm cache; longer self-wakes (`15m–2h`) cold-rebuild the prefix once, so compact noisy completed turns *before* a long sleep when context is large.
 
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.

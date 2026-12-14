@@ -105,7 +105,7 @@ In an interactive session `nib` streams the reply, prints each command before it
 | 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the only built-in tool. Every call has a timeout, and `background=true` returns a PID and log file. `-m` and the provider settings choose the model. |
 | 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal or scheduled wake. [agentclientprotocol.com](https://agentclientprotocol.com). |
 | 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. |
-| 12 | **Self-Wake** | `.nib/agents/<name>/wake.json`, `nib wake` CLI / `/wake` REPL (plus implicit final-line `next wake: <ISO-8601> (reason: ...)` parsing), `next_wake_at` / `next_wake_at_ms` / `next_wake_reason` in `.nib/agents.jsonl` and `meta.json`, and ACP (`nib/wake_get`, `nib/wake_set`, `wake_update`). Spawns a lightweight detached timer in standalone mode (disabled with `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1`). Any incoming external message automatically cancels a pending wake. |
+| 12 | **Self-Wake** | One-shot only (repeatable crons are intentionally disabled). `.nib/agents/<name>/wake.json`, `nib wake` CLI / `/wake` REPL (plus implicit final-line `next wake: <ISO-8601> (reason: ...)` parsing), `next_wake_at` / `next_wake_at_ms` / `next_wake_reason` in `.nib/agents.jsonl` and `meta.json`, and ACP (`nib/wake_get`, `nib/wake_set`, `wake_update`). Spawns a lightweight detached one-shot timer in standalone mode (disabled with `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1`). Any incoming external message automatically cancels a pending wake. |
 
 ```text
 .nib/
@@ -137,8 +137,8 @@ Concepts are files and conventions. None of them is a command.
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
-- **Budgets.** An agent that runs a swarm reads the meters of the agents it started and stops them by pid. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
-- **Crons.** Write a small script that runs every few minutes—under `cron`, a systemd timer, or a background loop from bash—and pings an agent with `nib -n <name> "tick"`.
+- **No repeatable crons (one-shot wake only).** Repeatable crons cause runaway loops and stale ticks, so `nib` intentionally disables them. An agent wakes only when it scheduled a one-shot Self-Wake (Primitive #12) upon stopping, or when another agent or user pings it (`nib -n <name> "msg"`), and any incoming ping cancels a pending self-wake automatically.
+- **Budgets & Prompt Caching.** An agent that runs a swarm reads the meters (`meta.json`: `api_cost_usd`, `cache_hit_pct`, `ctx_pct`) of the agents it started and stops them by pid. Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge within weekly/5h caps while tracking public API list rates (`claude-fable-5-2` `$8/$0.20/$40`, `claude-opus-5-5` `$4/$0.20/$20`, `claude-sonnet-5-5` `$2/$0.20/$10`; `gpt-6.3-astra` `$8/$0.40/$40`, `gpt-6-astra` `$10/$1.00/$50`; `gemini-4-neon` `$3/$0.15/$15`, `gemini-4-carbon` `$2/$0.10/$10`; `glm-5.4` `$0.50/$0.05/$2.00`; `deepseek` `$0.28/$0.028/$0.42` per 1M input/cached/output) and prefix cache TTLs (`Claude` `5m`/`1h` sliding, `Codex` `~5–10m` / `1h`–`24h`, `Gemini` `~3–5m` / `1h`, `GLM`/`DeepSeek` `~5m`). Compact noisy completed turns *before* a long sleep (`15m–2h`) when context is large. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
 - **Plugins.** A folder of skills, an `AGENTS.md` and an `mcp.json`. See [getnib/plugins](https://github.com/getnib/plugins).
 
 Each one uses these primitives and files:
@@ -153,8 +153,8 @@ Each one uses these primitives and files:
 | Fork and rewind | `agents/<name>/` |
 | Roles | AGENTS.md |
 | Swarms | nib, ping, registry, meter |
-| Budgets | meter |
-| Crons | ping, bash |
+| No repeatable crons (one-shot wake only) | self-wake, ping |
+| Budgets & Prompt Caching | meter |
 | Plugins | skills, AGENTS.md, MCP |
 
 ## Benchmarks
@@ -302,7 +302,7 @@ It stops. The process exits when the turn is done, and a ping resumes it from it
 `Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or checks completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`.
 
 **How does `nib wake` work?**
-`Self-Wake` is Primitive #12: an agent can schedule a one-shot wake with `nib wake --in 15m --reason "check CI"` (or `--at <ISO-8601>`, `--clear`, `/wake` in REPL, ACP `nib/wake_set`, or by ending a final reply with `next wake: <ISO-8601> (reason: ...)`). State lives in `.nib/agents/<name>/wake.json` and surfaces in `meta.json`, `.nib/agents.jsonl`, and ACP (`nextWakeAt`, `nextWakeAtMs`, `nextWakeReason`). In standalone mode, `nib` spawns a lightweight detached timer process (`NIB_EXTERNAL_WAKE_SCHEDULER=1` or `--no-timer` delegates timing to an external host). Any incoming external message cancels the pending wake automatically so there are zero duplicate turns.
+`Self-Wake` is Primitive #12 (one-shot only — repeatable crons are intentionally disabled to prevent runaway loops and stale ticks): an agent can schedule a single wake with `nib wake --in 15m --reason "check CI"` (or `--at <ISO-8601>`, `--clear`, `/wake` in REPL, ACP `nib/wake_set`, or by ending a final reply with `next wake: <ISO-8601> (reason: ...)`). State lives in `.nib/agents/<name>/wake.json` and surfaces in `meta.json`, `.nib/agents.jsonl`, and ACP (`nextWakeAt`, `nextWakeAtMs`, `nextWakeReason`). In standalone mode, `nib` spawns a lightweight detached one-shot timer (`NIB_EXTERNAL_WAKE_SCHEDULER=1` or `--no-timer` delegates timing to an external host). Any incoming external message cancels the pending wake automatically so there are zero duplicate turns.
 
 **Why so few primitives?**
 Because `bash` and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply: run a model loop, reach an agent that has exited, and know who is running.

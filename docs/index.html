@@ -398,7 +398,7 @@ jq -c . .nib/agents.jsonl
           <tr><td>9</td><td><strong>Bash tool and model config</strong></td><td><code>bash(command, timeout_s?, background?)</code> is the only built-in tool. <code>-m</code> and the provider settings choose the model.</td></tr>
           <tr><td>10</td><td><strong>ACP</strong></td><td><code>nib --acp</code> speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal. <a href="https://agentclientprotocol.com">agentclientprotocol.com</a>.</td></tr>
           <tr><td>11</td><td><strong>Goal</strong></td><td><code>.nib/agents/&lt;name&gt;/goal.md</code>, <code>nib goal</code> CLI, <code>goal</code> &amp; <code>goal_status</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>session/get_goal</code>, <code>session/set_goal</code>, <code>goal_update</code>). Never sends automated reminder messages or checks completion — updates arrive once as a user message.</td></tr>
-          <tr><td>12</td><td><strong>Self-Wake</strong></td><td><code>.nib/agents/&lt;name&gt;/wake.json</code>, <code>nib wake</code> CLI (plus final-line <code>next wake:</code> footer), <code>next_wake_*</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>nib/wake_get</code>, <code>nib/wake_set</code>, <code>wake_update</code>). Detached timer in standalone mode; external messages cancel pending wakes automatically.</td></tr>
+          <tr><td>12</td><td><strong>Self-Wake</strong></td><td>One-shot only (repeatable crons are intentionally disabled). <code>.nib/agents/&lt;name&gt;/wake.json</code>, <code>nib wake</code> CLI (plus final-line <code>next wake:</code> footer), <code>next_wake_*</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>nib/wake_get</code>, <code>nib/wake_set</code>, <code>wake_update</code>). Detached one-shot timer in standalone mode; external messages cancel pending wakes automatically.</td></tr>
         </tbody>
       </table>
     </div>
@@ -437,8 +437,8 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
-          <tr><td><strong>Budgets</strong></td><td>An agent that runs a swarm reads the meters of the agents it started and stops them by pid.</td><td>meter</td></tr>
-          <tr><td><strong>Crons</strong></td><td>A script runs every few minutes (via <code>cron</code>, a timer, or a background loop) and calls <code>nib -n &lt;name&gt; "tick"</code> to ping the agent.</td><td>ping, bash</td></tr>
+          <tr><td><strong>No repeatable crons (one-shot wake only)</strong></td><td>Repeatable crons cause runaway loops and stale ticks, so <code>nib</code> disables them. An agent wakes only via a one-shot Self-Wake (Primitive #12) or an external ping (<code>nib -n &lt;name&gt; "msg"</code>), and any incoming ping auto-cancels a pending wake.</td><td>self-wake, ping</td></tr>
+          <tr><td><strong>Budgets &amp; Prompt Caching</strong></td><td>Read <code>meta.json</code> (<code>api_cost_usd</code>, <code>cache_hit_pct</code>) across all models — <code>claude/*</code> (<code>$2&ndash;$8</code> in / <code>$0.20</code> cached, <code>5m</code>/<code>1h</code> sliding TTL), <code>codex/*</code> (<code>$8&ndash;$10</code> in / <code>$0.40&ndash;$1</code> cached, <code>~5&ndash;10m</code> to <code>24h</code> TTL), <code>agy/*</code> (<code>$2&ndash;$3</code> in / <code>$0.10&ndash;$0.15</code> cached, <code>~3&ndash;5m</code>/<code>1h</code> TTL), <code>glm/*</code> (<code>$0.50</code>/<code>$0.05</code>, <code>~5m</code> TTL), <code>deepseek</code> (<code>$0.28</code>/<code>$0.028</code>, <code>~5m</code> TTL). See <a href="https://github.com/getnib/nib/blob/main/docs/pricing-and-caching.md">Pricing &amp; Prompt Caching</a>.</td><td>meter</td></tr>
           <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
         </tbody>
       </table>
@@ -648,14 +648,15 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "- **Registry**: `.nib/agents.jsonl` (incl. `goal`, `goal_status`). Status is `running`, `stopped` or `errored`.",
         "- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one message per line.",
         "- **Goal**: `.nib/agents/<name>/goal.md`, `nib goal`, and ACP (`session/get_goal`, `session/set_goal`); never sends reminder cages.",
-        "- **Self-Wake**: `.nib/agents/<name>/wake.json`, `nib wake` (or `next wake:` footer), and ACP (`nib/wake_get`, `nib/wake_set`); external messages auto-cancel.",
+        "- **Self-Wake**: one-shot only (no repeatable crons). `.nib/agents/<name>/wake.json`, `nib wake` (or `next wake:` footer), and ACP (`nib/wake_get`, `nib/wake_set`); external messages auto-cancel.",
         "",
         "## Concepts",
         "",
         "- **Inbox**: `.nib/agents/<name>/inbox/` is a plain folder. Nothing in it is injected for you.",
         "- **Idle is stopped**: exit when your turn is done. A ping wakes you.",
-        "- **Crons**: run a script or timer every few minutes that calls `nib -n <name> \"tick\"` to ping the agent.",
-        "- **Compaction**: when the context nears its limit, take the lock and edit your own transcript.",
+        "- **No repeatable crons**: one-shot self-wake or peer ping only; incoming pings cancel pending wakes.",
+        "- **Compaction**: when context nears its limit, lock and edit `transcript.jsonl`; compact before long sleeps (`15m-2h`).",
+        "- **API Costs & Prompt Caching**: list rates & cache TTLs (`Claude` 5m/1h, `Codex` ~5-10m/24h, `Gemini` ~3-5m/1h, `GLM`/`DeepSeek` ~5m) live in `.nib/AGENTS.md`.",
       ].join("\n"),
     };
     function showFile(key, btn) {

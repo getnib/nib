@@ -242,7 +242,7 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set chat-scoped goal.md (+ registry)
   nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--no-timer] [--json]
-                                               read, schedule, or clear a self-wake timer
+                                               one-shot self-wake only (no repeatable crons; external messages auto-cancel)
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
@@ -1179,6 +1179,36 @@ fn parse_wake_footer(content: &str) -> Option<(u64, Option<String>)> {
         return None;
     }
     Some((wake_at_ms, Some(reason.to_string())))
+}
+
+const NO_CRON_MSG: &str = "nib intentionally disables repeatable crons; use a one-shot self-wake (`nib wake --at <ISO-8601>` or `--in <dur>`) or let another agent/user ping the agent (`nib -n <name> \"msg\"`)";
+
+fn is_repeatable_cron_flag(arg: &str) -> bool {
+    let key = arg.split('=').next().unwrap_or(arg);
+    matches!(key, "--cron" | "--every" | "--repeat" | "--interval")
+}
+
+fn looks_like_cron_expr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly" | "@reboot"
+    ) {
+        return true;
+    }
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() != 5 {
+        return false;
+    }
+    fields.iter().all(|f| {
+        !f.is_empty()
+            && f.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b'-' | b','))
+            && f.bytes().any(|b| b.is_ascii_digit() || b == b'*')
+    })
 }
 
 fn external_wake_scheduler_enabled() -> bool {
@@ -8980,6 +9010,16 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     }
                     continue;
                 };
+                let has_cron_param = ["cron", "every", "repeat", "interval"]
+                    .iter()
+                    .any(|k| params.get(*k).is_some_and(|v| !v.is_null() && *v != json!(false)))
+                    || params["wakeAt"].as_str().is_some_and(looks_like_cron_expr);
+                if has_cron_param {
+                    if let Some(rid) = id {
+                        write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":NO_CRON_MSG}}));
+                    }
+                    continue;
+                }
                 let clear = params["clear"].as_bool().unwrap_or(false)
                     || (params.get("wakeAt").is_some_and(Value::is_null)
                         && params.get("delaySec").is_none_or(Value::is_null));
@@ -9335,7 +9375,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             println!("  /goal [TEXT|status S|clear]");
             println!("                      read, set, or update chat goal.md + registry");
             println!("  /wake [DUR|ISO [REASON]|clear]");
-            println!("                      read, schedule, or clear a self-wake timer");
+            println!("                      one-shot self-wake only (no repeatable crons; external messages auto-cancel)");
             println!("  /clear              reset conversation history for a new task");
             println!("  /exit | /quit       save state and exit");
             println!("  !<cmd>              run a local shell command without calling the model");
@@ -9538,10 +9578,19 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                     }
                     Err(e) => println!("wake error: {e}"),
                 }
+            } else if looks_like_cron_expr(rest) {
+                println!("wake error: {NO_CRON_MSG}");
             } else {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let spec = parts.next().unwrap_or("").trim();
                 let reason = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                if is_repeatable_cron_flag(spec)
+                    || matches!(spec, "cron" | "every" | "repeat" | "interval")
+                    || looks_like_cron_expr(spec)
+                {
+                    println!("wake error: {NO_CRON_MSG}");
+                    return SlashAction::Continue;
+                }
                 let now = now_ms() as u64;
                 let target_ms = parse_duration_ms(spec)
                     .map(|d| now.saturating_add(d))
@@ -9994,6 +10043,10 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
 
 
 fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
+    let fail = |msg: &str| -> i32 {
+        eprintln!("nib: {msg}");
+        1
+    };
     let mut name = parent.unwrap_or_else(|| "main".to_string());
     let mut at_arg: Option<String> = None;
     let mut in_arg: Option<String> = None;
@@ -10005,6 +10058,9 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
+        if is_repeatable_cron_flag(a) {
+            return fail(NO_CRON_MSG);
+        }
         if let Some(v) = a.strip_prefix("--at=") {
             at_arg = Some(v.to_string());
             i += 1;
@@ -10028,32 +10084,35 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         match a.as_str() {
             "-h" | "--help" => {
                 println!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
+                println!();
+                println!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
+                println!("Any incoming external message cancels a pending wake automatically.");
                 return 0;
             }
             "-n" | "--name" => {
                 let Some(v) = args.get(i + 1) else {
-                    die(&format!("missing value for {a}"));
+                    return fail(&format!("missing value for {a}"));
                 };
                 name = v.clone();
                 i += 2;
             }
             "--at" => {
                 let Some(v) = args.get(i + 1) else {
-                    die("missing value for --at");
+                    return fail("missing value for --at");
                 };
                 at_arg = Some(v.clone());
                 i += 2;
             }
             "--in" => {
                 let Some(v) = args.get(i + 1) else {
-                    die("missing value for --in");
+                    return fail("missing value for --in");
                 };
                 in_arg = Some(v.clone());
                 i += 2;
             }
             "-r" | "--reason" => {
                 let Some(v) = args.get(i + 1) else {
-                    die(&format!("missing value for {a}"));
+                    return fail(&format!("missing value for {a}"));
                 };
                 reason = Some(v.clone());
                 i += 2;
@@ -10072,23 +10131,36 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             }
             _ => {
                 if !a.starts_with('-') {
+                    if looks_like_cron_expr(a) {
+                        return fail(NO_CRON_MSG);
+                    }
                     positional_reason.push(a.clone());
                     i += 1;
                 } else {
-                    die(&format!("unexpected argument: {a}"));
+                    return fail(&format!("unexpected argument: {a}"));
                 }
             }
         }
     }
-    validate_agent_name(&name).unwrap_or_else(|e| die(&e));
+    if !positional_reason.is_empty() && looks_like_cron_expr(&positional_reason.join(" ")) {
+        return fail(NO_CRON_MSG);
+    }
+    if at_arg.as_deref().is_some_and(looks_like_cron_expr)
+        || in_arg.as_deref().is_some_and(looks_like_cron_expr)
+    {
+        return fail(NO_CRON_MSG);
+    }
+    if let Err(e) = validate_agent_name(&name) {
+        return fail(&e);
+    }
     if reason.is_none() && !positional_reason.is_empty() {
         reason = Some(positional_reason.join(" "));
     }
     if clear && (at_arg.is_some() || in_arg.is_some() || reason.is_some()) {
-        die("--clear cannot be combined with --at, --in, or --reason");
+        return fail("--clear cannot be combined with --at, --in, or --reason");
     }
     if at_arg.is_some() && in_arg.is_some() {
-        die("--at and --in cannot be combined");
+        return fail("--at and --in cannot be combined");
     }
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = find_state_dir(root, &launch_cwd);
@@ -10096,7 +10168,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
 
     if !clear && at_arg.is_none() && in_arg.is_none() {
         if reason.is_some() {
-            die("--reason requires --at or --in");
+            return fail("--reason requires --at or --in");
         }
         let wake = read_wake_state(&dir);
         if json_out {
@@ -10110,7 +10182,9 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     }
 
     if clear {
-        clear_wake_state_in(root, &state_dir, &name, "cli").unwrap_or_else(|e| die(&e));
+        if let Err(e) = clear_wake_state_in(root, &state_dir, &name, "cli") {
+            return fail(&e);
+        }
         if json_out {
             println!("{}", wake_rpc_payload(&name, None));
         } else {
@@ -10121,19 +10195,25 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
 
     let now = now_ms() as u64;
     let wake_at_ms = if let Some(ts) = at_arg {
-        let ms = parse_iso8601_utc_ms(&ts).unwrap_or_else(|e| die(&e));
+        let ms = match parse_iso8601_utc_ms(&ts) {
+            Ok(ms) => ms,
+            Err(e) => return fail(&e),
+        };
         if ms <= now {
-            die("wake time must be in the future");
+            return fail("wake time must be in the future");
         }
         ms
     } else if let Some(dur) = in_arg {
-        let dur_ms = parse_duration_ms(&dur).unwrap_or_else(|e| die(&e));
+        let dur_ms = match parse_duration_ms(&dur) {
+            Ok(ms) => ms,
+            Err(e) => return fail(&e),
+        };
         now.saturating_add(dur_ms)
     } else {
         unreachable!()
     };
 
-    let wake = set_wake_state_in(
+    let wake = match set_wake_state_in(
         root,
         &state_dir,
         &name,
@@ -10141,8 +10221,10 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         reason.as_deref(),
         !no_timer,
         "cli",
-    )
-    .unwrap_or_else(|e| die(&e));
+    ) {
+        Ok(w) => w,
+        Err(e) => return fail(&e),
+    };
     if json_out {
         println!("{}", wake_rpc_payload(&name, Some(&wake)));
     } else {
@@ -10209,8 +10291,8 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         return 0;
     };
     let wake_msg = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => format!("[scheduled self-wake] {r} (scheduled for {wake_at})"),
-        None => format!("[scheduled self-wake] scheduled wake reached ({wake_at})"),
+        Some(r) => format!("[self-wake] {r}"),
+        None => format!("[self-wake] scheduled wake reached ({wake_at})"),
     };
     let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
     let mut cmd = Command::new(&exe);
@@ -15359,7 +15441,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 8, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
             // Re-arm and send isSelfWake=true (future wake must NOT be cancelled as incoming_message)
             json!({"jsonrpc": "2.0", "id": 9, "method": "nib/wake_set", "params": {"sessionId": &sid, "delaySec": 1800, "reason": "later check", "noTimer": true}}),
-            json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"sessionId": &sid, "isSelfWake": true, "prompt": [{"type": "text", "text": "[scheduled self-wake] ping"}]}}),
+            json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"sessionId": &sid, "isSelfWake": true, "prompt": [{"type": "text", "text": "[self-wake] ping"}]}}),
         );
         let out3 = Arc::new(std::sync::Mutex::new(Vec::new()));
         assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone())), 0);
@@ -15538,7 +15620,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let logged = fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("FIRE=1"), "expected NIB_WAKE_FIRE=1, got: {logged}");
         assert!(logged.contains("-n timertest"), "expected -n timertest, got: {logged}");
-        assert!(logged.contains("[scheduled self-wake] fast fire"), "got: {logged}");
+        assert!(logged.contains("[self-wake] fast fire"), "got: {logged}");
 
         // 3. Stale/cancelled token in run_wake_wait must NOT fire (zero duplicate turns)
         let _ = fs::remove_file(&log_file);
@@ -15550,6 +15632,129 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             Some(v) => env::set_var("NIB_WAKE_BIN", v),
             None => env::remove_var("NIB_WAKE_BIN"),
         }
+    }
+
+    #[test]
+    fn test_wake_rejects_repeatable_crons() {
+        let tmp = TempDir::new("wake-no-cron");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+
+        // Repeatable flags and cron expressions must all be rejected with non-zero exit
+        let rejected_cases: &[&[&str]] = &[
+            &["-n", "worker", "--cron", "*/5 * * * *"],
+            &["-n", "worker", "--cron=0 * * * *"],
+            &["-n", "worker", "--every", "5m"],
+            &["-n", "worker", "--every=15m"],
+            &["-n", "worker", "--repeat", "10m"],
+            &["-n", "worker", "--interval", "60s"],
+            &["-n", "worker", "--in", "*/5 * * * *"],
+            &["-n", "worker", "--at", "0 9 * * 1-5"],
+            &["-n", "worker", "*/5 * * * *"],
+            &["-n", "worker", "*/5", "*", "*", "*", "*"],
+            &["-n", "worker", "@hourly"],
+        ];
+        for case in rejected_cases {
+            let args: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+            assert_ne!(
+                cmd_wake(root, &args, None),
+                0,
+                "expected non-zero exit for repeatable/cron args: {case:?}"
+            );
+            assert!(
+                read_wake_state(&dir).is_none(),
+                "rejected args must not arm wake.json: {case:?}"
+            );
+        }
+
+        // Helper recognizes cron expressions without false-positives on normal 5-word reasons
+        assert!(looks_like_cron_expr("*/5 * * * *"));
+        assert!(looks_like_cron_expr("0 9 * * 1-5"));
+        assert!(looks_like_cron_expr("@daily"));
+        assert!(!looks_like_cron_expr("check the build log now"));
+        assert!(!looks_like_cron_expr("2026-12-14T18:00Z"));
+
+        // ACP nib/wake_set also rejects cron/every/repeat/interval and cron wakeAt
+        let cwd_s = root.to_string_lossy().to_string();
+        let reqs = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": []}}),
+        ];
+        let input1 = reqs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+        struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(input1), BufWriter(out1.clone())), 0);
+        let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let sid = lines1[1]["result"]["sessionId"].as_str().unwrap().to_string();
+
+        let acp_cron_reqs = [
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "nib/wake_set", "params": {"sessionId": &sid, "cron": "*/5 * * * *"}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "nib/wake_set", "params": {"sessionId": &sid, "every": "5m"}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "nib/wake_set", "params": {"sessionId": &sid, "wakeAt": "*/5 * * * *"}}),
+        ];
+        let input2 = acp_cron_reqs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+        let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(root, io::Cursor::new(input2), BufWriter(out2.clone())), 0);
+        let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for rid in [4, 5, 6] {
+            let resp = lines2.iter().find(|v| v["id"] == rid).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "expected -32602 for id={rid}: {resp}");
+            let msg = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(msg.contains("repeatable crons"), "unexpected error msg: {msg}");
+        }
+
+        // One-shot wakes (--in, --at, and next wake: footer) still pass
+        assert_eq!(
+            cmd_wake(
+                root,
+                &[
+                    "-n".into(),
+                    "worker".into(),
+                    "--in".into(),
+                    "10m".into(),
+                    "--reason".into(),
+                    "check the build log now".into(),
+                    "--no-timer".into(),
+                ],
+                None
+            ),
+            0
+        );
+        assert!(read_wake_state(&dir).is_some());
+        let future_iso = format_iso_utc((now_ms() as u64) + 3_600_000, false);
+        assert_eq!(
+            cmd_wake(
+                root,
+                &[
+                    "-n".into(),
+                    "worker".into(),
+                    "--at".into(),
+                    future_iso.clone(),
+                    "--no-timer".into(),
+                ],
+                None
+            ),
+            0
+        );
+        assert!(parse_wake_footer(&format!("Done.\nnext wake: {future_iso} (reason: follow up)")).is_some());
     }
 
 }
