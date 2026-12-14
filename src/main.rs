@@ -1360,11 +1360,27 @@ fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Opti
     Some(Duration::from_secs_f64(base_s.min(remaining)))
 }
 
+fn strip_nul_bytes(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\0') {
+        std::borrow::Cow::Owned(s.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -> String {
-    let text = String::from_utf8_lossy(raw_bytes);
+    let lossy = String::from_utf8_lossy(raw_bytes);
+    let text = strip_nul_bytes(&lossy);
     let mut out = truncate(&text, max);
-    if raw_bytes.len() > max {
+    if text.len() > max {
         out.push_str(&format!("\n[full output: {} ({max}/{} bytes shown)]", out_path.display(), raw_bytes.len()));
+    } else if raw_bytes.len() > max {
+        out.push_str(&format!(
+            "\n[full output: {} ({}/{} bytes shown)]",
+            out_path.display(),
+            text.len(),
+            raw_bytes.len()
+        ));
     }
     out
 }
@@ -1647,7 +1663,7 @@ fn sanitize_tool_call_id(raw: &str, idx: usize) -> String {
 }
 
 fn value_content_to_string(v: &Value) -> String {
-    match v {
+    let raw = match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Array(arr) => arr
@@ -1662,7 +1678,8 @@ fn value_content_to_string(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         other => other.to_string(),
-    }
+    };
+    strip_nul_bytes(&raw).into_owned()
 }
 
 /// Preserve multimodal user parts (text + valid `image_url` items) while flattening text-only arrays.
@@ -1680,14 +1697,15 @@ fn canonicalize_user_content(v: &Value) -> Value {
                 continue;
             }
         }
-        let text = item
+        let raw_text = item
             .as_str()
             .map(String::from)
             .or_else(|| item["text"].as_str().map(String::from))
             .or_else(|| item["content"].as_str().map(String::from))
             .unwrap_or_default();
+        let text = strip_nul_bytes(&raw_text);
         if !text.is_empty() {
-            parts.push(json!({"type": "text", "text": text}));
+            parts.push(json!({"type": "text", "text": text.as_ref()}));
         }
     }
     if has_image {
@@ -1825,7 +1843,10 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
                         .filter(|s| !s.is_empty())
                         .or_else(|| m["reasoning"].as_str().filter(|s| !s.is_empty()));
                     if let Some(r) = rc {
-                        msg["reasoning_content"] = json!(r);
+                        let clean_r = strip_nul_bytes(r);
+                        if !clean_r.is_empty() {
+                            msg["reasoning_content"] = json!(clean_r.as_ref());
+                        }
                     }
                     if let Some(rr) = m["responses_reasoning"].as_array() {
                         let valid: Vec<Value> = rr
@@ -1855,11 +1876,12 @@ fn canonicalize_transcript_msgs_impl(msgs: &mut Vec<Value>, keep_reasoning: bool
                         if !raw_id.is_empty() {
                             id_map.insert(raw_id.to_string(), safe_id.clone());
                         }
-                        let args_str = match &f["arguments"] {
+                        let raw_args_str = match &f["arguments"] {
                             Value::String(s) => s.clone(),
                             Value::Null => "{}".into(),
                             v => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
                         };
+                        let args_str = strip_nul_bytes(&raw_args_str).into_owned();
                         clean_tcs.push(json!({
                             "id": safe_id,
                             "type": "function",
@@ -4446,7 +4468,10 @@ impl Agent {
             format!("You are agent \"{}\".", self.name)
         };
         dev_parts.push(who);
-        (instructions, dev_parts.join("\n\n"))
+        (
+            strip_nul_bytes(&instructions).into_owned(),
+            strip_nul_bytes(&dev_parts.join("\n\n")).into_owned(),
+        )
     }
 
     /// The system message for the next model call. It is built every time from
@@ -6682,7 +6707,7 @@ impl Agent {
                             let _ = fs::write(&out_path, raw_out.as_bytes());
                             format_truncated_tool_output(raw_out.as_bytes(), max, &out_path)
                         } else {
-                            raw_out
+                            strip_nul_bytes(&raw_out).into_owned()
                         }
                     }
                 } else {
@@ -13761,5 +13786,32 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         fs::write(in_dir.join(TRANSCRIPT), "").unwrap();
         assert!(!ag_in.save("running", None));
         assert_eq!(read_meta(&in_dir)["reason"], "invalid_transcript");
+    }
+    #[test]
+    fn test_nul_byte_sanitization_tool_output_and_transcript() {
+        let p = Path::new("/tmp/out.log");
+        let short = format_truncated_tool_output(b"hello\0world\0!", 100, p);
+        assert_eq!(short, "helloworld!");
+        assert!(!short.contains('\0'));
+
+        let padded = format_truncated_tool_output(&[b'x', 0, 0, 0, 0, 0, 0, b'y'], 4, p);
+        assert!(padded.starts_with("xy"));
+        assert!(padded.contains("[full output: /tmp/out.log (2/8 bytes shown)]"));
+        assert!(!padded.contains('\0'));
+
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys\0rule"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "hi\0there"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}),
+            json!({"role": "assistant", "content": "ok\0call", "reasoning_content": "think\0step", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo a\0b\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "bin\0out\0end"}),
+        ];
+        canonicalize_transcript_msgs_with(&mut msgs, true);
+        assert_eq!(msgs[0]["content"], "sysrule");
+        assert_eq!(msgs[1]["content"][0]["text"], "hithere");
+        assert_eq!(msgs[2]["content"], "okcall");
+        assert_eq!(msgs[2]["reasoning_content"], "thinkstep");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"echo ab\"}");
+        assert_eq!(msgs[3]["content"], "binoutend");
+        assert!(!serde_json::to_string(&msgs).unwrap().contains("\\u0000"));
     }
 }
