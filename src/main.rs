@@ -268,22 +268,23 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
     ("ZAI_API_KEY", "https://api.z.ai/api/coding/paas/v4", "openai"),
 ];
 
-const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands to execute next in the workspace. Every bash/python command you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string","description":"Exact shell command to execute via bash."},"timeout_s":{"type":"integer"},"background":{"type":"boolean"}},"required":["name","command"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands (bash) or image views (view_image) to execute next in the workspace. Every bash/python command or image view you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash","view_image"]},"command":{"type":"string","description":"Exact shell command to execute when name is \"bash\"."},"timeout_s":{"type":"integer"},"background":{"type":"boolean"},"path":{"type":"string","description":"Image file path (png, jpg, gif, webp) to inspect visually when name is \"view_image\"."}},"required":["name"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 /// The same schema in the strict form `codex exec --output-schema` enforces: every
 /// property is required and allows no others, so the optional ones are nullable.
-const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands to execute next in the workspace. Every bash/python command you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash"]},"command":{"type":"string","description":"Exact shell command to execute via bash."},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]}},"required":["name","command","timeout_s","background"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
+const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands (bash) or image views (view_image) to execute next in the workspace. Every bash/python command or image view you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash","view_image"]},"command":{"type":["string","null"],"description":"Exact shell command to execute when name is \"bash\"; null for view_image."},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]},"path":{"type":["string","null"],"description":"Image file path (png, jpg, gif, webp) to inspect visually when name is \"view_image\"; null for bash."}},"required":["name","command","timeout_s","background","path"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
 
 static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static CLI_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
-const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay with zero built-in workspace, file, or shell tools. Never invoke any native workspace, file, shell, or web tools. Follow the caller's prompt and JSON output schema strictly. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
+const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - read_file\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay for external tool execution. Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". To visually inspect an image file from the workspace, call finish with tool_calls: [{\"name\":\"view_image\",\"path\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
 
 const AGY_PLAIN_AGENT_MD: &str = "---\nname: nib-plain\ndescription: Stateless non-agentic model relay with zero built-in tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\nYou are a stateless non-agentic model relay with zero built-in tools. Respond directly to the user prompt.\n";
 
-const AGY_DENY_SETTINGS_JSON: &str = r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
+const AGY_DENY_SETTINGS_JSON: &str = r#"{"toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"deny":["command(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SubBackend {
@@ -2613,16 +2614,117 @@ fn flush_preview_lines(
     let _ = io::stdout().flush();
 }
 
-fn cli_content_text(v: &Value) -> String {
+struct CliImage {
+    mime: &'static str,
+    b64: String,
+    staged_path: Option<PathBuf>,
+}
+
+fn parse_image_data_url(url: &str) -> Option<(&'static str, &'static str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (mime_raw, b64) = rest.split_once(";base64,")?;
+    let (mime, ext) = match mime_raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => ("image/png", "png"),
+        "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg"),
+        "image/gif" => ("image/gif", "gif"),
+        "image/webp" => ("image/webp", "webp"),
+        _ => return None,
+    };
+    let b64_trimmed = b64.trim();
+    if b64_trimmed.is_empty() {
+        return None;
+    }
+    Some((mime, ext, b64_trimmed))
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut saw_pad = false;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn cli_content_text_with_images(
+    v: &Value,
+    backend: Option<SubBackend>,
+    stage_dir: Option<&Path>,
+    images: &mut Vec<CliImage>,
+) -> String {
     match v {
         Value::Array(arr) => arr
             .iter()
             .filter_map(|item| {
                 if item["type"].as_str() == Some("image_url") {
-                    item["image_url"]["url"]
+                    let url = item["image_url"]["url"]
                         .as_str()
-                        .filter(|u| !u.is_empty())
-                        .map(|_| "[image attached]".to_string())
+                        .or_else(|| item["image_url"].as_str())
+                        .filter(|u| !u.is_empty())?;
+                    if let (Some(b), Some((mime, ext, b64))) = (backend, parse_image_data_url(url)) {
+                        match (b, stage_dir) {
+                            (SubBackend::Agy, Some(dir)) => {
+                                if let Some(bytes) = decode_base64(b64) {
+                                    if fs::create_dir_all(dir).is_ok() {
+                                        let seq = CLI_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let p = dir.join(format!("img_{seq}.{ext}"));
+                                        if fs::write(&p, &bytes).is_ok() {
+                                            let note = format!(
+                                                "[nib] staged image (call read_file on this path to view it): {}",
+                                                p.display()
+                                            );
+                                            images.push(CliImage { mime, b64: b64.to_string(), staged_path: Some(p) });
+                                            return Some(note);
+                                        }
+                                    }
+                                }
+                            }
+                            (SubBackend::Codex, Some(dir)) => {
+                                if let Some(bytes) = decode_base64(b64) {
+                                    if fs::create_dir_all(dir).is_ok() {
+                                        let seq = CLI_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let fname = format!("img_{seq}.{ext}");
+                                        let p = dir.join(&fname);
+                                        if fs::write(&p, &bytes).is_ok() {
+                                            images.push(CliImage { mime, b64: b64.to_string(), staged_path: Some(p) });
+                                            return Some(format!("[image attached: {fname}]"));
+                                        }
+                                    }
+                                }
+                            }
+                            (SubBackend::Claude, _) => {
+                                images.push(CliImage { mime, b64: b64.to_string(), staged_path: None });
+                                return Some("[image attached]".to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("[image attached]".to_string())
                 } else {
                     item.as_str()
                         .map(String::from)
@@ -2638,11 +2740,16 @@ fn cli_content_text(v: &Value) -> String {
     }
 }
 
-fn format_cli_conv(msgs: &[Value]) -> String {
+fn format_cli_conv_with_images(
+    msgs: &[Value],
+    backend: Option<SubBackend>,
+    stage_dir: Option<&Path>,
+) -> (String, Vec<CliImage>) {
     let mut conv_parts = Vec::new();
+    let mut images = Vec::new();
     for m in msgs {
         let role = m["role"].as_str().unwrap_or("user").to_ascii_lowercase();
-        let text = cli_content_text(&m["content"]);
+        let text = cli_content_text_with_images(&m["content"], backend, stage_dir, &mut images);
         match role.as_str() {
             "system" => {}
             "tool" => {
@@ -2668,7 +2775,11 @@ fn format_cli_conv(msgs: &[Value]) -> String {
             }
         }
     }
-    conv_parts.join("\n\n")
+    (conv_parts.join("\n\n"), images)
+}
+
+fn format_cli_conv(msgs: &[Value]) -> String {
+    format_cli_conv_with_images(msgs, None, None).0
 }
 
 fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) -> String {
@@ -2679,8 +2790,9 @@ fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) ->
             BASH_TOOL_SCHEMA_JSON.to_string()
         };
     }
-    let mut names: Vec<Value> = Vec::with_capacity(1 + mcp_tools.len());
+    let mut names: Vec<Value> = Vec::with_capacity(2 + mcp_tools.len());
     names.push(json!("bash"));
+    names.push(json!("view_image"));
     for t in mcp_tools {
         names.push(json!(t.exposed_name));
     }
@@ -2694,17 +2806,18 @@ fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) ->
                 },
                 "tool_calls": {
                     "type": "array",
-                    "description": r#"Tool calls to execute next (bash shell commands or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
+                    "description": r#"Tool calls to execute next (bash shell commands, view_image, or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
                     "items": {
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "enum": names},
-                            "command": {"type": ["string", "null"], "description": r#"Exact shell command when name is "bash"; null for MCP tools."#},
+                            "command": {"type": ["string", "null"], "description": r#"Exact shell command when name is "bash"; null otherwise."#},
                             "timeout_s": {"type": ["integer", "null"]},
                             "background": {"type": ["boolean", "null"]},
-                            "arguments_json": {"type": ["string", "null"], "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool; null for bash."#}
+                            "path": {"type": ["string", "null"], "description": r#"Image file path (png, jpg, gif, webp) when name is "view_image"; null otherwise."#},
+                            "arguments_json": {"type": ["string", "null"], "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool; null otherwise."#}
                         },
-                        "required": ["name", "command", "timeout_s", "background", "arguments_json"],
+                        "required": ["name", "command", "timeout_s", "background", "path", "arguments_json"],
                         "additionalProperties": false
                     }
                 }
@@ -2722,7 +2835,7 @@ fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) ->
                 },
                 "tool_calls": {
                     "type": "array",
-                    "description": r#"Tool calls to execute next (bash shell commands or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
+                    "description": r#"Tool calls to execute next (bash shell commands, view_image, or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -2730,6 +2843,7 @@ fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) ->
                             "command": {"type": "string", "description": r#"Exact shell command when name is "bash"."#},
                             "timeout_s": {"type": "integer"},
                             "background": {"type": "boolean"},
+                            "path": {"type": "string", "description": r#"Image file path (png, jpg, gif, webp) when name is "view_image"."#},
                             "arguments_json": {"type": "string", "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool."#}
                         },
                         "required": ["name"],
@@ -2753,14 +2867,16 @@ fn build_agy_bridge_agent_md(mcp_tools: &[mcp::McpToolSpec]) -> String {
         "name: nib-bridge\n",
         "description: Stateless model relay for external tool execution.\n",
         "tools:\n",
+        "  - read_file\n",
         "  - finish\n",
         "mainAgent: true\n",
         "subagent: false\n",
         "---\n",
-        "You are a stateless model relay with zero built-in workspace, file, or shell tools. ",
-        "Never invoke any native workspace, file, shell, or web tools. ",
-        "Follow the caller's prompt and JSON output schema strictly. ",
+        "You are a stateless model relay for external tool execution. ",
+        "Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ",
+        "ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. ",
         r#"To run a shell command, call finish with tool_calls: [{"name":"bash","command":"..."}] and content: "". "#,
+        r#"To visually inspect an image file from the workspace, call finish with tool_calls: [{"name":"view_image","path":"..."}] and content: "". "#,
         r#"To call a configured MCP tool, call finish with tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{...}"}] and content: "". "#,
         "Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n"
     )
@@ -2779,8 +2895,9 @@ fn format_cli_messages_with_mcp(
         sys_parts.push(
             concat!(
                 "You are running inside nib's shell-relay JSON schema. ",
-                "Do not call any built-in CLI tools; nib executes every command in the working directory and returns stdout/stderr. ",
+                "Do not call any built-in workspace/shell CLI tools; nib executes every command and image view in the working directory and returns the result. ",
                 r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
+                r#"To visually inspect an image file (png, jpg, gif, webp), return `tool_calls: [{"name":"view_image","path":"..."}]` with `content: ""`. "#,
                 "When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
             )
             .to_string(),
@@ -2789,8 +2906,9 @@ fn format_cli_messages_with_mcp(
         sys_parts.push(
             concat!(
                 "You are running inside nib's tool-relay JSON schema. ",
-                "Do not call any built-in CLI tools; nib executes every bash and MCP tool call and returns the output. ",
+                "Do not call any built-in workspace/shell CLI tools; nib executes every bash, view_image, and MCP tool call and returns the output. ",
                 r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
+                r#"To visually inspect an image file (png, jpg, gif, webp), return `tool_calls: [{"name":"view_image","path":"..."}]` with `content: ""`. "#,
                 r#"To call an MCP tool, return `tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{\"arg\":\"val\"}"}]` with `content: ""`. "#,
                 "When finished with no further tool call needed, return non-empty `content` and `tool_calls: []`."
             )
@@ -3026,6 +3144,22 @@ fn normalize_cli_output(structured: Option<&Value>, text: &str, no_tools: bool, 
                             "type": "function",
                             "function": {"name": "bash", "arguments": arg_obj.to_string()}
                         }));
+                    } else if tc["name"].as_str() == Some("view_image") {
+                        let arg_str = if let Some(path) = tc["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            json!({"path": path}).to_string()
+                        } else if let Some(Value::String(s)) = tc.get("arguments_json").or_else(|| tc.get("arguments")) {
+                            let t = s.trim();
+                            if t.is_empty() { "{}".to_string() } else { t.to_string() }
+                        } else if let Some(Value::Object(map)) = tc.get("arguments_json").or_else(|| tc.get("arguments")) {
+                            Value::Object(map.clone()).to_string()
+                        } else {
+                            "{}".to_string()
+                        };
+                        calls.push(json!({
+                            "id": format!("sub_{}_{}", now_ms(), i),
+                            "type": "function",
+                            "function": {"name": "view_image", "arguments": arg_str}
+                        }));
                     } else if let Some(name) = tc["name"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "bash") {
                         let args_str = match tc.get("arguments_json").or_else(|| tc.get("arguments")) {
                             Some(Value::String(s)) => {
@@ -3127,13 +3261,37 @@ fn parse_subscription_output_meta(backend: SubBackend, stdout_s: &str, no_tools:
             })
         }
         SubBackend::Claude => {
-            let v: Value = serde_json::from_str(trimmed)
-                .map_err(|e| format!("claude invalid JSON: {e}: {}", truncate(trimmed, 300)))?;
-            let obj = if let Some(arr) = v.as_array() {
-                arr.iter().rev().find(|item| item["type"].as_str() == Some("result")).or_else(|| arr.last()).ok_or_else(|| "claude returned empty JSON array".to_string())?
+            let owned_obj: Value = if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .rev()
+                        .find(|item| item["type"].as_str() == Some("result"))
+                        .or_else(|| arr.last())
+                        .cloned()
+                        .ok_or_else(|| "claude returned empty JSON array".to_string())?
+                } else {
+                    v
+                }
             } else {
-                &v
+                let mut result_ev: Option<Value> = None;
+                let mut last_ev: Option<Value> = None;
+                for line in trimmed.lines().rev() {
+                    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    if last_ev.is_none() {
+                        last_ev = Some(ev.clone());
+                    }
+                    if ev["type"].as_str() == Some("result") {
+                        result_ev = Some(ev);
+                        break;
+                    }
+                }
+                result_ev
+                    .or(last_ev)
+                    .ok_or_else(|| format!("claude invalid JSON: {}", truncate(trimmed, 300)))?
             };
+            let obj = &owned_obj;
             if obj["is_error"].as_bool() == Some(true) {
                 let msg = obj["result"].as_str().or_else(|| obj["error"].as_str()).unwrap_or("claude error");
                 return Err(msg.to_string());
@@ -4160,11 +4318,11 @@ impl Agent {
             .cloned()
             .collect();
         let mcp_tools = self.mcp.tools();
-        let (sys_prompt, conv_prompt) = format_cli_messages_with_mcp(&msgs, no_tools, mcp_tools);
+        let (sys_prompt, _conv_prompt_unused) = format_cli_messages_with_mcp(&msgs, no_tools, mcp_tools);
         let cli_schema_json = build_cli_tool_schema(backend, mcp_tools);
         let model_key = format!("{sub_model}|{effort}|{no_tools}|mcp={}", mcp_tools.len());
 
-        let resume_candidate = if allow_resume {
+        let resume_session = if allow_resume {
             self.sub_session.as_ref().and_then(|s| {
                 if s.backend == backend
                     && s.model_key == model_key
@@ -4174,8 +4332,7 @@ impl Agent {
                     && conv_msgs.len() > s.synced_msgs.len()
                     && conv_msgs[..s.synced_msgs.len()] == s.synced_msgs[..]
                 {
-                    let delta_text = format_cli_conv(&conv_msgs[s.synced_msgs.len()..]);
-                    Some((s.clone(), delta_text))
+                    Some(s.clone())
                 } else {
                     None
                 }
@@ -4238,6 +4395,16 @@ impl Agent {
             (None, None, TempDirCleanup(None))
         };
 
+        let (img_stage_dir, _codex_img_cleanup): (Option<PathBuf>, TempDirCleanup) = match backend {
+            SubBackend::Agy => (agy_dir.as_ref().map(|d| d.join("images")), TempDirCleanup(None)),
+            SubBackend::Codex => {
+                let seq = AGY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = env::temp_dir().join(format!("nib-codex-img-{}-{}-{seq}", process::id(), now_ms()));
+                (Some(dir.clone()), TempDirCleanup(Some(dir)))
+            }
+            SubBackend::Claude => (None, TempDirCleanup(None)),
+        };
+
         let (bin, extra_args): (String, Vec<String>) = if let Some(argv) = cmd_override.filter(|a| !a.is_empty()) {
             (argv[0].clone(), argv[1..].to_vec())
         } else {
@@ -4266,7 +4433,7 @@ impl Agent {
             Retryable { msg: String, rate_limited: bool },
         }
 
-        let run_once = |resume_sid: Option<&str>, prompt_text: &str| -> Result<SubCliParsed, CliTryErr> {
+        let run_once = |resume_sid: Option<&str>, prompt_text: &str, images: &[CliImage]| -> Result<SubCliParsed, CliTryErr> {
             let mut c = Command::new(&bin);
             if !extra_args.is_empty() {
                 c.args(&extra_args);
@@ -4279,6 +4446,7 @@ impl Agent {
                     for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] {
                         c.env_remove(k);
                     }
+                    let use_stream = !images.is_empty();
                     c.args([
                         "-p",
                         "--model",
@@ -4289,10 +4457,13 @@ impl Agent {
                         "",
                         "--strict-mcp-config",
                         "--disable-slash-commands",
-                        "--output-format",
-                        "json",
                     ]);
-                    if let Some(sid) = resume_sid {
+                    if use_stream {
+                        c.args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+                    } else {
+                        c.args(["--output-format", "json"]);
+                    }
+                    let body_text = if let Some(sid) = resume_sid {
                         c.args(["--resume", sid]);
                         if !effort.is_empty() {
                             c.args(["--effort", &effort]);
@@ -4320,6 +4491,22 @@ impl Agent {
                             }
                             prompt_text.to_string()
                         }
+                    };
+                    if use_stream {
+                        let mut blocks = vec![json!({"type": "text", "text": body_text})];
+                        for img in images {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.mime,
+                                    "data": img.b64
+                                }
+                            }));
+                        }
+                        format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": blocks}}))
+                    } else {
+                        body_text
                     }
                 }
                 SubBackend::Agy => {
@@ -4394,6 +4581,11 @@ impl Agent {
                     }
                     if let Some(ref sp) = schema_path {
                         c.arg("--output-schema").arg(sp);
+                    }
+                    for img in images {
+                        if let Some(ref p) = img.staged_path {
+                            c.arg("-i").arg(p);
+                        }
                     }
                     c.arg("-");
                     prompt_text.to_string()
@@ -4521,8 +4713,13 @@ impl Agent {
             parsed.resp
         };
 
-        if let Some((sess, delta_text)) = resume_candidate {
-            match run_once(Some(&sess.session_id), &delta_text) {
+        if let Some(sess) = resume_session {
+            let (delta_text, delta_images) = format_cli_conv_with_images(
+                &conv_msgs[sess.synced_msgs.len()..],
+                Some(backend),
+                img_stage_dir.as_deref(),
+            );
+            match run_once(Some(&sess.session_id), &delta_text, &delta_images) {
                 Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
                 Err(CliTryErr::Fatal(e)) => {
                     if !e.contains("interrupted by user") {
@@ -4541,6 +4738,8 @@ impl Agent {
             }
         }
 
+        let (conv_prompt, fresh_images) =
+            format_cli_conv_with_images(&conv_msgs, Some(backend), img_stage_dir.as_deref());
         let fresh_prompt = match backend {
             SubBackend::Claude => conv_prompt,
             SubBackend::Codex if codex_dev_arg.is_some() => conv_prompt,
@@ -4572,7 +4771,7 @@ impl Agent {
                 }
             }
 
-            match run_once(None, &fresh_prompt) {
+            match run_once(None, &fresh_prompt, &fresh_images) {
                 Ok(parsed) => return Ok((finish_success(self, parsed, None), false)),
                 Err(CliTryErr::Fatal(e)) => {
                     if !e.contains("interrupted by user") {
@@ -9283,9 +9482,9 @@ if has_stream:
     settings_val = sys.argv[sys.argv.index("--settings") + 1]
     with open(settings_val, "r") as sf:
         sc = json.load(sf)
-    assert sc["toolPermission"] == "strict", sc
+    assert sc["toolPermission"] == "request-review", sc
     assert sc["allowNonWorkspaceAccess"] is False, sc
-    assert sc["permissions"]["deny"] == ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"], sc
+    assert sc["permissions"]["deny"] == ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"], sc
     with open(os.path.join(".agents", "agents", "nib-bridge.md"), "r") as bf:
         assert "  - finish" in bf.read()
     with open(os.path.join(".agents", "agents", "nib-plain.md"), "r") as pf:
@@ -10757,7 +10956,7 @@ for line in sys.stdin:
             assert!(reqs.contains(&k.as_str()), "codex strict schema missing required key {k}");
         }
         let enum_vals: Vec<&str> = item["properties"]["name"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(enum_vals, vec!["bash", "mcp__playwright__browser_navigate", "mcp__playwright__browser_snapshot"]);
+        assert_eq!(enum_vals, vec!["bash", "view_image", "mcp__playwright__browser_navigate", "mcp__playwright__browser_snapshot"]);
 
         // System prompt includes MCP tool catalog.
         let (sys, _) = format_cli_messages_with_mcp(&[json!({"role": "user", "content": "hi"})], false, &mcp_tools);
@@ -11749,6 +11948,197 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             .as_str()
             .unwrap()
             .contains("echo recovered"));
+    }
+
+    #[test]
+    fn test_subscription_cli_view_image_schema_staging_and_backends() {
+        // 1. Schemas expose both bash and view_image (strict nullable on Codex, optional on Claude/Agy).
+        let codex_s: Value = serde_json::from_str(CODEX_BASH_TOOL_SCHEMA_JSON).unwrap();
+        assert_strict_schema(&codex_s);
+        assert_eq!(
+            codex_s["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"],
+            json!(["bash", "view_image"])
+        );
+        assert_eq!(
+            codex_s["properties"]["tool_calls"]["items"]["properties"]["path"]["type"],
+            json!(["string", "null"])
+        );
+        let std_s: Value = serde_json::from_str(BASH_TOOL_SCHEMA_JSON).unwrap();
+        assert_eq!(
+            std_s["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"],
+            json!(["bash", "view_image"])
+        );
+
+        // 2. normalize_cli_output parses flat view_image calls cleanly (ignoring null bash fields).
+        let structured = json!({
+            "content": "",
+            "tool_calls": [
+                {"name": "view_image", "command": null, "timeout_s": null, "background": null, "path": "/tmp/screen.png"}
+            ]
+        });
+        let norm = normalize_cli_output(Some(&structured), "", false, Value::Null);
+        assert_eq!(norm["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(norm["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "view_image");
+        assert_eq!(norm["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"/tmp/screen.png\"}");
+
+        // 3. Base64 decode & data URL parsing round-trip.
+        let sample_png = b"\x89PNG\r\n\x1a\nfake";
+        let b64 = "iVBORw0KGgpmYWtl";
+        let data_url = format!("data:image/png;base64,{b64}");
+        let (mime, ext, raw_b64) = parse_image_data_url(&data_url).unwrap();
+        assert_eq!((mime, ext, raw_b64), ("image/png", "png", b64));
+        assert_eq!(decode_base64(b64).unwrap(), sample_png);
+
+        // 4. AGY deny settings keep allowNonWorkspaceAccess=false while permitting workspace-scoped read_file.
+        let agy_cfg: Value = serde_json::from_str(AGY_DENY_SETTINGS_JSON).unwrap();
+        assert_eq!(agy_cfg["toolPermission"], json!("request-review"));
+        assert_eq!(agy_cfg["allowNonWorkspaceAccess"], json!(false));
+        let denies: Vec<&str> = agy_cfg["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!denies.contains(&"read_file(*)"));
+        assert!(denies.contains(&"command(*)"));
+        assert!(AGY_BRIDGE_AGENT_MD.contains("- read_file"));
+        assert!(AGY_BRIDGE_AGENT_MD.contains("view_image"));
+
+        // 5. End-to-end mock CLI verification across Agy, Codex, and Claude with image_url message.
+        let py = test_python();
+        let tmp = TempDir::new("sub-cli-view-image");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let img_msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[nib] image(s) from view_image:"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
+            ]
+        });
+
+        // 5a. Agy: stages PNG inside agy-ws/images/ and injects staged-image path in stream-json prompt.
+        let agy_log = root.join("agy_img.json");
+        let agy_mock = root.join("mock_agy.py");
+        fs::write(
+            &agy_mock,
+            format!(
+                r#"import json, os, sys
+raw = sys.stdin.read()
+obj = json.loads(raw.strip().splitlines()[-1])
+content = obj["message"]["content"]
+open({:?}, "w").write(json.dumps({{"cwd": os.getcwd(), "content": content}}))
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy-img-1", "status": "SUCCESS", "response": json.dumps({{"content": "red", "tool_calls": []}}), "usage": {{"input_tokens": 10, "output_tokens": 2}}}}}}))
+"#,
+                agy_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut agy_agent = test_agent(dir.clone(), defaults(), vec![img_msg.clone()]);
+        agy_agent.work_dir = Some(root.clone());
+        let (agy_resp, _) = agy_agent
+            .call_subscription_cli_with(
+                SubBackend::Agy,
+                "gemini-4-neon",
+                Some(&[py.to_string(), agy_mock.to_string_lossy().into_owned()]),
+            )
+            .unwrap();
+        assert_eq!(agy_resp["choices"][0]["message"]["content"], "red");
+        let agy_rec: Value = serde_json::from_str(&fs::read_to_string(&agy_log).unwrap()).unwrap();
+        let agy_content = agy_rec["content"].as_str().unwrap();
+        assert!(agy_content.contains("[nib] staged image (call read_file on this path to view it):"));
+        let staged_path_str = agy_content
+            .lines()
+            .find_map(|l| l.split("[nib] staged image (call read_file on this path to view it): ").nth(1))
+            .unwrap()
+            .trim();
+        let staged_path = PathBuf::from(staged_path_str);
+        assert!(staged_path.starts_with(dir.join("agy-ws").join("images")));
+        assert_eq!(fs::read(&staged_path).unwrap(), sample_png);
+
+        // 5b. Codex: passes -i <staged_png> with decoded bytes, and cleans up temp image dir after exit.
+        let codex_log = root.join("codex_img.json");
+        let codex_mock = root.join("mock_codex.py");
+        fs::write(
+            &codex_mock,
+            format!(
+                r#"import json, pathlib, sys
+argv = sys.argv[1:]
+img_path = argv[argv.index("-i") + 1] if "-i" in argv else ""
+img_bytes = list(pathlib.Path(img_path).read_bytes()) if img_path and pathlib.Path(img_path).exists() else []
+open({:?}, "w").write(json.dumps({{"argv": argv, "img_path": img_path, "img_bytes": img_bytes}}))
+print(json.dumps({{"type": "thread.started", "thread_id": "cx-img-1"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": json.dumps({{"content": "red", "tool_calls": []}})}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}}}}))
+"#,
+                codex_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut codex_agent = test_agent(dir.clone(), defaults(), vec![img_msg.clone()]);
+        codex_agent.work_dir = Some(root.clone());
+        let (codex_resp, _) = codex_agent
+            .call_subscription_cli_with(
+                SubBackend::Codex,
+                "gpt-6.3-astra",
+                Some(&[py.to_string(), codex_mock.to_string_lossy().into_owned()]),
+            )
+            .unwrap();
+        assert_eq!(codex_resp["choices"][0]["message"]["content"], "red");
+        let codex_rec: Value = serde_json::from_str(&fs::read_to_string(&codex_log).unwrap()).unwrap();
+        let codex_img_path = PathBuf::from(codex_rec["img_path"].as_str().unwrap());
+        let got_bytes: Vec<u8> = codex_rec["img_bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(got_bytes, sample_png);
+        assert!(!codex_img_path.exists(), "codex temp staged image should be cleaned up");
+
+        // 5c. Claude: switches to stream-json multimodal user block and parses NDJSON result line.
+        let claude_log = root.join("claude_img.json");
+        let claude_mock = root.join("mock_claude.py");
+        fs::write(
+            &claude_mock,
+            format!(
+                r#"import json, sys
+raw = sys.stdin.read()
+open({:?}, "w").write(json.dumps({{"argv": sys.argv[1:], "stdin": raw}}))
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-img-1"}}))
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "cl-img-1", "structured_output": {{"content": "red", "tool_calls": []}}, "result": "", "usage": {{"input_tokens": 12, "output_tokens": 3}}}}))
+"#,
+                claude_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut claude_agent = test_agent(dir.clone(), defaults(), vec![img_msg]);
+        claude_agent.work_dir = Some(root.clone());
+        let (claude_resp, _) = claude_agent
+            .call_subscription_cli_with(
+                SubBackend::Claude,
+                "claude-sonnet-5-5",
+                Some(&[py.to_string(), claude_mock.to_string_lossy().into_owned()]),
+            )
+            .unwrap();
+        assert_eq!(claude_resp["choices"][0]["message"]["content"], "red");
+        let claude_rec: Value = serde_json::from_str(&fs::read_to_string(&claude_log).unwrap()).unwrap();
+        let claude_argv: Vec<&str> = claude_rec["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(claude_argv.contains(&"--input-format"));
+        assert!(claude_argv.contains(&"stream-json"));
+        let claude_in: Value = serde_json::from_str(claude_rec["stdin"].as_str().unwrap().trim()).unwrap();
+        let blocks = claude_in["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], b64);
     }
 
     #[test]
