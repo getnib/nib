@@ -8070,7 +8070,6 @@ impl Agent {
         let start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
-        let run_start_ms = now_ms() as u64;
         let wake_enabled = self.self_wake_enabled();
         let run_start_wake = if !wake_enabled {
             None
@@ -8348,7 +8347,7 @@ impl Agent {
                                 && (before.token != after.token
                                     || before.set_at_ms != after.set_at_ms
                                     || before.wake_at_ms != after.wake_at_ms
-                                    || after.set_at_ms >= run_start_ms)
+                                    || before.reason != after.reason)
                         }
                         (None, None) => false,
                     }
@@ -17222,6 +17221,32 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert!(!ag.context_warning_active());
     }
 
+    fn write_file_shell_cmd(path: &Path, content: &str) -> String {
+        #[cfg(windows)]
+        if default_shell().first().is_some_and(|s| s.eq_ignore_ascii_case("cmd")) {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+            let ps_path = path.to_string_lossy().replace('\'', "''");
+            return format!(
+                "powershell -NoProfile -Command \"[IO.File]::WriteAllBytes('{ps_path}', [Convert]::FromBase64String('{b64}'))\""
+            );
+        }
+        let sq = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
+        let path_s = if cfg!(windows) {
+            path.to_string_lossy().replace('\\', "/")
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        let tmp_s = format!("{path_s}.tmp");
+        format!(
+            "printf %s {} > {} && mv {} {}",
+            sq(content),
+            sq(&tmp_s),
+            sq(&tmp_s),
+            sq(&path_s)
+        )
+    }
+
     #[test]
     fn test_context_warning_in_tool_loop() {
         let tmp = TempDir::new("ctx-warn-loop");
@@ -17229,18 +17254,13 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let dir = agents_dir(root).join("cwloop");
         fs::create_dir_all(dir.join("inbox")).unwrap();
         let tpath = dir.join(TRANSCRIPT);
-        let lpath = dir.join("transcript.lock");
 
         // Turn 1: model hits 85% ctx and calls bash("echo hi") -> tool result gets [nib WARNING].
         // Turn 2: model sees warning and compacts transcript.jsonl via bash -> warning is suppressed.
         // Turn 3: model finishes with plain text (usage drops to 20%).
-        let compact_cmd = format!(
-            "flock '{}' sh -c 'printf \"{}\" > \"{}.tmp\" && mv \"{}.tmp\" \"{}\"'",
-            lpath.display(),
-            r#"{\"role\":\"user\",\"content\":\"compacted\"}\n"#,
-            tpath.display(),
-            tpath.display(),
-            tpath.display()
+        let compact_cmd = write_file_shell_cmd(
+            &tpath,
+            "{\"role\":\"user\",\"content\":\"compacted\"}\n",
         );
         let turn1 = json!({
             "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
@@ -17480,12 +17500,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             "token": "ext-tok-1",
             "timer_pid": null
         }).to_string();
-        let sq = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
-        let write_cmd4 = format!(
-            "printf %s {} > {}",
-            sq(&wake_json4),
-            sq(&wake_file4.to_string_lossy())
-        );
+        let write_cmd4 = write_file_shell_cmd(&wake_file4, &wake_json4);
         let (base4, _rx4, handle4) = spawn_mock_http(vec![
             (200, json!({
                 "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "bash", "arguments": json!({"command": write_cmd4}).to_string()}}]}, "finish_reason": "tool_calls"}],
