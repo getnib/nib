@@ -223,7 +223,7 @@ const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends 
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%) — compact old completed turns promptly to avoid `context_overflow`.
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
@@ -1761,6 +1761,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "prompt_cache": true,
         "no_tools": false,
         "context_window": 200000,
+        "context_warn_pct": 80,
         "max_output_tokens": 16384,
         "max_turns": 200,
         "max_cost_usd": 0.0,
@@ -4593,6 +4594,32 @@ struct TurnUsage {
     basis: &'static str,
 }
 
+fn append_context_warning_to_msg(msg: &mut Value, warn: &str) {
+    match msg.get_mut("content") {
+        Some(Value::String(s)) => {
+            if !s.contains("[nib WARNING]") && !s.contains("[nib CRITICAL]") {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(warn);
+            }
+        }
+        Some(Value::Array(parts)) => {
+            let already = parts.iter().any(|p| {
+                p["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("[nib WARNING]") || t.contains("[nib CRITICAL]"))
+            });
+            if !already {
+                parts.push(json!({"type": "text", "text": warn}));
+            }
+        }
+        _ => {
+            msg["content"] = json!(warn);
+        }
+    }
+}
+
 struct Agent {
     /// This agent's folder, `<state_dir>/agents/<name>`.
     dir: PathBuf,
@@ -4621,6 +4648,7 @@ struct Agent {
     schema_nudges: u64,
     unrun_cmd_nudges: u64,
     ctx: u64,
+    compacted_since_usage: bool,
     cost: f64,
     api_cost: f64,
     cost_basis: String,
@@ -4724,6 +4752,41 @@ impl Agent {
         }
     }
 
+    fn context_warn_pct(&self) -> f64 {
+        self.cfg["context_warn_pct"]
+            .as_f64()
+            .or_else(|| self.cfg["context_warn_pct"].as_u64().map(|n| n as f64))
+            .unwrap_or(80.0)
+    }
+
+    fn context_warning_active(&self) -> bool {
+        if self.compacted_since_usage {
+            return false;
+        }
+        let thr = self.context_warn_pct();
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+        thr > 0.0 && win > 0 && self.ctx_pct() >= thr
+    }
+
+    fn context_warning_text(&self) -> Option<String> {
+        if !self.context_warning_active() {
+            return None;
+        }
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+        let pct = self.ctx_pct();
+        let thr = self.context_warn_pct();
+        let level = if pct >= 92.0 { "CRITICAL" } else { "WARNING" };
+        let tpath = self.dir.join(TRANSCRIPT);
+        let lpath = self.dir.join("transcript.lock");
+        Some(format!(
+            "[nib {level}] context is {pct:.0}% full ({}/{}, warn threshold {thr:.0}%). Compact now before hitting context_overflow: under `flock {}`, edit `{}` via temp-file + atomic rename to summarize/drop old completed turns while keeping your goal and recent state.",
+            fmt_k(self.ctx),
+            fmt_k(win),
+            lpath.display(),
+            tpath.display(),
+        ))
+    }
+
     fn cache_hit_pct(&self) -> f64 {
         if self.tok_in == 0 {
             0.0
@@ -4787,6 +4850,9 @@ impl Agent {
                         "after_sha": after_sha
                     }),
                 );
+                if after_bytes < before_bytes {
+                    self.compacted_since_usage = true;
+                }
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
                 true
@@ -4870,7 +4936,7 @@ impl Agent {
             "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
             "cost_usd": self.cost, "api_cost_usd": self.api_cost, "cost_basis": cost_basis,
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
-            "ctx_pct": self.ctx_pct(), "cache_hit_pct": self.cache_hit_pct(),
+            "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
             "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
@@ -4904,7 +4970,8 @@ impl Agent {
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
                     "started": self.started_ms, "meter": meter,
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
-                    "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason
+                    "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
+                    "ctx_pct": self.ctx_pct(), "context_warning": self.context_warning_active()
                 }),
             );
         }
@@ -5210,6 +5277,13 @@ impl Agent {
         let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
         let mut msgs = self.msgs.clone();
         canonicalize_transcript_msgs_with(&mut msgs, !is_anthropic && !is_sub && want_reasoning);
+        if let Some(warn) = self.context_warning_text() {
+            if let Some(last) = msgs.last_mut() {
+                if last["role"].as_str() == Some("user") {
+                    append_context_warning_to_msg(last, &warn);
+                }
+            }
+        }
         msgs.insert(0, json!({"role": "system", "content": self.system_message()}));
         msgs
     }
@@ -7113,6 +7187,13 @@ impl Agent {
         self.tok_cached += pc;
         self.tok_cache_write += cw;
         self.ctx = pi + po;
+        self.compacted_since_usage = false;
+        if self.context_warning_active() {
+            let win = self.cfg["context_window"].as_u64().unwrap_or(0);
+            let pct = self.ctx_pct();
+            let level = if pct >= 92.0 { "critical" } else { "warning" };
+            self.event("context_warning", json!({"level": level, "ctx": self.ctx, "context_window": win, "ctx_pct": pct, "threshold_pct": self.context_warn_pct()}));
+        }
         self.cost += turn_cost;
         self.api_cost += turn_api_cost;
         if turn_basis != "unknown" || self.cost_basis.is_empty() {
@@ -7480,6 +7561,12 @@ impl Agent {
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
+            if let Some(warn) = self.context_warning_text() {
+                if let Some((_, last_out)) = results.last_mut() {
+                    last_out.push('\n');
+                    last_out.push_str(&warn);
+                }
+            }
             let inflight = self.msgs.last().and_then(|m| m["tool_calls"].as_array()).is_some_and(|tcs| {
                 calls.iter().all(|c| tcs.iter().any(|tc| tc["id"] == c["id"]))
             });
@@ -7502,6 +7589,9 @@ impl Agent {
             }
             if !self.quiet && !self.interactive {
                 eprintln!("{}", self.meter());
+                if let Some(warn) = self.context_warning_text() {
+                    eprintln!("{warn}");
+                }
             }
         }
     }
@@ -7974,6 +8064,7 @@ fn open_agent_with_state(
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
+        compacted_since_usage: false,
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
         api_cost: prev_meta["api_cost_usd"].as_f64().unwrap_or_else(|| prev_meta["cost_usd"].as_f64().unwrap_or(0.0)),
         cost_basis: prev_meta["cost_basis"].as_str().unwrap_or("").to_string(),
@@ -8059,6 +8150,7 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
         ctx: 0,
+        compacted_since_usage: false,
         cost: 0.0,
         api_cost: 0.0,
         cost_basis: String::new(),
@@ -10507,6 +10599,7 @@ mod tests {
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
             ctx: 0,
+            compacted_since_usage: false,
             cost: 0.0,
             api_cost: 0.0,
             cost_basis: String::new(),
@@ -15755,6 +15848,137 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             0
         );
         assert!(parse_wake_footer(&format!("Done.\nnext wake: {future_iso} (reason: follow up)")).is_some());
+    }
+
+    #[test]
+    fn test_context_warning_primitive() {
+        let tmp = TempDir::new("ctx-warn");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("cw");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        let mut cfg = defaults();
+        cfg["context_window"] = json!(100_000);
+        assert_eq!(cfg["context_warn_pct"], 80);
+
+        let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "continue work"})]);
+        ag.registry = root.join(".nib/agents.jsonl");
+
+        // Below 80%: no warning.
+        ag.record_usage("gpt-6.3-astra", &json!({"prompt_tokens": 79_000, "completion_tokens": 500}));
+        assert!(!ag.context_warning_active());
+        assert!(ag.context_warning_text().is_none());
+        let req_low = ag.request_messages();
+        assert!(!req_low.last().unwrap()["content"].as_str().unwrap().contains("[nib WARNING]"));
+
+        // At 80%: WARNING active, attached to trailing user msg, recorded in meta.json & agents.jsonl & events.jsonl.
+        ag.record_usage("gpt-6.3-astra", &json!({"prompt_tokens": 79_500, "completion_tokens": 500}));
+        assert!(ag.context_warning_active());
+        let w80 = ag.context_warning_text().unwrap();
+        assert!(w80.contains("[nib WARNING]") && w80.contains("80%") && w80.contains("transcript.jsonl") && w80.contains("transcript.lock"));
+        let req_80 = ag.request_messages();
+        assert!(req_80.last().unwrap()["content"].as_str().unwrap().contains("[nib WARNING]"));
+        assert!(ag.save("running", None));
+        let meta = read_meta(&dir);
+        assert_eq!(meta["context_warning"], true);
+        assert_eq!(meta["context_warn_pct"], 80.0);
+        let reg = fs::read_to_string(&ag.registry).unwrap();
+        assert!(reg.contains("\"context_warning\":true"));
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"kind\":\"context_warning\""));
+
+        // At >=92%: escalates to CRITICAL.
+        ag.record_usage("gpt-6.3-astra", &json!({"prompt_tokens": 92_000, "completion_tokens": 1_000}));
+        let w93 = ag.context_warning_text().unwrap();
+        assert!(w93.contains("[nib CRITICAL]") && w93.contains("93%"));
+
+        // Compaction (shrinking transcript.jsonl on disk) suppresses stale warning until next usage update.
+        let big = json!({"role": "user", "content": "x".repeat(4000)}).to_string() + "\n";
+        fs::write(dir.join(TRANSCRIPT), &big).unwrap();
+        ag.disk = big;
+        let small = json!({"role": "user", "content": "compacted"}).to_string() + "\n";
+        fs::write(dir.join(TRANSCRIPT), &small).unwrap();
+        assert!(ag.sync_transcript());
+        assert!(!ag.context_warning_active());
+        assert!(ag.context_warning_text().is_none());
+
+        // Setting context_warn_pct=0 disables the warning.
+        ag.record_usage("gpt-6.3-astra", &json!({"prompt_tokens": 95_000, "completion_tokens": 0}));
+        assert!(ag.context_warning_active());
+        ag.cfg["context_warn_pct"] = json!(0);
+        assert!(!ag.context_warning_active());
+    }
+
+    #[test]
+    fn test_context_warning_in_tool_loop() {
+        let tmp = TempDir::new("ctx-warn-loop");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("cwloop");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        let tpath = dir.join(TRANSCRIPT);
+        let lpath = dir.join("transcript.lock");
+
+        // Turn 1: model hits 85% ctx and calls bash("echo hi") -> tool result gets [nib WARNING].
+        // Turn 2: model sees warning and compacts transcript.jsonl via bash -> warning is suppressed.
+        // Turn 3: model finishes with plain text (usage drops to 20%).
+        let compact_cmd = format!(
+            "flock '{}' sh -c 'printf \"{}\" > \"{}.tmp\" && mv \"{}.tmp\" \"{}\"'",
+            lpath.display(),
+            r#"{\"role\":\"user\",\"content\":\"compacted\"}\n"#,
+            tpath.display(),
+            tpath.display(),
+            tpath.display()
+        );
+        let turn1 = json!({
+            "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": "echo hi"}).to_string()}}
+            ]}}],
+            "usage": {"prompt_tokens": 84_000, "completion_tokens": 1_000}
+        });
+        let turn2 = json!({
+            "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": compact_cmd}).to_string()}}
+            ]}}],
+            "usage": {"prompt_tokens": 85_000, "completion_tokens": 1_000}
+        });
+        let turn3 = json!({
+            "choices": [{"message": {"role": "assistant", "content": "compacted and done"}}],
+            "usage": {"prompt_tokens": 19_000, "completion_tokens": 1_000}
+        });
+
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (200, turn1),
+            (200, turn2),
+            (200, turn3),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["model"] = json!("test-model");
+        cfg["context_window"] = json!(100_000);
+        cfg["context_warn_pct"] = json!(80);
+
+        let initial_pad = "a".repeat(2000);
+        let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": initial_pad})]);
+        ag.registry = root.join(".nib/agents.jsonl");
+        let rc = ag.run();
+        handle.join().unwrap();
+        assert_eq!(rc, 0);
+
+        let _req1 = rx.recv().unwrap().1;
+        let req2 = rx.recv().unwrap().1;
+        let req3 = rx.recv().unwrap().1;
+
+        // Request 2 (after turn 1 bash) must contain [nib WARNING] in the tool result.
+        let req2_tool = req2["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(req2_tool.contains("[nib WARNING]") && req2_tool.contains("85%"), "req2_tool={req2_tool}");
+
+        // Request 3 (after turn 2 compacted transcript.jsonl) must NOT contain a stale [nib WARNING] in tool result.
+        let req3_tool = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(!req3_tool.contains("[nib WARNING]") && !req3_tool.contains("[nib CRITICAL]"), "req3_tool={req3_tool}");
+
+        let meta = read_meta(&dir);
+        assert_eq!(meta["context_warning"], false);
+        assert_eq!(meta["ctx_pct"], 20.0);
     }
 
 }
