@@ -67,6 +67,7 @@ nix run github:getnib/nib -- --version
 nib -m claude/claude-opus-5-5 "find why the tests fail and fix them"
 nib -m codex/gpt-6.2-astra "profile and optimize parser.rs"
 nib -m agy/gemini-4-carbon "audit auth.py and add tests"
+nib -m opencode-go/deepseek-v4.1-flash "fix failing tests"   # OpenCode Go
 
 # API keys
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -220,6 +221,7 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
 | **Claude Code (Pro / Max)** | `claude/*` | Signed-in `claude` CLI | Strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` so paid API billing is never triggered (`claude/claude-opus-5-5`, `claude/claude-sonnet-5-5`) |
 | **Antigravity** | `agy/*` | Signed-in `agy` CLI | Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` (`agy/gemini-4-carbon`, `agy/gemini-4-neon`, `agy/claude-opus-5-5`) |
 | **OpenAI Codex (ChatGPT)** | `codex/*` | Signed-in `codex` CLI | Strips `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` (`codex/gpt-6.2-astra`, `codex/gpt-6.2-sol`) |
+| **OpenCode Go** | `opencode-go/*` | Signed-in `opencode` (`~/.local/share/opencode/opencode.db` / `auth.json`) or `OPENCODE_API_KEY` | Native HTTPS to `https://opencode.ai/inference/go/openai/v1` with `x-opencode-session`, OAuth refresh, and `billing_source: "go"` (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`, `opencode-go/glm-5.4`) |
 | **OpenRouter** | `OPENROUTER_API_KEY` | Env or `.nib/config.json` | OpenAI-compatible routing (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `google/gemini-4-carbon`) |
 | **Anthropic API** | `ANTHROPIC_API_KEY` | Env or `.nib/config.json` | Native `/v1/messages` SSE streaming + prompt caching (`claude-opus-5-5`, `claude-sonnet-5-5`) |
 | **OpenAI API** | `OPENAI_API_KEY` | Env or `.nib/config.json` | Chat Completions SSE streaming + `reasoning_effort` (`gpt-6.2-astra`, `gpt-6.2-sol`) |
@@ -262,7 +264,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `$NIB_MODEL` | Model ID or subscription prefix (`claude/*`, `agy/*`, `codex/*`) |
+| `model` | `$NIB_MODEL` | Model ID or subscription prefix (`claude/*`, `agy/*`, `codex/*`, `opencode-go/*`) |
 | `api_base` | `$NIB_API_BASE` or auto-detected | API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, etc.) |
 | `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
 | `api_format` | `$NIB_API_FORMAT` or auto | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
