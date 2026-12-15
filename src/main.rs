@@ -249,7 +249,7 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
-  -m, --model MODEL  model ID or subscription prefix: claude/*, agy/*, codex/*
+  -m, --model MODEL  model ID or subscription prefix: claude/*, agy/*, codex/*, opencode-go/*
       --fresh        drop the agent's transcript and meter before it starts
       --no-tools     omit the bash tool and answer in one turn
   key=value           override a setting (max_turns=0, api_base=..., ...)
@@ -259,7 +259,7 @@ next step and the command returns at once. A stopped agent wakes and continues
 from its transcript.
 
 Interactive commands: /help /diff /cost /model /goal /wake /clear /exit · !<sh> · \ multiline
-Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI)
+Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI), opencode-go/* (OpenCode Go)
 API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
 DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
 Settings: .nib/config.json (then ~/.config/nib/config.json).
@@ -298,6 +298,8 @@ static CLI_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const DEFAULT_OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
+const DEFAULT_OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
 
 const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - read_file\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay for external tool execution. Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". To visually inspect an image file from the workspace, call finish with tool_calls: [{\"name\":\"view_image\",\"path\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
 
@@ -571,9 +573,246 @@ fn normalize_agy_model(model: &str, effort: &str) -> String {
     }
 }
 
+fn parse_opencode_go_model(model: &str) -> Option<String> {
+    let m = model.trim();
+    if m.eq_ignore_ascii_case("opencode-go") {
+        return Some(DEFAULT_OPENCODE_GO_MODEL.to_string());
+    }
+    if m.len() >= 12 && m[..12].eq_ignore_ascii_case("opencode-go/") {
+        let rest = m[12..].trim();
+        return Some(if rest.is_empty() { DEFAULT_OPENCODE_GO_MODEL } else { rest }.to_string());
+    }
+    None
+}
+
+const DEFAULT_OPENCODE_OAUTH_TOKEN_URL: &str = "https://opencode.ai/console/auth/device/token";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenCodeGoAuth {
+    token: String,
+    refresh_token: Option<String>,
+    expires_ms: Option<i64>,
+    org_id: Option<String>,
+    source: String,
+}
+
+fn parse_opencode_cred_json(raw: &str, now_ms_val: i64, source: &str) -> Result<OpenCodeGoAuth, String> {
+    let v: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("invalid OpenCode credential JSON ({source}): {e}"))?;
+    let ctype = v["type"].as_str().unwrap_or("");
+    let refresh_token = v["refresh"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expires_ms = v["expires"].as_i64().filter(|&e| e > 0);
+    let token = if ctype == "oauth" {
+        if let Some(exp) = expires_ms {
+            if exp < now_ms_val && refresh_token.is_none() {
+                return Err(format!(
+                    "OpenCode OAuth token in {source} is expired; run `opencode auth login opencode --method device` or set OPENCODE_API_KEY"
+                ));
+            }
+        }
+        v["access"].as_str().or_else(|| v["key"].as_str())
+    } else {
+        v["key"]
+            .as_str()
+            .or_else(|| v["access"].as_str())
+            .or_else(|| v["apiKey"].as_str())
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| format!("OpenCode credential in {source} has no access token or key"))?
+    .to_string();
+    let org_id = v["metadata"]["orgID"]
+        .as_str()
+        .or_else(|| v["metadata"]["org_id"].as_str())
+        .or_else(|| v["orgID"].as_str())
+        .or_else(|| v["org_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(OpenCodeGoAuth {
+        token,
+        refresh_token,
+        expires_ms,
+        org_id,
+        source: source.to_string(),
+    })
+}
+
+fn refresh_opencode_go_token(auth: &OpenCodeGoAuth) -> Option<OpenCodeGoAuth> {
+    let rt = auth.refresh_token.as_deref()?;
+    let url = env::var("NIB_OPENCODE_OAUTH_TOKEN_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OPENCODE_OAUTH_TOKEN_URL.to_string());
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    for client_id in ["opencode", "openclaw"] {
+        let resp = agent
+            .post(&url)
+            .set("Accept", "application/json")
+            .send_json(json!({
+                "client_id": client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": rt,
+            }));
+        let Ok(r) = resp else { continue };
+        let Ok(v) = r.into_json::<Value>() else { continue };
+        let Some(access) = v["access_token"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let next_rt = v["refresh_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| auth.refresh_token.clone());
+        let exp_s = v["expires_in"].as_i64().filter(|&n| n > 0).unwrap_or(3600);
+        return Some(OpenCodeGoAuth {
+            token: access.to_string(),
+            refresh_token: next_rt,
+            expires_ms: Some(now_ms() as i64 + exp_s * 1000 - 60_000),
+            org_id: auth.org_id.clone(),
+            source: format!("{} (refreshed)", auth.source),
+        });
+    }
+    None
+}
+
+fn query_opencode_db_credential(db_path: &Path) -> Result<Option<String>, String> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let sql = "SELECT value FROM credential WHERE integration_id IN ('opencode', 'opencode-go') ORDER BY COALESCE(active, 0) DESC, time_updated DESC LIMIT 1;";
+    if let Ok(out) = Command::new("sqlite3")
+        .arg("-readonly")
+        .arg(db_path)
+        .arg(sql)
+        .stdin(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if s.is_empty() { None } else { Some(s) });
+        }
+    }
+    // Fallback to python3 stdlib sqlite3 when sqlite3 CLI is unavailable.
+    let py = r#"import sqlite3, sys; con = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True); row = con.execute("SELECT value FROM credential WHERE integration_id IN ('opencode', 'opencode-go') ORDER BY COALESCE(active, 0) DESC, time_updated DESC LIMIT 1").fetchone(); print(row[0] if row and row[0] else '', end='')"#;
+    match Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(db_path)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        Ok(out) => Err(format!(
+            "failed to read OpenCode DB {}: {}",
+            db_path.display(),
+            truncate(String::from_utf8_lossy(&out.stderr).trim(), 200)
+        )),
+        Err(e) => Err(format!(
+            "failed to read OpenCode DB {} (need sqlite3 or python3): {e}",
+            db_path.display()
+        )),
+    }
+}
+
+fn opencode_data_dir_with(get_env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(xdg) = get_env("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(xdg).join("opencode"));
+    }
+    get_env("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/opencode"))
+}
+
+fn resolve_opencode_go_auth_with(
+    get_env: &dyn Fn(&str) -> Option<String>,
+    now_ms_val: i64,
+) -> Result<OpenCodeGoAuth, String> {
+    let env_org = get_env("OPENCODE_ORG_ID")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(key) = get_env("OPENCODE_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(OpenCodeGoAuth {
+            token: key,
+            refresh_token: None,
+            expires_ms: None,
+            org_id: env_org,
+            source: "OPENCODE_API_KEY".into(),
+        });
+    }
+    let data_dir = opencode_data_dir_with(get_env);
+    let db_path = get_env("NIB_OPENCODE_DB")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| data_dir.as_ref().map(|d| d.join("opencode.db")));
+    let mut last_err: Option<String> = None;
+    if let Some(db) = db_path {
+        match query_opencode_db_credential(&db) {
+            Ok(Some(raw)) => {
+                let mut auth = parse_opencode_cred_json(&raw, now_ms_val, &db.display().to_string())?;
+                if env_org.is_some() {
+                    auth.org_id = env_org;
+                }
+                return Ok(auth);
+            }
+            Ok(None) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let auth_json_path = get_env("NIB_OPENCODE_AUTH_JSON")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| data_dir.as_ref().map(|d| d.join("auth.json")));
+    if let Some(aj) = auth_json_path {
+        if let Ok(raw_file) = fs::read_to_string(&aj) {
+            if let Ok(root) = serde_json::from_str::<Value>(&raw_file) {
+                for key_name in ["opencode-go", "opencode"] {
+                    if let Some(entry) = root.get(key_name) {
+                        if !entry.is_null() {
+                            let mut auth = parse_opencode_cred_json(
+                                &entry.to_string(),
+                                now_ms_val,
+                                &format!("{}[{key_name}]", aj.display()),
+                            )?;
+                            if env_org.is_some() {
+                                auth.org_id = env_org;
+                            }
+                            return Ok(auth);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    Err("OpenCode Go auth not found: run `opencode auth login opencode --method device` or set OPENCODE_API_KEY".into())
+}
+
+fn resolve_opencode_go_auth() -> Result<OpenCodeGoAuth, String> {
+    resolve_opencode_go_auth_with(&|k| env::var(k).ok(), now_ms() as i64)
+}
+
+fn opencode_go_session_id(root: &Path, name: &str) -> String {
+    let seed = format!("nib-opencode-go:{}:{}", root.display(), name);
+    format!("ses_{}", sha256_hex(seed.as_bytes()))
+}
+
 fn provider_hint_env(model: &str) -> Option<&'static str> {
     let m = model.trim();
-    if m.is_empty() || parse_subscription_model(m).is_some() {
+    if m.is_empty() || parse_subscription_model(m).is_some() || parse_opencode_go_model(m).is_some() {
         return None;
     }
     if m.contains('/') {
@@ -1166,9 +1405,7 @@ fn unwrap_footer_formatting(raw: &str) -> &str {
         let prev = s;
         if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
             s = s[1..s.len() - 1].trim();
-        } else if s.len() >= 4 && s.starts_with("**") && s.ends_with("**") {
-            s = s[2..s.len() - 2].trim();
-        } else if s.len() >= 4 && s.starts_with("__") && s.ends_with("__") {
+        } else if s.len() >= 4 && ((s.starts_with("**") && s.ends_with("**")) || (s.starts_with("__") && s.ends_with("__"))) {
             s = s[2..s.len() - 2].trim();
         }
         if s == prev {
@@ -1859,6 +2096,9 @@ fn inferred_context_window(model: &str) -> u64 {
     } else if slug.contains("fable")
         || slug.contains("opus-5")
         || slug.contains("sonnet-5")
+        || slug.contains("haiku-5")
+        || slug.starts_with("deepseek-v4")
+        || slug.starts_with("glm-5")
         || slug.contains("4-6")
         || slug.contains("4.6")
         || slug.contains("4-7")
@@ -2025,6 +2265,12 @@ fn resolve_provider_with(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool, custom
     if parse_subscription_model(&model).is_some() {
         return;
     }
+    if parse_opencode_go_model(&model).is_some() {
+        if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+            cfg["api_format"] = json!("openai");
+        }
+        return;
+    }
     if base == DEFAULT_API_BASE
         && key_env == DEFAULT_API_KEY_ENV
         && !has_env("NIB_API_BASE")
@@ -2133,6 +2379,9 @@ fn load_config_env_in(
     ] {
         if let Some(val) = get_env(env_k).filter(|s| !s.is_empty()) {
             c[cfg_k] = json!(val);
+            if cfg_k == "api_base" {
+                c["_explicit_api_base"] = json!(true);
+            }
         }
     }
     let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
@@ -2149,6 +2398,9 @@ fn load_config_env_in(
     for (k, v) in overrides {
         if k == "context_window" {
             ctx_win_explicit = true;
+        }
+        if k == "api_base" && !v.trim().is_empty() {
+            c["_explicit_api_base"] = json!(true);
         }
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
@@ -2359,6 +2611,10 @@ fn builtin_api_pricing(model: &str) -> Option<ModelPricing> {
         Some(ModelPricing::tiered(1.25, 0.125, 10.0, 200_000, 2.50, 0.25, 15.0))
     } else if slug.starts_with("gemini-4") || slug.starts_with("gemini-3") {
         Some(ModelPricing::flat(1.25, 0.125, 1.25, 1.25, 10.0))
+    } else if slug.starts_with("deepseek-v4.1-flash") || slug.starts_with("deepseek-flash") {
+        Some(ModelPricing::flat(0.15, 0.003, 0.15, 0.15, 0.60))
+    } else if slug.starts_with("deepseek-v4-pro") {
+        Some(ModelPricing::flat(0.66, 0.022, 0.66, 0.66, 1.98))
     } else if slug.contains("deepseek") {
         Some(ModelPricing::flat(0.28, 0.028, 0.28, 0.28, 0.42))
     } else if slug.starts_with("glm") || top_prefix == "glm" {
@@ -2460,7 +2716,10 @@ fn model_price_triple(cfg: &Value, model: &str) -> Option<(f64, f64, f64)> {
 
 fn compute_turn_cost_with_basis(cfg: &Value, model: &str, usage: &Value, pi: u64, pc: u64, po: u64) -> (f64, f64, &'static str) {
     let (cw, cw5, cw1h) = usage_cache_write_breakdown(usage);
-    let api_list = compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po);
+    let opencode_list = usage["opencode"]["list_cost"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let api_list = opencode_list.or_else(|| compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po));
     if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
         if c.is_finite() && c >= 0.0 {
             return (c, api_list.unwrap_or(c), "provider");
@@ -5418,7 +5677,7 @@ impl Agent {
     /// the shape this provider takes. The transcript itself is not changed.
     fn request_messages(&self) -> Vec<Value> {
         let cur_model = self.cfg["model"].as_str().unwrap_or("");
-        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
+        let is_anthropic = parse_opencode_go_model(cur_model).is_none() && self.cfg["api_format"].as_str() == Some("anthropic");
         let is_sub = parse_subscription_model(cur_model).is_some();
         let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
         let mut msgs = self.msgs.clone();
@@ -7137,15 +7396,68 @@ impl Agent {
             indicator.clear();
             return res;
         }
-        let is_anthropic = self.cfg["api_format"].as_str() == Some("anthropic");
-        let base = self.cfg["api_base"].as_str().unwrap_or("");
+        let explicit_proxy = self.cfg["_explicit_api_base"].as_bool() == Some(true)
+            || env::var("NIB_API_BASE").ok().is_some_and(|s| !s.trim().is_empty());
+        let opencode_go_model = if explicit_proxy {
+            None
+        } else {
+            parse_opencode_go_model(&req_model)
+        };
+        let mut opencode_go_auth = if opencode_go_model.is_some() {
+            match resolve_opencode_go_auth() {
+                Ok(mut a) => {
+                    if let Some(exp) = a.expires_ms {
+                        let now_i = now_ms() as i64;
+                        if exp - now_i <= 120_000 {
+                            if let Some(refreshed) = refresh_opencode_go_token(&a) {
+                                a = refreshed;
+                            } else if exp < now_i {
+                                indicator.clear();
+                                return Err(format!(
+                                    "OpenCode OAuth token in {} is expired and refresh failed; run `opencode auth login opencode --method device` or set OPENCODE_API_KEY",
+                                    a.source
+                                ));
+                            }
+                        }
+                    }
+                    Some(a)
+                }
+                Err(e) => {
+                    indicator.clear();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let is_anthropic = opencode_go_model.is_none() && self.cfg["api_format"].as_str() == Some("anthropic");
+        let base_owned = if opencode_go_model.is_some() {
+            env::var("NIB_OPENCODE_GO_API_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env::var("OPENCODE_GO_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| DEFAULT_OPENCODE_GO_API_BASE.to_string())
+        } else {
+            self.cfg["api_base"].as_str().unwrap_or("").to_string()
+        };
+        let base = base_owned.as_str();
         let mut want_stream = self.interactive || self.cfg["stream"].as_bool() == Some(true);
         let url = if is_anthropic {
             anthropic_url(base)
         } else {
             format!("{}/chat/completions", base.trim_end_matches('/'))
         };
-        let key = env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default();
+        let mut key = if let Some(ref auth) = opencode_go_auth {
+            auth.token.clone()
+        } else {
+            env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default()
+        };
+        let mut opencode_refreshed_on_401 = false;
+        let opencode_session = if opencode_go_model.is_some() {
+            Some(opencode_go_session_id(&self.root, &self.name))
+        } else {
+            None
+        };
         let mut last = String::new();
         // A rate limit (429) clears on the provider's clock, not ours: wait far longer
         // for it (Retry-After or 30s doubling to 5 min, 10 tries) than for a transient error.
@@ -7195,7 +7507,11 @@ impl Agent {
                 let msgs = self.request_messages();
                 openai_to_anthropic_req_with_mcp(model, max_tok, &msgs, cache, no_tools, self.mcp.tools())
             } else {
-                self.openai_req_body()
+                let mut b = self.openai_req_body();
+                if let Some(ref go_model) = opencode_go_model {
+                    b["model"] = json!(go_model);
+                }
+                b
             };
             if want_stream {
                 body["stream"] = json!(true);
@@ -7220,6 +7536,17 @@ impl Agent {
                 }
             } else if !key.is_empty() {
                 req = req.set("Authorization", &format!("Bearer {key}"));
+            }
+            if let Some(ref auth) = opencode_go_auth {
+                req = req
+                    .set("User-Agent", concat!("nib/", env!("CARGO_PKG_VERSION")))
+                    .set("x-opencode-client", "cli");
+                if let Some(ref sid) = opencode_session {
+                    req = req.set("x-opencode-session", sid);
+                }
+                if let Some(ref org_id) = auth.org_id {
+                    req = req.set("x-opencode-org-id", org_id);
+                }
             }
             match req.send_json(&body) {
                 Ok(r) => {
@@ -7278,6 +7605,20 @@ impl Agent {
                     if code == 400 && want_stream {
                         want_stream = false;
                         continue;
+                    }
+                    if code == 401 && !opencode_refreshed_on_401 {
+                        if let Some(ref cur_auth) = opencode_go_auth {
+                            opencode_refreshed_on_401 = true;
+                            let next_auth = resolve_opencode_go_auth()
+                                .ok()
+                                .filter(|reloaded| reloaded.token != cur_auth.token)
+                                .or_else(|| refresh_opencode_go_token(cur_auth));
+                            if let Some(updated) = next_auth {
+                                key = updated.token.clone();
+                                opencode_go_auth = Some(updated);
+                                continue;
+                            }
+                        }
                     }
                     retry_after_s = if code == 429 { parse_retry_after(r.header("retry-after")) } else { None };
                     let t = r.into_string().unwrap_or_default();
@@ -7509,12 +7850,17 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.push_msg(am);
+            let billing_source = u["opencode"]["billing_source"].as_str().map(str::to_string);
             let emit_assistant_ev = |ag: &Agent, text: &str| {
-                ag.event("assistant", json!({
+                let mut ev_data = json!({
                     "model": cur_model, "model_served": served_model, "content": text, "calls": calls.len(),
                     "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
                     "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
-                }));
+                });
+                if let Some(ref bs) = billing_source {
+                    ev_data["billing_source"] = json!(bs);
+                }
+                ag.event("assistant", ev_data);
             };
             if !calls.is_empty() {
                 emit_assistant_ev(self, &content);
@@ -8592,7 +8938,7 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
 
 fn check_model_configured(cfg: &Value) {
     if cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none() {
-        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m claude/claude-opus-5-5 \"fix tests\"        (Claude Pro/Max CLI)\n  nib -m agy/gemini-4-carbon \"fix tests\"         (Antigravity CLI)\n  nib -m codex/gpt-6.2-astra \"fix tests\"         (Codex / ChatGPT CLI)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m claude/claude-opus-5-5 \"fix tests\"        (Claude Pro/Max CLI)\n  nib -m agy/gemini-4-carbon \"fix tests\"         (Antigravity CLI)\n  nib -m codex/gpt-6.2-astra \"fix tests\"         (Codex / ChatGPT CLI)\n  nib -m opencode-go/deepseek-v4.1-flash \"fix tests\" (OpenCode Go)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
     }
 }
 
@@ -8804,7 +9150,32 @@ fn detect_providers_with(
         },
     });
 
-    // 4-9. API Key providers
+    // 4. OpenCode Go subscription
+    let opencode_go_auth = resolve_opencode_go_auth_with(get_env, now_ms() as i64);
+    let opencode_go_ready = opencode_go_auth.is_ok();
+    let opencode_go_detail = match &opencode_go_auth {
+        Ok(a) => format!("authenticated via {}", a.source),
+        Err(_) => "run `opencode auth login opencode --method device` or set OPENCODE_API_KEY".into(),
+    };
+    out.push(DetectedProvider {
+        id: "opencode-go".into(),
+        name: "OpenCode Go".into(),
+        ready: opencode_go_ready,
+        detail: opencode_go_detail,
+        models: if opencode_go_ready {
+            vec![
+                DetectedModel { id: "opencode-go/deepseek-v4.1-flash".into(), provider: "opencode-go".into(), label: "DeepSeek V4.1 Flash via OpenCode Go".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "opencode-go/deepseek-v4-pro".into(), provider: "opencode-go".into(), label: "DeepSeek V4 Pro via OpenCode Go".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "opencode-go/glm-5.4".into(), provider: "opencode-go".into(), label: "GLM-5.4 via OpenCode Go".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "opencode-go/claude-haiku-5-5".into(), provider: "opencode-go".into(), label: "Claude Haiku 5.5 via OpenCode Go".into(), api_base: None, api_key_env: None, api_format: None },
+                DetectedModel { id: "opencode-go/gpt-6-luna".into(), provider: "opencode-go".into(), label: "GPT-6 Luna via OpenCode Go".into(), api_base: None, api_key_env: None, api_format: None },
+            ]
+        } else {
+            vec![]
+        },
+    });
+
+    // 5-10. API Key providers
     struct ApiSpec<'a> {
         id: &'a str,
         name: &'a str,
@@ -14471,7 +14842,9 @@ for raw in sys.stdin:
 
         let p_carbon = builtin_api_pricing("gemini-4-carbon").unwrap();
         assert_eq!((p_carbon.input, p_carbon.cached, p_carbon.output), (2.0, 0.10, 10.0));
-        assert_eq!(builtin_api_pricing("deepseek/deepseek-v4.1-flash-1017").map(|p| (p.input, p.cached, p.output)), Some((0.28, 0.028, 0.42)));
+        assert_eq!(builtin_api_pricing("deepseek/deepseek-v4.1-flash-1017").map(|p| (p.input, p.cached, p.output)), Some((0.15, 0.003, 0.60)));
+        assert_eq!(builtin_api_pricing("opencode-go/deepseek-v4-pro").map(|p| (p.input, p.cached, p.output)), Some((0.66, 0.022, 1.98)));
+        assert_eq!(builtin_api_pricing("deepseek/deepseek-chat").map(|p| (p.input, p.cached, p.output)), Some((0.28, 0.028, 0.42)));
         assert_eq!(builtin_api_pricing("glm/auto:glm-5.4").map(|p| (p.input, p.cached, p.output)), Some((0.5, 0.05, 2.0)));
         assert_eq!(builtin_api_pricing("local-llama"), None);
 
@@ -15078,7 +15451,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             ("claude-sonnet-4-6", 1_000_000),
             ("agy/gemini-4-neon-medium", 1_048_576),
             ("gemini-2.5-pro", 1_048_576),
-            ("deepseek/deepseek-v4.1-flash-1017", 200_000),
+            ("deepseek/deepseek-v4.1-flash-1017", 1_000_000),
+            ("deepseek/deepseek-chat", 200_000),
             ("", 200_000),
         ];
         for (model, expected) in cases {
@@ -16599,4 +16973,333 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert!(last4.contains("Armed external wake and pausing.") && last4.contains(&format!("next wake: {expected_ts4} (reason: bb wake-later check)")), "expected appended visible footer: {last4}");
     }
 
+
+    #[test]
+    fn opencode_go_model_parsing_and_hints() {
+        assert_eq!(parse_opencode_go_model("opencode-go"), Some("deepseek-v4.1-flash".into()));
+        assert_eq!(parse_opencode_go_model("opencode-go/"), Some("deepseek-v4.1-flash".into()));
+        assert_eq!(
+            parse_opencode_go_model("opencode-go/deepseek-v4.1-flash"),
+            Some("deepseek-v4.1-flash".into())
+        );
+        assert_eq!(
+            parse_opencode_go_model("OPENCODE-GO/deepseek-v4-pro"),
+            Some("deepseek-v4-pro".into())
+        );
+        assert_eq!(parse_opencode_go_model("codex/gpt-6.2-astra"), None);
+        assert_eq!(provider_hint_env("opencode-go/deepseek-v4.1-flash"), None);
+        assert_eq!(inferred_context_window("opencode-go/deepseek-v4.1-flash"), 1_000_000);
+        assert_eq!(inferred_context_window("opencode-go/deepseek-v4-pro"), 1_000_000);
+        let sid1 = opencode_go_session_id(Path::new("/tmp/proj"), "main");
+        let sid2 = opencode_go_session_id(Path::new("/tmp/proj"), "main");
+        let sid3 = opencode_go_session_id(Path::new("/tmp/proj"), "other");
+        assert!(sid1.starts_with("ses_"));
+        assert_eq!(sid1.len(), 68);
+        assert_eq!(sid1, sid2);
+        assert_ne!(sid1, sid3);
+    }
+
+    #[test]
+    fn opencode_go_auth_resolution_env_json_and_sqlite() {
+        let now = 1_800_000_000_000i64;
+        // 1. Env var takes precedence
+        let auth_env = resolve_opencode_go_auth_with(
+            &|k| match k {
+                "OPENCODE_API_KEY" => Some("sk_test_env".into()),
+                "OPENCODE_ORG_ID" => Some("org_env_1".into()),
+                _ => None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(auth_env.token, "sk_test_env");
+        assert_eq!(auth_env.org_id.as_deref(), Some("org_env_1"));
+        assert_eq!(auth_env.source, "OPENCODE_API_KEY");
+
+        // 2. auth.json fallback
+        let tmp_dir = TempDir::new("ocgo-auth");
+        let tmp = &tmp_dir.0;
+        let aj = tmp.join("auth.json");
+        fs::write(
+            &aj,
+            r#"{"opencode":{"type":"oauth","access":"st_json_tok","expires":1900000000000,"metadata":{"orgID":"org_json_1"}}}"#,
+        )
+        .unwrap();
+        let aj_s = aj.to_string_lossy().to_string();
+        let auth_json = resolve_opencode_go_auth_with(
+            &|k| match k {
+                "NIB_OPENCODE_AUTH_JSON" => Some(aj_s.clone()),
+                "NIB_OPENCODE_DB" => Some(tmp.join("missing.db").to_string_lossy().to_string()),
+                _ => None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(auth_json.token, "st_json_tok");
+        assert_eq!(auth_json.org_id.as_deref(), Some("org_json_1"));
+
+        // 3. Expired OAuth token produces clear error
+        let exp_err = parse_opencode_cred_json(
+            r#"{"type":"oauth","access":"st_old","expires":1700000000000}"#,
+            now,
+            "test",
+        )
+        .unwrap_err();
+        assert!(exp_err.contains("expired"), "got: {exp_err}");
+
+        // 4. SQLite opencode.db lookup
+        let db = tmp.join("opencode.db");
+        let py_init = "import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); con.execute('CREATE TABLE credential (id TEXT, integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER)'); con.execute(\"INSERT INTO credential VALUES ('c1','opencode','{\\\"type\\\":\\\"oauth\\\",\\\"access\\\":\\\"st_db_tok\\\",\\\"expires\\\":1900000000000,\\\"metadata\\\":{\\\"orgID\\\":\\\"org_db_1\\\"}}',1,100)\"); con.commit()";
+        let st = Command::new("python3").arg("-c").arg(py_init).arg(&db).status().unwrap();
+        assert!(st.success());
+        let db_s = db.to_string_lossy().to_string();
+        let auth_db = resolve_opencode_go_auth_with(
+            &|k| match k {
+                "NIB_OPENCODE_DB" => Some(db_s.clone()),
+                _ => None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(auth_db.token, "st_db_tok");
+        assert_eq!(auth_db.org_id.as_deref(), Some("org_db_1"));
+    }
+
+    #[test]
+    fn opencode_go_cost_accounting_prefers_list_cost() {
+        let cfg = defaults();
+        let usage = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "cost": 0,
+            "opencode": {
+                "billing_source": "go",
+                "list_cost": 0.00045
+            }
+        });
+        let (cost, api_cost, basis) =
+            compute_turn_cost_with_basis(&cfg, "opencode-go/deepseek-v4.1-flash", &usage, 100, 0, 50);
+        assert_eq!(cost, 0.0);
+        assert!((api_cost - 0.00045).abs() < 1e-12);
+        assert_eq!(basis, "provider");
+    }
+
+    #[test]
+    fn opencode_go_end_to_end_request_headers_and_billing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cap_srv = captured.clone();
+
+        let srv = thread::spawn(move || {
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 { break; }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let hdr_s = String::from_utf8_lossy(&req_buf[..he]).to_string();
+                let body_s = String::from_utf8_lossy(&req_buf[he..he + content_len]).to_string();
+                cap_srv.lock().unwrap().push((hdr_s, body_s));
+
+                let resp_json = if turn == 0 {
+                    json!({
+                        "id": "gw-test-1",
+                        "object": "chat.completion",
+                        "model": "deepseek-v4.1-flash",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "reasoning_content": "run echo",
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": "{\"command\":\"echo ocgo-ok\"}"}
+                                }]
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 20,
+                            "cost": 0,
+                            "opencode": {"billing_source": "go", "list_cost": 0.00012}
+                        }
+                    })
+                } else {
+                    json!({
+                        "id": "gw-test-2",
+                        "object": "chat.completion",
+                        "model": "deepseek-v4.1-flash",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "DONE ocgo-ok",
+                                "reasoning_content": "verified"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 140,
+                            "completion_tokens": 10,
+                            "cost": 0,
+                            "opencode": {"billing_source": "go", "list_cost": 0.00008}
+                        }
+                    })
+                };
+                let body_bytes = resp_json.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_bytes.len(),
+                    body_bytes
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let td = TempDir::new("ocgo-e2e");
+        let base = format!("http://127.0.0.1:{port}/inference/go/openai/v1");
+        let nib_bin = env::current_exe().unwrap();
+        let _ = nib_bin; // call Agent directly to avoid spawning subprocess
+        let old_base = env::var("NIB_OPENCODE_GO_API_BASE").ok();
+        let old_key = env::var("OPENCODE_API_KEY").ok();
+        let old_org = env::var("OPENCODE_ORG_ID").ok();
+        env::set_var("NIB_OPENCODE_GO_API_BASE", &base);
+        env::set_var("OPENCODE_API_KEY", "sk_e2e_test_tok");
+        env::set_var("OPENCODE_ORG_ID", "org_e2e_1");
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("opencode-go/deepseek-v4.1-flash");
+        cfg["api_base"] = json!("http://127.0.0.1:1/should-be-ignored");
+        cfg["api_format"] = json!("anthropic");
+        cfg["stream"] = json!(false);
+        let dir = td.0.join(".nib/agents/main");
+        let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "run echo ocgo-ok"})]);
+        let rc = ag.run();
+
+        match old_base { Some(v) => env::set_var("NIB_OPENCODE_GO_API_BASE", v), None => env::remove_var("NIB_OPENCODE_GO_API_BASE") }
+        match old_key { Some(v) => env::set_var("OPENCODE_API_KEY", v), None => env::remove_var("OPENCODE_API_KEY") }
+        match old_org { Some(v) => env::set_var("OPENCODE_ORG_ID", v), None => env::remove_var("OPENCODE_ORG_ID") }
+        srv.join().unwrap();
+
+        assert_eq!(rc, 0);
+        assert_eq!(ag.msgs.last().unwrap()["content"], "DONE ocgo-ok");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let (h0, b0) = &reqs[0];
+        let h0_low = h0.to_ascii_lowercase();
+        assert!(h0.starts_with("POST /inference/go/openai/v1/chat/completions "));
+        assert!(h0_low.contains("authorization: bearer sk_e2e_test_tok"));
+        assert!(h0_low.contains("x-opencode-client: cli"));
+        assert!(h0_low.contains("x-opencode-session: ses_"));
+        assert!(h0_low.contains("x-opencode-org-id: org_e2e_1"));
+        let v0: Value = serde_json::from_str(b0).unwrap();
+        assert_eq!(v0["model"], "deepseek-v4.1-flash");
+        let v1: Value = serde_json::from_str(&reqs[1].1).unwrap();
+        assert_eq!(v1["messages"][2]["reasoning_content"], "run echo");
+        assert!((ag.cost - 0.0).abs() < 1e-12);
+        assert!((ag.api_cost - 0.00020).abs() < 1e-9);
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"billing_source\":\"go\""), "events: {evs}");
+    }
+
+    #[test]
+    fn opencode_go_honors_explicit_api_base_proxy_override() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut clen = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    clen = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; clen];
+            reader.read_exact(&mut body).unwrap();
+            cap_srv.lock().unwrap().push((head, String::from_utf8_lossy(&body).into_owned()));
+            let resp = json!({
+                "model": "deepseek-v4.1-flash",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "proxied-ok"}
+                }],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "cost": 0.0}
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let td = TempDir::new("ocgo-proxy");
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let mut cfg = defaults();
+        cfg["model"] = json!("opencode-go/deepseek-v4.1-flash");
+        cfg["api_base"] = json!(base);
+        cfg["api_key_env"] = json!("NIB_TEST_PROXY_OCGO_KEY");
+        cfg["_explicit_api_base"] = json!(true);
+        cfg["stream"] = json!(false);
+        env::set_var("NIB_TEST_PROXY_OCGO_KEY", "proxy-token-xyz");
+        let dir = td.0.join(".nib/agents/proxytest");
+        let mut ag = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        let rc = ag.run();
+        env::remove_var("NIB_TEST_PROXY_OCGO_KEY");
+        srv.join().unwrap();
+
+        assert_eq!(rc, 0);
+        assert_eq!(ag.msgs.last().unwrap()["content"], "proxied-ok");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let (hdrs, body_s) = &reqs[0];
+        let hdrs_low = hdrs.to_ascii_lowercase();
+        let body: Value = serde_json::from_str(body_s).unwrap();
+        assert_eq!(body["model"], "opencode-go/deepseek-v4.1-flash");
+        assert!(hdrs_low.contains("authorization: bearer proxy-token-xyz"), "headers={hdrs}");
+        assert!(!hdrs_low.contains("x-opencode-session:"), "proxy call should not force direct opencode headers: {hdrs}");
+    }
 }
