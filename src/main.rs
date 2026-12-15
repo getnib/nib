@@ -1185,22 +1185,25 @@ fn split_footer_reason(after_colon: &str) -> Option<(&str, Option<String>)> {
     }
     if s.ends_with(')') {
         if let Some(open_idx) = s.find('(') {
+            let spec = s[..open_idx].trim();
             let inner = s[open_idx + 1..s.len() - 1].trim();
-            if let Some(colon) = inner.find(':') {
+            if spec.is_empty() || inner.is_empty() {
+                return None;
+            }
+            let reason = if let Some(colon) = inner.find(':') {
                 let key = inner[..colon].trim();
                 if key.eq_ignore_ascii_case("reason") {
-                    let reason = inner[colon + 1..].trim();
-                    if reason.is_empty() {
-                        return None;
-                    }
-                    let spec = s[..open_idx].trim();
-                    if spec.is_empty() {
-                        return None;
-                    }
-                    return Some((spec, Some(reason.to_string())));
+                    inner[colon + 1..].trim()
+                } else {
+                    inner
                 }
+            } else {
+                inner
+            };
+            if reason.is_empty() {
+                return None;
             }
-            return None;
+            return Some((spec, Some(reason.to_string())));
         }
     }
     if s.contains('(') || s.contains(')') {
@@ -15763,7 +15766,11 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         // Non-final line must NOT match
         assert!(parse_wake_footer("next wake: 2026-12-14T17:05Z\nActually never mind.").is_none());
         // Malformed parenthetical must NOT match
-        assert!(parse_wake_footer("next wake: 2026-12-14T17:05Z (not a reason)").is_none());
+        assert_eq!(
+            parse_wake_footer("next wake: 2026-12-14T17:05Z (short reason)"),
+            Some((parse_iso8601_utc_ms("2026-12-14T17:05Z").unwrap(), Some("short reason".into())))
+        );
+        assert!(parse_wake_footer("next wake: 2026-12-14T17:05Z (unclosed").is_none());
     }
 
     #[test]
@@ -16422,6 +16429,22 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             Some(WakeDecision::None { reason: None })
         );
 
+        assert_eq!(
+            parse_wake_decision_at("Done.\nnext wake: none (director owns wake)", now),
+            Some(WakeDecision::None {
+                reason: Some("director owns wake".into()),
+            })
+        );
+        assert_eq!(
+            parse_wake_decision_at("Queued.\nnext wake: in 20m (check build at 05:00Z)", now),
+            Some(WakeDecision::At {
+                wake_at_ms: now + 1_200_000,
+                reason: Some("check build at 05:00Z".into()),
+                was_relative: true,
+            })
+        );
+        assert!(parse_wake_decision_at("Done.\nnext wake: none (reason: )", now).is_none());
+        assert!(parse_wake_decision_at("Done.\nnext wake: none ()", now).is_none());
         assert!(parse_wake_decision_at("Loop.\nnext wake: */5 * * * * (reason: poll)", now).is_none());
         assert!(parse_wake_decision_at("Loop.\nnext wake: @hourly (reason: poll)", now).is_none());
     }
