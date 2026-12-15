@@ -801,8 +801,191 @@ fn resolve_opencode_go_auth_with(
     Err("OpenCode Go auth not found: run `opencode auth login opencode --method device` or set OPENCODE_API_KEY".into())
 }
 
-fn resolve_opencode_go_auth() -> Result<OpenCodeGoAuth, String> {
-    resolve_opencode_go_auth_with(&|k| env::var(k).ok(), now_ms() as i64)
+#[derive(Clone, Debug, PartialEq)]
+struct OpenCodeRouterConfig {
+    url: String,
+    token: Option<String>,
+    source: String,
+    from_env_url: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OpenCodeRespMeta {
+    account: Option<String>,
+    pct_5h: Option<f64>,
+    pct_wk: Option<f64>,
+    burn_multiplier: Option<f64>,
+    allowance_usd: Option<f64>,
+}
+
+fn parse_env_file_vars(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let body = t.strip_prefix("export ").map(str::trim).unwrap_or(t);
+        let Some((k_raw, v_raw)) = body.split_once('=') else {
+            continue;
+        };
+        let k = k_raw.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let mut v = v_raw.trim();
+        if v.len() >= 2
+            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+        {
+            v = &v[1..v.len() - 1];
+        }
+        out.insert(k.to_string(), v.to_string());
+    }
+    out
+}
+
+fn opencode_router_env_path_with(get_env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(p) = get_env("NIB_OPENCODE_ROUTER_ENV").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(p.trim()));
+    }
+    if let Some(xdg) = get_env("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(xdg.trim()).join("agent-env/opencode_router.env"));
+    }
+    get_env("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h.trim()).join(".config/agent-env/opencode_router.env"))
+}
+
+fn resolve_opencode_router_with(get_env: &dyn Fn(&str) -> Option<String>) -> Option<OpenCodeRouterConfig> {
+    if let Some(flag) = get_env("NIB_OPENCODE_ROUTER") {
+        if matches!(flag.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+            return None;
+        }
+    }
+    let env_url = get_env("OPENCODE_ROUTER_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_tok = get_env("OPENCODE_ROUTER_TOKEN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut file_url = None;
+    let mut file_tok = None;
+    let mut file_source = None;
+    if env_url.is_none() || env_tok.is_none() {
+        if let Some(path) = opencode_router_env_path_with(get_env) {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let vars = parse_env_file_vars(&raw);
+                file_url = vars
+                    .get("OPENCODE_ROUTER_URL")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                file_tok = vars
+                    .get("OPENCODE_ROUTER_TOKEN")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                file_source = Some(path.display().to_string());
+            }
+        }
+    }
+    let from_env_url = env_url.is_some();
+    let url = env_url.or(file_url)?;
+    let token = env_tok.or(file_tok);
+    let source = if from_env_url {
+        "OPENCODE_ROUTER_URL".to_string()
+    } else {
+        file_source.unwrap_or_else(|| "opencode_router.env".to_string())
+    };
+    Some(OpenCodeRouterConfig {
+        url,
+        token,
+        source,
+        from_env_url,
+    })
+}
+
+fn resolve_opencode_go_target_with(
+    get_env: &dyn Fn(&str) -> Option<String>,
+    now_ms_val: i64,
+) -> Result<(String, OpenCodeGoAuth, bool), String> {
+    let explicit_go_base = get_env("NIB_OPENCODE_GO_API_BASE")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_env("OPENCODE_GO_BASE_URL")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(base) = explicit_go_base {
+        let auth = resolve_opencode_go_auth_with(get_env, now_ms_val)?;
+        return Ok((base, auth, false));
+    }
+    let has_direct_api_key = get_env("OPENCODE_API_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if let Some(rc) = resolve_opencode_router_with(get_env) {
+        if rc.from_env_url || !has_direct_api_key {
+            let token = rc.token.ok_or_else(|| {
+                format!("OPENCODE_ROUTER_TOKEN is not set for OpenCode router ({})", rc.source)
+            })?;
+            let env_org = get_env("OPENCODE_ORG_ID")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let auth = OpenCodeGoAuth {
+                token,
+                refresh_token: None,
+                expires_ms: None,
+                org_id: env_org,
+                source: format!("router:{}", rc.source),
+            };
+            return Ok((rc.url, auth, true));
+        }
+    }
+    let auth = resolve_opencode_go_auth_with(get_env, now_ms_val)?;
+    Ok((DEFAULT_OPENCODE_GO_API_BASE.to_string(), auth, false))
+}
+
+fn resolve_opencode_go_target() -> Result<(String, OpenCodeGoAuth, bool), String> {
+    resolve_opencode_go_target_with(&|k| env::var(k).ok(), now_ms() as i64)
+}
+
+fn extract_opencode_resp_meta(r: &ureq::Response) -> Option<OpenCodeRespMeta> {
+    let account = r
+        .header("x-opencode-account")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pct_5h = r
+        .header("x-opencode-5h-pct")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let pct_wk = r
+        .header("x-opencode-wk-pct")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let burn_multiplier = r
+        .header("x-opencode-burn-multiplier")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let allowance_usd = r
+        .header("x-opencode-allowance-usd")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if account.is_none()
+        && pct_5h.is_none()
+        && pct_wk.is_none()
+        && burn_multiplier.is_none()
+        && allowance_usd.is_none()
+    {
+        None
+    } else {
+        Some(OpenCodeRespMeta {
+            account,
+            pct_5h,
+            pct_wk,
+            burn_multiplier,
+            allowance_usd,
+        })
+    }
 }
 
 fn opencode_go_session_id(root: &Path, name: &str) -> String {
@@ -2536,6 +2719,7 @@ struct ModelStats {
     tok_out: u64,
     cost_usd: f64,
     api_cost_usd: f64,
+    opencode_allowance_usd: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2724,28 +2908,51 @@ fn model_price_triple(cfg: &Value, model: &str) -> Option<(f64, f64, f64)> {
     }
 }
 
-fn compute_turn_cost_with_basis(cfg: &Value, model: &str, usage: &Value, pi: u64, pc: u64, po: u64) -> (f64, f64, &'static str) {
+fn extract_opencode_allowance(usage: &Value, header_allowance: Option<f64>) -> f64 {
+    usage["opencode"]["allowance"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| header_allowance.filter(|v| v.is_finite() && *v >= 0.0))
+        .unwrap_or(0.0)
+}
+
+fn compute_turn_cost_full(
+    cfg: &Value,
+    model: &str,
+    usage: &Value,
+    pi: u64,
+    pc: u64,
+    po: u64,
+    header_allowance: Option<f64>,
+) -> (f64, f64, f64, &'static str) {
     let (cw, cw5, cw1h) = usage_cache_write_breakdown(usage);
     let opencode_list = usage["opencode"]["list_cost"]
         .as_f64()
         .filter(|v| v.is_finite() && *v >= 0.0);
+    let opencode_allowance = extract_opencode_allowance(usage, header_allowance);
     let api_list = opencode_list.or_else(|| compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po));
     if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
         if c.is_finite() && c >= 0.0 {
-            return (c, api_list.unwrap_or(c), "provider");
+            return (c, api_list.unwrap_or(c), opencode_allowance, "provider");
         }
     }
     if let Some((pin, pcached, pout)) = model_price_triple(cfg, model) {
         let cached = pc.min(pi);
         let uncached = pi.saturating_sub(cached);
         let cfg_cost = (uncached as f64) * pin / 1e6 + (cached as f64) * pcached / 1e6 + (po as f64) * pout / 1e6;
-        return (cfg_cost, api_list.unwrap_or(cfg_cost), "config");
+        return (cfg_cost, api_list.unwrap_or(cfg_cost), opencode_allowance, "config");
     }
     if let Some(list_cost) = api_list {
         let basis = if parse_subscription_model(model).is_some() { "api_equivalent" } else { "api_list" };
-        return (list_cost, list_cost, basis);
+        return (list_cost, list_cost, opencode_allowance, basis);
     }
-    (0.0, 0.0, "unknown")
+    (0.0, 0.0, opencode_allowance, "unknown")
+}
+
+#[allow(dead_code)]
+fn compute_turn_cost_with_basis(cfg: &Value, model: &str, usage: &Value, pi: u64, pc: u64, po: u64) -> (f64, f64, &'static str) {
+    let (cost, api_cost, _, basis) = compute_turn_cost_full(cfg, model, usage, pi, pc, po, None);
+    (cost, api_cost, basis)
 }
 
 fn sanitize_tool_call_id(raw: &str, idx: usize) -> String {
@@ -5004,6 +5211,7 @@ struct TurnUsage {
     po: u64,
     cost: f64,
     api_cost: f64,
+    opencode_allowance: f64,
     basis: &'static str,
 }
 
@@ -5066,7 +5274,13 @@ struct Agent {
     compacted_since_usage: bool,
     cost: f64,
     api_cost: f64,
+    opencode_allowance_usd: f64,
     cost_basis: String,
+    opencode_account: Option<String>,
+    opencode_5h_pct: Option<f64>,
+    opencode_wk_pct: Option<f64>,
+    opencode_burn_multiplier: Option<f64>,
+    last_opencode_meta: Option<OpenCodeRespMeta>,
     /// The agent that started this one (`NIB_AGENT`); none when a person did.
     parent: Option<String>,
     /// The first task this agent was given.
@@ -5377,7 +5591,8 @@ impl Agent {
                         "tok_cache_write": st.tok_cache_write,
                         "tok_out": st.tok_out,
                         "cost_usd": st.cost_usd,
-                        "api_cost_usd": st.api_cost_usd
+                        "api_cost_usd": st.api_cost_usd,
+                        "opencode_allowance_usd": st.opencode_allowance_usd
                     }),
                 )
             })
@@ -5416,7 +5631,7 @@ impl Agent {
         let mut meta = json!({
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
             "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
-            "cost_usd": self.cost, "api_cost_usd": self.api_cost, "cost_basis": cost_basis,
+            "cost_usd": self.cost, "api_cost_usd": self.api_cost, "opencode_allowance_usd": self.opencode_allowance_usd, "cost_basis": cost_basis,
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
             "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
@@ -5433,6 +5648,18 @@ impl Agent {
         }
         if !self.model_switches.is_empty() {
             meta["model_switches"] = json!(self.model_switches);
+        }
+        if let Some(ref acct) = self.opencode_account {
+            meta["opencode_account"] = json!(acct);
+        }
+        if let Some(p5) = self.opencode_5h_pct {
+            meta["opencode_5h_pct"] = json!(p5);
+        }
+        if let Some(pw) = self.opencode_wk_pct {
+            meta["opencode_wk_pct"] = json!(pw);
+        }
+        if let Some(bm) = self.opencode_burn_multiplier {
+            meta["opencode_burn_multiplier"] = json!(bm);
         }
         if !self.last_error.is_empty() {
             meta["error"] = json!(self.last_error);
@@ -5484,7 +5711,18 @@ impl Agent {
     }
 
     fn cost_display(&self) -> String {
-        if self.cost_basis == "api_equivalent" {
+        if self.opencode_allowance_usd > 0.0 {
+            let go_part = if self.api_cost > 0.0 {
+                format!("go ${:.4} allow (${:.4} list)", self.opencode_allowance_usd, self.api_cost)
+            } else {
+                format!("go ${:.4} allow", self.opencode_allowance_usd)
+            };
+            if self.cost > 0.0 {
+                format!("${:.4} + {go_part}", self.cost)
+            } else {
+                go_part
+            }
+        } else if self.cost_basis == "api_equivalent" {
             format!("${:.4} api-eq", self.cost)
         } else if self.cost == 0.0 && self.api_cost > 0.0 {
             format!("${:.4} api-eq", self.api_cost)
@@ -7441,6 +7679,7 @@ impl Agent {
     }
 
     fn call_model(&mut self) -> Result<(Value, bool), String> {
+        self.last_opencode_meta = None;
         let mut indicator = ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
@@ -7476,9 +7715,10 @@ impl Agent {
         } else {
             parse_opencode_go_model(&req_model)
         };
+        let mut opencode_go_base_resolved: Option<String> = None;
         let mut opencode_go_auth = if opencode_go_model.is_some() {
-            match resolve_opencode_go_auth() {
-                Ok(mut a) => {
+            match resolve_opencode_go_target() {
+                Ok((resolved_base, mut a, _is_router)) => {
                     if let Some(exp) = a.expires_ms {
                         let now_i = now_ms() as i64;
                         if exp - now_i <= 120_000 {
@@ -7493,6 +7733,7 @@ impl Agent {
                             }
                         }
                     }
+                    opencode_go_base_resolved = Some(resolved_base);
                     Some(a)
                 }
                 Err(e) => {
@@ -7504,12 +7745,8 @@ impl Agent {
             None
         };
         let is_anthropic = opencode_go_model.is_none() && self.cfg["api_format"].as_str() == Some("anthropic");
-        let base_owned = if opencode_go_model.is_some() {
-            env::var("NIB_OPENCODE_GO_API_BASE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| env::var("OPENCODE_GO_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| DEFAULT_OPENCODE_GO_API_BASE.to_string())
+        let base_owned = if let Some(resolved_base) = opencode_go_base_resolved {
+            resolved_base
         } else {
             self.cfg["api_base"].as_str().unwrap_or("").to_string()
         };
@@ -7623,6 +7860,7 @@ impl Agent {
             }
             match req.send_json(&body) {
                 Ok(r) => {
+                    let oc_meta = extract_opencode_resp_meta(&r);
                     let is_sse = r.content_type().to_ascii_lowercase().contains("text/event-stream");
                     if is_sse {
                         let interactive = self.interactive;
@@ -7650,7 +7888,10 @@ impl Agent {
                         };
                         match parsed {
                             Ok((_, true)) => return Err("interrupted by user".into()),
-                            Ok((v, false)) => return Ok((v, streamed)),
+                            Ok((v, false)) => {
+                                self.last_opencode_meta = oc_meta;
+                                return Ok((v, streamed));
+                            }
                             Err(e) => last = e,
                         }
                     } else {
@@ -7661,11 +7902,15 @@ impl Agent {
                                         let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string());
                                         last = format!("model error: {}", truncate(&msg, 600));
                                     } else {
+                                        self.last_opencode_meta = oc_meta;
                                         return Ok((anthropic_to_openai_resp(&v), false));
                                     }
                                 } else {
                                     match validate_model_resp(v) {
-                                        Ok(ok_v) => return Ok((ok_v, false)),
+                                        Ok(ok_v) => {
+                                            self.last_opencode_meta = oc_meta;
+                                            return Ok((ok_v, false));
+                                        }
                                         Err(e) => last = e,
                                     }
                                 }
@@ -7682,8 +7927,9 @@ impl Agent {
                     if code == 401 && !opencode_refreshed_on_401 {
                         if let Some(ref cur_auth) = opencode_go_auth {
                             opencode_refreshed_on_401 = true;
-                            let next_auth = resolve_opencode_go_auth()
+                            let next_auth = resolve_opencode_go_target()
                                 .ok()
+                                .map(|(_, a, _)| a)
                                 .filter(|reloaded| reloaded.token != cur_auth.token)
                                 .or_else(|| refresh_opencode_go_token(cur_auth));
                             if let Some(updated) = next_auth {
@@ -7737,11 +7983,17 @@ impl Agent {
         budget_request_timeout(base, max_min, self.start.elapsed().as_secs_f64())
     }
 
+    #[allow(dead_code)]
     fn record_usage(&mut self, cur_model: &str, u: &Value) -> TurnUsage {
+        self.record_usage_with_allowance(cur_model, u, None)
+    }
+
+    fn record_usage_with_allowance(&mut self, cur_model: &str, u: &Value, header_allowance: Option<f64>) -> TurnUsage {
         let (pi, po) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["completion_tokens"].as_u64().unwrap_or(0));
         let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
         let (cw, _, _) = usage_cache_write_breakdown(u);
-        let (turn_cost, turn_api_cost, turn_basis) = compute_turn_cost_with_basis(&self.cfg, cur_model, u, pi, pc, po);
+        let (turn_cost, turn_api_cost, turn_allowance, turn_basis) =
+            compute_turn_cost_full(&self.cfg, cur_model, u, pi, pc, po, header_allowance);
         self.tok_in += pi;
         self.tok_out += po;
         self.tok_cached += pc;
@@ -7756,6 +8008,7 @@ impl Agent {
         }
         self.cost += turn_cost;
         self.api_cost += turn_api_cost;
+        self.opencode_allowance_usd += turn_allowance;
         if turn_basis != "unknown" || self.cost_basis.is_empty() {
             self.cost_basis = turn_basis.to_string();
         }
@@ -7767,6 +8020,7 @@ impl Agent {
         entry.tok_out += po;
         entry.cost_usd += turn_cost;
         entry.api_cost_usd += turn_api_cost;
+        entry.opencode_allowance_usd += turn_allowance;
         TurnUsage {
             pi,
             pc,
@@ -7774,6 +8028,7 @@ impl Agent {
             po,
             cost: turn_cost,
             api_cost: turn_api_cost,
+            opencode_allowance: turn_allowance,
             basis: turn_basis,
         }
     }
@@ -7783,7 +8038,8 @@ impl Agent {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let (start_turn, start_cost) = (self.turn, self.cost);
+        let start_turn = self.turn;
+        let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let run_start_ms = now_ms() as u64;
         let run_start_wake = if self.ephemeral {
@@ -7809,7 +8065,7 @@ impl Agent {
                 Some("step_turns")
             } else if max_turns > 0 && self.turn.saturating_sub(start_turn) >= max_turns {
                 Some("max_turns")
-            } else if max_cost > 0.0 && self.cost - start_cost >= max_cost {
+            } else if max_cost > 0.0 && run_budget_spend >= max_cost {
                 Some("max_cost_usd")
             } else if max_min > 0.0 && self.start.elapsed().as_secs_f64() / 60.0 >= max_min {
                 Some("max_minutes")
@@ -7903,7 +8159,33 @@ impl Agent {
             let cur_model = self.cfg["model"].as_str().unwrap_or("").to_string();
             let served_model = nonempty_model(&resp["model"]);
             self.model_served = served_model.clone();
-            let tu = self.record_usage(&cur_model, u);
+            let turn_oc_meta = self.last_opencode_meta.take();
+            if let Some(ref oc) = turn_oc_meta {
+                if let Some(ref acct) = oc.account {
+                    self.opencode_account = Some(acct.clone());
+                }
+                if let Some(p5) = oc.pct_5h {
+                    self.opencode_5h_pct = Some(p5);
+                }
+                if let Some(pw) = oc.pct_wk {
+                    self.opencode_wk_pct = Some(pw);
+                }
+                if let Some(bm) = oc.burn_multiplier {
+                    self.opencode_burn_multiplier = Some(bm);
+                }
+            }
+            let header_allowance = turn_oc_meta.as_ref().and_then(|m| m.allowance_usd);
+            let tu = self.record_usage_with_allowance(&cur_model, u, header_allowance);
+            let billing_source = u["opencode"]["billing_source"].as_str().map(str::to_string);
+            let is_go_budget_turn = parse_opencode_go_model(&cur_model).is_some()
+                || billing_source
+                    .as_deref()
+                    .is_some_and(|bs| bs.to_ascii_lowercase().starts_with("go"));
+            run_budget_spend += if is_go_budget_turn && tu.opencode_allowance > 0.0 {
+                tu.opencode_allowance
+            } else {
+                tu.cost
+            };
             let finish = resp["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             let m = &resp["choices"][0]["message"];
             let content = m["content"].as_str().unwrap_or("").to_string();
@@ -7938,15 +8220,31 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.push_msg(am);
-            let billing_source = u["opencode"]["billing_source"].as_str().map(str::to_string);
             let emit_assistant_ev = |ag: &Agent, text: &str| {
                 let mut ev_data = json!({
                     "model": cur_model, "model_served": served_model, "content": text, "calls": calls.len(),
                     "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
                     "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
                 });
+                if tu.opencode_allowance > 0.0 || billing_source.is_some() {
+                    ev_data["opencode_allowance_usd"] = json!(tu.opencode_allowance);
+                }
                 if let Some(ref bs) = billing_source {
                     ev_data["billing_source"] = json!(bs);
+                }
+                if let Some(ref oc) = turn_oc_meta {
+                    if let Some(ref acct) = oc.account {
+                        ev_data["opencode_account"] = json!(acct);
+                    }
+                    if let Some(p5) = oc.pct_5h {
+                        ev_data["opencode_5h_pct"] = json!(p5);
+                    }
+                    if let Some(pw) = oc.pct_wk {
+                        ev_data["opencode_wk_pct"] = json!(pw);
+                    }
+                    if let Some(bm) = oc.burn_multiplier {
+                        ev_data["opencode_burn_multiplier"] = json!(bm);
+                    }
                 }
                 if !turn_effort.is_empty() {
                     ev_data["effort"] = json!(turn_effort);
@@ -8842,6 +9140,7 @@ fn open_agent_with_state(
                     tok_out: v["tok_out"].as_u64().unwrap_or(0),
                     cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
                     api_cost_usd: v["api_cost_usd"].as_f64().unwrap_or_else(|| v["cost_usd"].as_f64().unwrap_or(0.0)),
+                    opencode_allowance_usd: v["opencode_allowance_usd"].as_f64().unwrap_or(0.0),
                 },
             );
         }
@@ -8895,7 +9194,13 @@ fn open_agent_with_state(
         compacted_since_usage: false,
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
         api_cost: prev_meta["api_cost_usd"].as_f64().unwrap_or_else(|| prev_meta["cost_usd"].as_f64().unwrap_or(0.0)),
+        opencode_allowance_usd: prev_meta["opencode_allowance_usd"].as_f64().unwrap_or(0.0),
         cost_basis: prev_meta["cost_basis"].as_str().unwrap_or("").to_string(),
+        opencode_account: prev_meta["opencode_account"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        opencode_5h_pct: prev_meta["opencode_5h_pct"].as_f64().filter(|v| v.is_finite()),
+        opencode_wk_pct: prev_meta["opencode_wk_pct"].as_f64().filter(|v| v.is_finite()),
+        opencode_burn_multiplier: prev_meta["opencode_burn_multiplier"].as_f64().filter(|v| v.is_finite()),
+        last_opencode_meta: None,
         parent,
         task: prev_task,
         goal: init_goal,
@@ -8984,7 +9289,13 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         compacted_since_usage: false,
         cost: 0.0,
         api_cost: 0.0,
+        opencode_allowance_usd: 0.0,
         cost_basis: String::new(),
+        opencode_account: None,
+        opencode_5h_pct: None,
+        opencode_wk_pct: None,
+        opencode_burn_multiplier: None,
+        last_opencode_meta: None,
         parent: None,
         task: String::new(),
         goal: None,
@@ -9245,11 +9556,11 @@ fn detect_providers_with(
     });
 
     // 4. OpenCode Go subscription
-    let opencode_go_auth = resolve_opencode_go_auth_with(get_env, now_ms() as i64);
-    let opencode_go_ready = opencode_go_auth.is_ok();
-    let opencode_go_detail = match &opencode_go_auth {
-        Ok(a) => format!("authenticated via {}", a.source),
-        Err(_) => "run `opencode auth login opencode --method device` or set OPENCODE_API_KEY".into(),
+    let opencode_go_target = resolve_opencode_go_target_with(get_env, now_ms() as i64);
+    let opencode_go_ready = opencode_go_target.is_ok();
+    let opencode_go_detail = match &opencode_go_target {
+        Ok((_, a, _)) => format!("authenticated via {}", a.source),
+        Err(_) => "run `opencode auth login opencode --method device` or set OPENCODE_API_KEY / OPENCODE_ROUTER_URL".into(),
     };
     out.push(DetectedProvider {
         id: "opencode-go".into(),
@@ -10360,8 +10671,19 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             let bytes = agent.disk.len();
             let win = agent.cfg["context_window"].as_u64().unwrap_or(0);
             let basis = if agent.cost_basis.is_empty() { "unknown" } else { agent.cost_basis.as_str() };
+            let allow_extra = if agent.opencode_allowance_usd > 0.0 {
+                format!(" opencode_allowance=${:.4}", agent.opencode_allowance_usd)
+            } else {
+                String::new()
+            };
+            let acct_extra = match (&agent.opencode_account, agent.opencode_5h_pct) {
+                (Some(a), Some(p5)) => format!(" opencode_account={a} opencode_5h_pct={p5:.2}%"),
+                (Some(a), None) => format!(" opencode_account={a}"),
+                (None, Some(p5)) => format!(" opencode_5h_pct={p5:.2}%"),
+                (None, None) => String::new(),
+            };
             println!(
-                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) cache_write={} tok_out={} edits={} cost=${:.4} api_cost=${:.4} basis={} elapsed={}s transcript={}B",
+                "model={} turn={} age={} ctx={}/{} ({:.1}%) tok_in={} cached={} ({:.1}%) cache_write={} tok_out={} edits={} cost=${:.4} api_cost=${:.4}{}{} basis={} elapsed={}s transcript={}B",
                 agent.cfg["model"].as_str().unwrap_or(""),
                 agent.turn,
                 fmt_age(agent.age_s()),
@@ -10376,15 +10698,22 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 agent.edit_count,
                 agent.cost,
                 agent.api_cost,
+                allow_extra,
+                acct_extra,
                 basis,
                 agent.start.elapsed().as_secs(),
                 bytes
             );
             if agent.by_model.len() > 1 {
                 for (m, st) in &agent.by_model {
+                    let m_allow = if st.opencode_allowance_usd > 0.0 {
+                        format!(" opencode_allowance=${:.6}", st.opencode_allowance_usd)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "  model={} turns={} in={} cached={} cache_write={} out={} cost=${:.6} api_cost=${:.6}",
-                        m, st.turns, st.tok_in, st.tok_cached, st.tok_cache_write, st.tok_out, st.cost_usd, st.api_cost_usd
+                        "  model={} turns={} in={} cached={} cache_write={} out={} cost=${:.6} api_cost=${:.6}{}",
+                        m, st.turns, st.tok_in, st.tok_cached, st.tok_cache_write, st.tok_out, st.cost_usd, st.api_cost_usd, m_allow
                     );
                 }
             }
@@ -11462,7 +11791,13 @@ mod tests {
             compacted_since_usage: false,
             cost: 0.0,
             api_cost: 0.0,
+            opencode_allowance_usd: 0.0,
             cost_basis: String::new(),
+            opencode_account: None,
+            opencode_5h_pct: None,
+            opencode_wk_pct: None,
+            opencode_burn_multiplier: None,
+            last_opencode_meta: None,
             parent: None,
             task: String::new(),
             goal: None,
@@ -17183,8 +17518,36 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert_eq!(basis, "provider");
     }
 
+    static OPENCODE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvRestore(Vec<(&'static str, Option<String>)>);
+    impl EnvRestore {
+        fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(pairs.len());
+            for &(k, v) in pairs {
+                prev.push((k, env::var(k).ok()));
+                match v {
+                    Some(val) => env::set_var(k, val),
+                    None => env::remove_var(k),
+                }
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => env::set_var(k, val),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+
     #[test]
     fn opencode_go_end_to_end_request_headers_and_billing() {
+        let _env_guard = OPENCODE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
@@ -17288,12 +17651,12 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let base = format!("http://127.0.0.1:{port}/inference/go/openai/v1");
         let nib_bin = env::current_exe().unwrap();
         let _ = nib_bin; // call Agent directly to avoid spawning subprocess
-        let old_base = env::var("NIB_OPENCODE_GO_API_BASE").ok();
-        let old_key = env::var("OPENCODE_API_KEY").ok();
-        let old_org = env::var("OPENCODE_ORG_ID").ok();
-        env::set_var("NIB_OPENCODE_GO_API_BASE", &base);
-        env::set_var("OPENCODE_API_KEY", "sk_e2e_test_tok");
-        env::set_var("OPENCODE_ORG_ID", "org_e2e_1");
+        let _restore = EnvRestore::set(&[
+            ("NIB_API_BASE", None),
+            ("NIB_OPENCODE_GO_API_BASE", Some(&base)),
+            ("OPENCODE_API_KEY", Some("sk_e2e_test_tok")),
+            ("OPENCODE_ORG_ID", Some("org_e2e_1")),
+        ]);
 
         let mut cfg = defaults();
         cfg["model"] = json!("opencode-go/deepseek-v4.1-flash");
@@ -17303,10 +17666,6 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let dir = td.0.join(".nib/agents/main");
         let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "run echo ocgo-ok"})]);
         let rc = ag.run();
-
-        match old_base { Some(v) => env::set_var("NIB_OPENCODE_GO_API_BASE", v), None => env::remove_var("NIB_OPENCODE_GO_API_BASE") }
-        match old_key { Some(v) => env::set_var("OPENCODE_API_KEY", v), None => env::remove_var("OPENCODE_API_KEY") }
-        match old_org { Some(v) => env::set_var("OPENCODE_ORG_ID", v), None => env::remove_var("OPENCODE_ORG_ID") }
         srv.join().unwrap();
 
         assert_eq!(rc, 0);
@@ -17659,5 +18018,444 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert_eq!(asst_events[2]["turn"], 13);
         assert_eq!(asst_events[2]["effort"], "high");
         assert!(ev_lines.iter().all(|e| e["kind"] != "codex_ws_fallback"));
+    }
+
+    #[test]
+    fn opencode_go_allowance_accounting_1_2x_and_4x() {
+        let cfg = defaults();
+        // 1.2x burn multiplier (e.g. deepseek-v4.1-flash): list $0.05 -> allowance $0.06
+        let u_1_2x = json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "cost": 0,
+            "opencode": {
+                "billing_source": "go-plus",
+                "list_cost": 0.05,
+                "allowance": 0.06
+            }
+        });
+        let (c1, api1, allow1, basis1) =
+            compute_turn_cost_full(&cfg, "opencode-go/deepseek-v4.1-flash", &u_1_2x, 1000, 0, 200, None);
+        assert_eq!(c1, 0.0);
+        assert!((api1 - 0.05).abs() < 1e-12);
+        assert!((allow1 - 0.06).abs() < 1e-12);
+        assert_eq!(basis1, "provider");
+
+        // 4x burn multiplier (e.g. low-limit model): list $0.02 -> allowance $0.08
+        let u_4x = json!({
+            "prompt_tokens": 500,
+            "completion_tokens": 100,
+            "cost": 0,
+            "opencode": {
+                "billing_source": "go-plus",
+                "list_cost": 0.02,
+                "allowance": 0.08
+            }
+        });
+        let (c2, api2, allow2, basis2) =
+            compute_turn_cost_full(&cfg, "opencode-go/kimi-k3", &u_4x, 500, 0, 100, None);
+        assert_eq!(c2, 0.0);
+        assert!((api2 - 0.02).abs() < 1e-12);
+        assert!((allow2 - 0.08).abs() < 1e-12);
+        assert_eq!(basis2, "provider");
+
+        // Header fallback when usage.opencode.allowance is absent
+        let u_hdr_only = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "cost": 0,
+            "opencode": {"billing_source": "go-plus", "list_cost": 0.01}
+        });
+        let (_, _, allow_hdr, _) =
+            compute_turn_cost_full(&cfg, "opencode-go/deepseek-v4.1-flash", &u_hdr_only, 100, 0, 20, Some(0.012));
+        assert!((allow_hdr - 0.012).abs() < 1e-12);
+
+        // Agent accumulation, by_model breakdown, meter string, meta.json persistence, and resume
+        let td = TempDir::new("ocgo-allow-acct");
+        let dir = td.0.join(".nib/agents/allowtest");
+        let mut ag_cfg = defaults();
+        ag_cfg["model"] = json!("opencode-go/deepseek-v4.1-flash");
+        let mut ag = test_agent(dir.clone(), ag_cfg.clone(), vec![json!({"role": "user", "content": "hi"})]);
+        let tu1 = ag.record_usage("opencode-go/deepseek-v4.1-flash", &u_1_2x);
+        assert!((tu1.opencode_allowance - 0.06).abs() < 1e-12);
+        let tu2 = ag.record_usage("opencode-go/kimi-k3", &u_4x);
+        assert!((tu2.opencode_allowance - 0.08).abs() < 1e-12);
+
+        assert!((ag.opencode_allowance_usd - 0.14).abs() < 1e-12);
+        assert!((ag.api_cost - 0.07).abs() < 1e-12);
+        assert_eq!(ag.cost, 0.0);
+        assert_eq!(ag.cost_display(), "go $0.1400 allow ($0.0700 list)");
+        assert!(ag.meter().contains("go $0.1400 allow ($0.0700 list)"), "meter={}", ag.meter());
+        assert!(ag.save("stopped", None));
+
+        let meta: Value = serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert!((meta["opencode_allowance_usd"].as_f64().unwrap() - 0.14).abs() < 1e-12, "meta={meta}");
+        assert!((meta["by_model"]["opencode-go/deepseek-v4.1-flash"]["opencode_allowance_usd"].as_f64().unwrap() - 0.06).abs() < 1e-12);
+        assert!((meta["by_model"]["opencode-go/kimi-k3"]["opencode_allowance_usd"].as_f64().unwrap() - 0.08).abs() < 1e-12);
+
+        // Resume restores opencode_allowance_usd on Agent and by_model
+        let resumed = open_agent(&td.0, dir, false, ag_cfg, None, false, false).unwrap();
+        assert!((resumed.opencode_allowance_usd - 0.14).abs() < 1e-12);
+        assert!((resumed.by_model["opencode-go/kimi-k3"].opencode_allowance_usd - 0.08).abs() < 1e-12);
+        assert!(resumed.meter().contains("go $0.1400 allow ($0.0700 list)"));
+    }
+
+    #[test]
+    fn opencode_go_max_cost_usd_enforces_allowance_burn() {
+        let _env_guard = OPENCODE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+
+        // Each turn burns $0.04 allowance ($0.01 list_cost * 4x, $0 direct cost) and calls bash so the loop keeps running.
+        // With max_cost_usd = 0.05, turn 1 ($0.04 < $0.05) continues, turn 2 ($0.08 >= $0.05) triggers stop before turn 3
+        // even though list_cost total is only $0.02 (< $0.05) and direct cost is $0.00.
+        let srv = thread::spawn(move || {
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut clen = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                let _ = reader.read_exact(&mut body);
+                req_count_srv.fetch_add(1, Ordering::SeqCst);
+
+                let resp = json!({
+                    "model": "kimi-k3",
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": format!("call_allow_{turn}"),
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": "{\"command\":\"echo ok\"}"}
+                            }]
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 200,
+                        "completion_tokens": 40,
+                        "cost": 0,
+                        "opencode": {
+                            "billing_source": "go-plus",
+                            "list_cost": 0.01,
+                            "allowance": 0.04
+                        }
+                    }
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let _restore = EnvRestore::set(&[
+            ("NIB_API_BASE", None),
+            ("NIB_OPENCODE_GO_API_BASE", Some(&base)),
+            ("OPENCODE_API_KEY", Some("sk_allow_budget_test")),
+            ("OPENCODE_ROUTER_URL", None),
+            ("OPENCODE_ROUTER_TOKEN", None),
+        ]);
+
+        let td = TempDir::new("ocgo-max-cost");
+        let dir = td.0.join(".nib/agents/budget");
+        let mut cfg = defaults();
+        cfg["model"] = json!("opencode-go/kimi-k3");
+        cfg["max_cost_usd"] = json!(0.05);
+        cfg["max_turns"] = json!(10);
+        cfg["stream"] = json!(false);
+        let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "loop"})]);
+        let rc = ag.run();
+        srv.join().unwrap();
+
+        assert_eq!(rc, 2, "expected exit code 2 on max_cost_usd stop");
+        assert_eq!(req_count.load(Ordering::SeqCst), 2, "should stop right after turn 2 reaches $0.08 allowance >= $0.05");
+        assert!((ag.opencode_allowance_usd - 0.08).abs() < 1e-12);
+        assert!((ag.api_cost - 0.02).abs() < 1e-12);
+        assert_eq!(ag.cost, 0.0);
+        let meta: Value = serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["status"], "stopped");
+        assert_eq!(meta["reason"], "max_cost_usd");
+        assert!((meta["opencode_allowance_usd"].as_f64().unwrap() - 0.08).abs() < 1e-12);
+        assert!(ag.meter().contains("go $0.0800 allow ($0.0200 list)"), "meter={}", ag.meter());
+    }
+
+    #[test]
+    fn opencode_router_config_resolution_and_precedence() {
+        let td = TempDir::new("oc-router-cfg");
+        let env_dir = td.0.join(".config/agent-env");
+        fs::create_dir_all(&env_dir).unwrap();
+        let env_file = env_dir.join("opencode_router.env");
+        fs::write(
+            &env_file,
+            "# OpenCode router config\nexport OPENCODE_ROUTER_URL=\"http://127.0.0.1:18825/v1\"\nOPENCODE_ROUTER_TOKEN='tok_from_file'\n",
+        )
+        .unwrap();
+        let home_s = td.0.to_string_lossy().into_owned();
+
+        // 1. Auto-loads from ~/.config/agent-env/opencode_router.env when no direct overrides are set
+        let (u1, a1, r1) = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(u1, "http://127.0.0.1:18825/v1");
+        assert_eq!(a1.token, "tok_from_file");
+        assert!(r1);
+
+        // 2. NIB_OPENCODE_GO_API_BASE takes precedence over router
+        let (u2, a2, r2) = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                "NIB_OPENCODE_GO_API_BASE" => Some("http://127.0.0.1:19999/v1".into()),
+                "OPENCODE_API_KEY" => Some("sk_direct_1".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(u2, "http://127.0.0.1:19999/v1");
+        assert_eq!(a2.token, "sk_direct_1");
+        assert!(!r2);
+
+        // 3. OPENCODE_GO_BASE_URL also takes precedence over router
+        let (u3, a3, r3) = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                "OPENCODE_GO_BASE_URL" => Some("http://127.0.0.1:19998/v1".into()),
+                "OPENCODE_API_KEY" => Some("sk_direct_2".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(u3, "http://127.0.0.1:19998/v1");
+        assert_eq!(a3.token, "sk_direct_2");
+        assert!(!r3);
+
+        // 4. Explicit OPENCODE_API_KEY without OPENCODE_ROUTER_URL uses direct Go endpoint
+        let (u4, a4, r4) = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                "OPENCODE_API_KEY" => Some("sk_direct_3".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(u4, DEFAULT_OPENCODE_GO_API_BASE);
+        assert_eq!(a4.token, "sk_direct_3");
+        assert!(!r4);
+
+        // 5. Explicit env OPENCODE_ROUTER_URL overrides OPENCODE_API_KEY and can inherit token from env file
+        let (u5, a5, r5) = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                "OPENCODE_API_KEY" => Some("sk_direct_3".into()),
+                "OPENCODE_ROUTER_URL" => Some("http://127.0.0.1:18826/v1".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(u5, "http://127.0.0.1:18826/v1");
+        assert_eq!(a5.token, "tok_from_file");
+        assert!(r5);
+
+        // 6. NIB_OPENCODE_ROUTER=0 disables router fallback
+        let err_disabled = resolve_opencode_go_target_with(
+            &|k| match k {
+                "HOME" => Some(home_s.clone()),
+                "NIB_OPENCODE_ROUTER" => Some("0".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        );
+        assert!(err_disabled.is_err());
+
+        // 7. Missing OPENCODE_ROUTER_TOKEN surfaces clear error
+        let err_notok = resolve_opencode_go_target_with(
+            &|k| match k {
+                "OPENCODE_ROUTER_URL" => Some("http://127.0.0.1:18827/v1".into()),
+                _ => None,
+            },
+            1_700_000_000_000,
+        );
+        assert!(err_notok.unwrap_err().contains("OPENCODE_ROUTER_TOKEN"));
+    }
+
+    #[test]
+    fn opencode_router_headers_telemetry_and_routing_e2e() {
+        let _env_guard = OPENCODE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cap_srv = captured.clone();
+
+        let srv = thread::spawn(move || {
+            // Turn 1: non-streaming JSON with X-OpenCode-* headers + bash tool call
+            // Turn 2: streaming SSE with updated X-OpenCode-* headers + final answer
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut clen = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0u8; clen];
+                reader.read_exact(&mut body).unwrap();
+                cap_srv.lock().unwrap().push((head, String::from_utf8_lossy(&body).into_owned()));
+
+                if turn == 0 {
+                    let resp = json!({
+                        "model": "deepseek-v4.1-flash",
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_rt_1",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": "{\"command\":\"echo router-ok\"}"}
+                                }]
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 50,
+                            "cost": 0,
+                            "opencode": {
+                                "billing_source": "go-plus",
+                                "list_cost": 0.001,
+                                "allowance": 0.0012
+                            }
+                        }
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-OpenCode-Account: acct-alpha\r\nX-OpenCode-5h-Pct: 12.50\r\nX-OpenCode-Wk-Pct: 44.20\r\nX-OpenCode-Burn-Multiplier: 1.2\r\nX-OpenCode-Allowance-Usd: 0.0012\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    let sse = concat!(
+                        "data: {\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"delta\":{\"content\":\"ROUTER_DONE\"}}]}\n\n",
+                        "data: {\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":20,\"cost\":0,\"opencode\":{\"billing_source\":\"go-plus\",\"list_cost\":0.002,\"allowance\":0.0024}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-OpenCode-Account: acct-beta\r\nX-OpenCode-5h-Pct: 15.75\r\nX-OpenCode-Wk-Pct: 45.00\r\nX-OpenCode-Burn-Multiplier: 1.2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let td = TempDir::new("oc-router-e2e");
+        let router_env = td.0.join("opencode_router.env");
+        fs::write(
+            &router_env,
+            format!(
+                "OPENCODE_ROUTER_URL=http://127.0.0.1:{port}/v1\nOPENCODE_ROUTER_TOKEN=router_secret_tok\n"
+            ),
+        )
+        .unwrap();
+        let router_env_s = router_env.to_string_lossy().into_owned();
+        let _restore = EnvRestore::set(&[
+            ("NIB_API_BASE", None),
+            ("NIB_OPENCODE_GO_API_BASE", None),
+            ("OPENCODE_GO_BASE_URL", None),
+            ("OPENCODE_API_KEY", None),
+            ("OPENCODE_ROUTER_URL", None),
+            ("OPENCODE_ROUTER_TOKEN", None),
+            ("NIB_OPENCODE_ROUTER", None),
+            ("NIB_OPENCODE_ROUTER_ENV", Some(&router_env_s)),
+        ]);
+
+        let dir = td.0.join(".nib/agents/routertest");
+        let mut cfg = defaults();
+        cfg["model"] = json!("opencode-go/deepseek-v4.1-flash");
+        cfg["stream"] = json!(true);
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "check router"})]);
+        let rc = ag.run();
+        srv.join().unwrap();
+
+        assert_eq!(rc, 0);
+        assert_eq!(ag.msgs.last().unwrap()["content"], "ROUTER_DONE");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let h0_low = reqs[0].0.to_ascii_lowercase();
+        assert!(reqs[0].0.starts_with("POST /v1/chat/completions "));
+        assert!(h0_low.contains("authorization: bearer router_secret_tok"), "headers={}", reqs[0].0);
+        assert!(h0_low.contains("x-opencode-session: ses_"), "headers={}", reqs[0].0);
+        let b0: Value = serde_json::from_str(&reqs[0].1).unwrap();
+        assert_eq!(b0["model"], "deepseek-v4.1-flash");
+
+        assert!((ag.opencode_allowance_usd - 0.0036).abs() < 1e-12);
+        assert!((ag.api_cost - 0.003).abs() < 1e-12);
+        assert_eq!(ag.opencode_account.as_deref(), Some("acct-beta"));
+        assert_eq!(ag.opencode_5h_pct, Some(15.75));
+        assert_eq!(ag.opencode_wk_pct, Some(45.0));
+        assert_eq!(ag.opencode_burn_multiplier, Some(1.2));
+
+        let meta: Value = serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["opencode_account"], "acct-beta");
+        assert_eq!(meta["opencode_5h_pct"], 15.75);
+        assert_eq!(meta["opencode_wk_pct"], 45.0);
+        assert_eq!(meta["opencode_burn_multiplier"], 1.2);
+        assert!((meta["opencode_allowance_usd"].as_f64().unwrap() - 0.0036).abs() < 1e-12);
+
+        let ev_lines: Vec<Value> = fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let asst_events: Vec<&Value> = ev_lines.iter().filter(|e| e["kind"] == "assistant").collect();
+        assert_eq!(asst_events.len(), 2, "events={asst_events:?}");
+        assert_eq!(asst_events[0]["opencode_account"], "acct-alpha");
+        assert_eq!(asst_events[0]["opencode_5h_pct"], 12.5);
+        assert!((asst_events[0]["opencode_allowance_usd"].as_f64().unwrap() - 0.0012).abs() < 1e-12);
+        assert_eq!(asst_events[1]["opencode_account"], "acct-beta");
+        assert_eq!(asst_events[1]["opencode_5h_pct"], 15.75);
+        assert!((asst_events[1]["opencode_allowance_usd"].as_f64().unwrap() - 0.0024).abs() < 1e-12);
+
+        // Resume restores opencode_account and opencode_5h_pct from meta.json
+        let resumed = open_agent(&td.0, dir, false, cfg, None, false, false).unwrap();
+        assert_eq!(resumed.opencode_account.as_deref(), Some("acct-beta"));
+        assert_eq!(resumed.opencode_5h_pct, Some(15.75));
+        assert!((resumed.opencode_allowance_usd - 0.0036).abs() < 1e-12);
     }
 }
