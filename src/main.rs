@@ -227,7 +227,10 @@ Your context is the file {transcript}, one message per line. nib reads it again 
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
-When the task is done, reply without calling a tool. That reply ends the run, so say what was produced and where.";
+Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. Whenever you stop, you MUST decide when to wake up next and end your final reply with a single visible line so the user can see it in chat:
+- `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
+- `next wake: none (reason: <short reason>)` if you intentionally decide not to schedule a follow-up wake (e.g. task complete or waiting on human input).
+Say what was produced and where before that final line.";
 
 const NO_TOOLS_PROMPT: &str = "You are a helpful assistant. Reply directly in clear plain text. Do not call tools.";
 
@@ -1139,11 +1142,81 @@ fn parse_duration_ms(raw: &str) -> Result<u64, String> {
     Ok(total_ms)
 }
 
-/// Parse an implicit wake footer on the final non-empty line of an assistant message:
-/// `^next wake:\s*<ISO-8601>(?:\s*\(reason:\s*(.+?)\))?$` (case-insensitive on `next wake:` / `reason:`).
-fn parse_wake_footer(content: &str) -> Option<(u64, Option<String>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WakeDecision {
+    At {
+        wake_at_ms: u64,
+        reason: Option<String>,
+        was_relative: bool,
+    },
+    None {
+        reason: Option<String>,
+    },
+}
+
+fn unwrap_footer_formatting(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    loop {
+        let prev = s;
+        if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
+            s = s[1..s.len() - 1].trim();
+        } else if s.len() >= 4 && s.starts_with("**") && s.ends_with("**") {
+            s = s[2..s.len() - 2].trim();
+        } else if s.len() >= 4 && s.starts_with("__") && s.ends_with("__") {
+            s = s[2..s.len() - 2].trim();
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn split_footer_reason(after_colon: &str) -> Option<(&str, Option<String>)> {
+    let s = after_colon.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.ends_with(')') {
+        if let Some(open_idx) = s.find('(') {
+            let inner = s[open_idx + 1..s.len() - 1].trim();
+            if let Some(colon) = inner.find(':') {
+                let key = inner[..colon].trim();
+                if key.eq_ignore_ascii_case("reason") {
+                    let reason = inner[colon + 1..].trim();
+                    if reason.is_empty() {
+                        return None;
+                    }
+                    let spec = s[..open_idx].trim();
+                    if spec.is_empty() {
+                        return None;
+                    }
+                    return Some((spec, Some(reason.to_string())));
+                }
+            }
+            return None;
+        }
+    }
+    if s.contains('(') || s.contains(')') {
+        return None;
+    }
+    Some((s, None))
+}
+
+/// Parse an explicit stop-time wake decision on the final non-empty line of an assistant message:
+/// - `next wake: <ISO-8601> (reason: <text>)`
+/// - `next wake: in <dur> (reason: <text>)` or `next wake: +<dur> (reason: <text>)`
+/// - `next wake: none (reason: <text>)` (also accepts `off`, `never`, `no`, `stop`)
+fn parse_wake_decision_at(content: &str, now: u64) -> Option<WakeDecision> {
     let last = content.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
-    let mut parts = last.splitn(2, ':');
+    let unwrapped = unwrap_footer_formatting(last);
+    let mut parts = unwrapped.splitn(2, ':');
     let head = parts.next()?.trim();
     let after_colon = parts.next()?.trim();
     let head_words: Vec<&str> = head.split_whitespace().collect();
@@ -1153,32 +1226,84 @@ fn parse_wake_footer(content: &str) -> Option<(u64, Option<String>)> {
     {
         return None;
     }
-    if after_colon.is_empty() {
+    let (spec_raw, reason) = split_footer_reason(after_colon)?;
+    let spec = spec_raw.trim();
+    if spec.is_empty() || looks_like_cron_expr(spec) {
         return None;
     }
-    let split_idx = after_colon
-        .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(after_colon.len());
-    let ts_raw = &after_colon[..split_idx];
-    let tail = after_colon[split_idx..].trim();
-    let wake_at_ms = parse_iso8601_utc_ms(ts_raw).ok()?;
-    if tail.is_empty() {
-        return Some((wake_at_ms, None));
+    let lower = spec.to_ascii_lowercase();
+    if matches!(lower.as_str(), "none" | "off" | "never" | "no" | "stop") {
+        return Some(WakeDecision::None { reason });
     }
-    if !tail.starts_with('(') || !tail.ends_with(')') {
-        return None;
+    if let Ok(wake_at_ms) = parse_iso8601_utc_ms(spec) {
+        return Some(WakeDecision::At {
+            wake_at_ms,
+            reason,
+            was_relative: false,
+        });
     }
-    let inner = tail[1..tail.len() - 1].trim();
-    let colon = inner.find(':')?;
-    let key = inner[..colon].trim();
-    if !key.eq_ignore_ascii_case("reason") {
-        return None;
+    let rel_raw = if let Some(rest) = lower.strip_prefix("in ") {
+        rest.trim()
+    } else if let Some(rest) = lower.strip_prefix('+') {
+        rest.trim()
+    } else {
+        lower.as_str()
+    };
+    let compact_rel: String = rel_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(dur_ms) = parse_duration_ms(&compact_rel) {
+        if dur_ms >= 1_000 {
+            return Some(WakeDecision::At {
+                wake_at_ms: now.saturating_add(dur_ms),
+                reason,
+                was_relative: true,
+            });
+        }
     }
-    let reason = inner[colon + 1..].trim();
-    if reason.is_empty() {
-        return None;
+    None
+}
+
+/// Strip the final non-empty line if it parses as a wake decision footer; return remaining body.
+fn strip_trailing_wake_footer(content: &str, now: u64) -> String {
+    if parse_wake_decision_at(content, now).is_none() {
+        return content.to_string();
     }
-    Some((wake_at_ms, Some(reason.to_string())))
+    let mut lines: Vec<&str> = content.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if !lines.is_empty() {
+        lines.pop();
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn replace_trailing_wake_footer(content: &str, new_footer: &str, now: u64) -> String {
+    let body = strip_trailing_wake_footer(content, now);
+    if body.trim().is_empty() {
+        new_footer.to_string()
+    } else {
+        format!("{}\n\n{}", body.trim_end(), new_footer)
+    }
+}
+
+fn format_wake_none_line(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("next wake: none (reason: {r})"),
+        None => "next wake: none".to_string(),
+    }
+}
+
+/// Parse an implicit wake footer on the final non-empty line of an assistant message:
+/// `^next wake:\s*<ISO-8601|in <dur>>(?:\s*\(reason:\s*(.+?)\))?$` (case-insensitive).
+#[cfg(test)]
+fn parse_wake_footer(content: &str) -> Option<(u64, Option<String>)> {
+    match parse_wake_decision_at(content, now_ms() as u64)? {
+        WakeDecision::At { wake_at_ms, reason, .. } => Some((wake_at_ms, reason)),
+        WakeDecision::None { .. } => None,
+    }
 }
 
 const NO_CRON_MSG: &str = "nib intentionally disables repeatable crons; use a one-shot self-wake (`nib wake --at <ISO-8601>` or `--in <dur>`) or let another agent/user ping the agent (`nib -n <name> \"msg\"`)";
@@ -1762,6 +1887,13 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "no_tools": false,
         "context_window": 200000,
         "context_warn_pct": 80,
+        "require_wake_decision": get_env("NIB_REQUIRE_WAKE_DECISION")
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" | "off" => Some(false),
+                "1" | "true" | "yes" | "on" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(true),
         "max_output_tokens": 16384,
         "max_turns": 200,
         "max_cost_usd": 0.0,
@@ -1777,7 +1909,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
 
 #[cfg(test)]
 fn defaults() -> Value {
-    defaults_with(&|k| env::var(k).ok())
+    let mut c = defaults_with(&|k| env::var(k).ok());
+    c["require_wake_decision"] = json!(false);
+    c
 }
 
 fn merge_config(base: &mut Value, over: &Value, defs: &Value) {
@@ -2001,6 +2135,13 @@ fn load_config_env_in(
     let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
     if !mc.is_null() {
         c["model_cmd"] = mc;
+    }
+    if let Some(raw) = get_env("NIB_REQUIRE_WAKE_DECISION") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => c["require_wake_decision"] = json!(false),
+            "1" | "true" | "yes" | "on" => c["require_wake_decision"] = json!(true),
+            _ => {}
+        }
     }
     for (k, v) in overrides {
         if k == "context_window" {
@@ -4647,6 +4788,8 @@ struct Agent {
     empties: u64,
     schema_nudges: u64,
     unrun_cmd_nudges: u64,
+    wake_decision_nudges: u64,
+    last_pre_wake_nudge_content: String,
     ctx: u64,
     compacted_since_usage: bool,
     cost: f64,
@@ -7225,6 +7368,12 @@ impl Agent {
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
         let (start_turn, start_cost) = (self.turn, self.cost);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
+        let run_start_ms = now_ms() as u64;
+        let run_start_wake = if self.ephemeral {
+            None
+        } else {
+            read_wake_state(&self.dir)
+        };
         let run_start_events_len = if self.ephemeral {
             0
         } else {
@@ -7357,12 +7506,18 @@ impl Agent {
             }
             let am_saved = am.clone();
             self.push_msg(am);
-            self.event("assistant", json!({
-                "model": cur_model, "model_served": served_model, "content": content, "calls": calls.len(),
-                "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
-                "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
-            }));
+            let emit_assistant_ev = |ag: &Agent, text: &str| {
+                ag.event("assistant", json!({
+                    "model": cur_model, "model_served": served_model, "content": text, "calls": calls.len(),
+                    "in": tu.pi, "cached": tu.pc, "cache_write": tu.cw, "out": tu.po,
+                    "cost_usd": tu.cost, "api_cost_usd": tu.api_cost, "cost_basis": tu.basis
+                }));
+            };
+            if !calls.is_empty() {
+                emit_assistant_ev(self, &content);
+            }
             if calls.is_empty() && textual {
+                emit_assistant_ev(self, &content);
                 self.push_msg(json!({"role": "user", "content":
                     "Your last reply wrote a tool call as text, so nothing ran. Call the bash tool, or reply in plain text if the task is done."}));
                 continue;
@@ -7371,6 +7526,7 @@ impl Agent {
             // out of budget mid-thought (common for reasoning models whose hidden reasoning fills
             // the whole budget, leaving no content or tool call). Keep going instead of ending.
             if calls.is_empty() && finish == "length" {
+                emit_assistant_ev(self, &content);
                 self.event("truncated", json!({"finish_reason": finish}));
                 self.push_msg(json!({"role": "user", "content":
                     "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the task is done."}));
@@ -7378,6 +7534,7 @@ impl Agent {
             }
             // An empty reply (no text, no tool call) is a provider hiccup, not an answer.
             if calls.is_empty() && content.trim().is_empty() && self.empties < 6 {
+                emit_assistant_ev(self, &content);
                 self.empties += 1;
                 self.event("empty_reply", json!({"n": self.empties}));
                 self.pop_msg();
@@ -7390,6 +7547,7 @@ impl Agent {
             }
             self.empties = 0;
             if !no_tools && calls.is_empty() && finish == "unstructured" && self.schema_nudges < 2 {
+                emit_assistant_ev(self, &content);
                 self.schema_nudges += 1;
                 self.event("unstructured_reply", json!({"n": self.schema_nudges}));
                 self.push_msg(json!({"role": "user", "content":
@@ -7397,6 +7555,7 @@ impl Agent {
                 continue;
             }
             if !no_tools && calls.is_empty() && looks_like_unrun_command(&content) && self.unrun_cmd_nudges < 1 {
+                emit_assistant_ev(self, &content);
                 self.unrun_cmd_nudges += 1;
                 self.event("unrun_command", json!({"n": self.unrun_cmd_nudges}));
                 self.push_msg(json!({"role": "user", "content":
@@ -7404,35 +7563,259 @@ impl Agent {
                 continue;
             }
             if calls.is_empty() {
-                if !self.ephemeral && !wake_touched_explicitly_since(&self.dir, run_start_events_len) {
-                    if let Some((wake_at_ms, wake_reason)) = parse_wake_footer(&content) {
-                        if wake_at_ms > now_ms() as u64 {
-                            let _ = set_wake_state_in(
-                                &self.root,
-                                &self.state_dir,
-                                &self.name,
-                                wake_at_ms,
-                                wake_reason.as_deref(),
-                                true,
-                                "footer",
+                let now_u64 = now_ms() as u64;
+                let require_wake = !no_tools
+                    && !self.ephemeral
+                    && self.cfg["require_wake_decision"].as_bool() != Some(false);
+                let wake_changed_on_disk = if self.ephemeral {
+                    false
+                } else {
+                    let cur_wake = read_wake_state(&self.dir);
+                    match (&run_start_wake, &cur_wake) {
+                        (None, Some(w)) => w.wake_at_ms > now_u64,
+                        (Some(_), None) => true,
+                        (Some(before), Some(after)) => {
+                            after.wake_at_ms > now_u64
+                                && (before.token != after.token
+                                    || before.set_at_ms != after.set_at_ms
+                                    || before.wake_at_ms != after.wake_at_ms
+                                    || after.set_at_ms >= run_start_ms)
+                        }
+                        (None, None) => false,
+                    }
+                };
+                let explicit_wake = !self.ephemeral
+                    && (wake_touched_explicitly_since(&self.dir, run_start_events_len) || wake_changed_on_disk);
+                let parsed_decision = if self.ephemeral {
+                    None
+                } else {
+                    parse_wake_decision_at(&content, now_u64)
+                };
+
+                // Enforce explicit stop-time wake decision unless already satisfied or explicitly disabled.
+                if require_wake && !explicit_wake {
+                    let needs_nudge = match &parsed_decision {
+                        None => Some("missing"),
+                        Some(WakeDecision::At { wake_at_ms, .. }) if *wake_at_ms <= now_u64 => Some("past"),
+                        _ => None,
+                    };
+                    if let Some(why) = needs_nudge {
+                        if self.wake_decision_nudges < 2 {
+                            emit_assistant_ev(self, &content);
+                            self.wake_decision_nudges += 1;
+                            let body_only = strip_trailing_wake_footer(&content, now_u64);
+                            if !body_only.trim().is_empty() {
+                                self.last_pre_wake_nudge_content = body_only;
+                            }
+                            if streamed {
+                                if self.acp_sink.is_some() {
+                                    self.emit_acp(json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "\n\n"}
+                                    }));
+                                } else if self.interactive {
+                                    println!();
+                                }
+                            }
+                            let now_iso = format_iso_utc(now_u64, false);
+                            self.event(
+                                "wake_decision_required",
+                                json!({"n": self.wake_decision_nudges, "reason": why}),
                             );
+                            let lead = if why == "past" {
+                                format!(
+                                    "[nib] Stop blocked: your `next wake:` timestamp is in the past (current UTC: {now_iso})."
+                                )
+                            } else {
+                                format!(
+                                    "[nib] Stop blocked: before ending your turn, decide whether to keep working now or when to wake up next (current UTC: {now_iso})."
+                                )
+                            };
+                            self.push_msg(json!({
+                                "role": "user",
+                                "content": format!(
+                                    "{lead}\n- If you can still make concrete progress toward your goal right now, do not stop yet — run your next bash tool call.\n- If you should pause and check back later, end your reply with a visible final line:\n  next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)\n  (or run `nib wake --in <dur> --reason \"...\"`).\n- If you intentionally decide not to wake up again (task complete or waiting on human input), end your reply with a visible final line:\n  next wake: none (reason: <short reason>)\nKeep your concise final update above that final line."
+                                )
+                            }));
+                            continue;
                         }
                     }
                 }
-                self.event("stop", json!({"reason": "done"}));
+
+                let mut final_content = content.clone();
+                let mut content_enriched = false;
+                let mut appended_footer: Option<String> = None;
+
+                // If a post-nudge reply contained ONLY a bare wake footer, restore the substantive update above it.
+                if parsed_decision.is_some()
+                    && !self.last_pre_wake_nudge_content.is_empty()
+                    && strip_trailing_wake_footer(&final_content, now_u64).trim().is_empty()
+                {
+                    final_content = format!(
+                        "{}\n\n{}",
+                        self.last_pre_wake_nudge_content.trim_end(),
+                        final_content.trim()
+                    );
+                    content_enriched = true;
+                }
+
+                if !self.ephemeral {
+                    match &parsed_decision {
+                        Some(WakeDecision::At {
+                            wake_at_ms,
+                            reason,
+                            was_relative,
+                        }) => {
+                            if *wake_at_ms > now_u64 {
+                                if !explicit_wake {
+                                    let _ = set_wake_state_in(
+                                        &self.root,
+                                        &self.state_dir,
+                                        &self.name,
+                                        *wake_at_ms,
+                                        reason.as_deref(),
+                                        true,
+                                        "footer",
+                                    );
+                                }
+                                let include_secs = wake_at_ms.saturating_sub(now_u64) < 120_000;
+                                let wake_iso = format_iso_utc(*wake_at_ms, include_secs);
+                                if *was_relative {
+                                    let canonical = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                        Some(r) => format!("next wake: {wake_iso} (reason: {r})"),
+                                        None => format!("next wake: {wake_iso}"),
+                                    };
+                                    final_content = replace_trailing_wake_footer(&final_content, &canonical, now_u64);
+                                    content_enriched = true;
+                                }
+                                self.event(
+                                    "wake_decision",
+                                    json!({
+                                        "decision": "at",
+                                        "wake_at": wake_iso,
+                                        "wake_at_ms": wake_at_ms,
+                                        "reason": reason,
+                                        "source": if explicit_wake { "explicit" } else { "footer" },
+                                    }),
+                                );
+                            }
+                        }
+                        Some(WakeDecision::None { reason }) => {
+                            if !explicit_wake {
+                                let _ = clear_wake_state_in(
+                                    &self.root,
+                                    &self.state_dir,
+                                    &self.name,
+                                    "footer_none",
+                                );
+                            }
+                            self.event(
+                                "wake_decision",
+                                json!({
+                                    "decision": "none",
+                                    "reason": reason,
+                                    "source": if explicit_wake { "explicit" } else { "footer" },
+                                }),
+                            );
+                        }
+                        None => {
+                            if explicit_wake {
+                                if let Some(w) = read_wake_state(&self.dir) {
+                                    if w.wake_at_ms > now_u64 {
+                                        let footer = format_wake_line(&w, now_u64);
+                                        if final_content.trim().is_empty() {
+                                            final_content = footer.clone();
+                                        } else {
+                                            final_content = format!("{}\n\n{footer}", final_content.trim_end());
+                                        }
+                                        appended_footer = Some(footer);
+                                        content_enriched = true;
+                                        self.event(
+                                            "wake_decision",
+                                            json!({
+                                                "decision": "at",
+                                                "wake_at": w.wake_at,
+                                                "wake_at_ms": w.wake_at_ms,
+                                                "reason": w.reason,
+                                                "source": "explicit",
+                                            }),
+                                        );
+                                    }
+                                } else {
+                                    let footer = format_wake_none_line(Some("wake cleared"));
+                                    if final_content.trim().is_empty() {
+                                        final_content = footer.clone();
+                                    } else {
+                                        final_content = format!("{}\n\n{footer}", final_content.trim_end());
+                                    }
+                                    appended_footer = Some(footer);
+                                    content_enriched = true;
+                                    self.event(
+                                        "wake_decision",
+                                        json!({
+                                            "decision": "none",
+                                            "reason": "wake cleared",
+                                            "source": "explicit",
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if content_enriched {
+                    if let Some(last_msg) = self.msgs.last_mut() {
+                        if last_msg["role"].as_str() == Some("assistant") {
+                            last_msg["content"] = json!(final_content);
+                        }
+                    }
+                    if let Some(last_pend) = self.pending.last_mut() {
+                        if last_pend["role"].as_str() == Some("assistant") {
+                            last_pend["content"] = json!(final_content);
+                        }
+                    }
+                }
+
+                emit_assistant_ev(self, &final_content);
+                let mut stop_ev = json!({"reason": "done"});
+                if content_enriched {
+                    stop_ev["final_content"] = json!(final_content);
+                }
+                self.event("stop", stop_ev);
                 if self.acp_sink.is_some() {
-                    if !streamed && !content.trim().is_empty() {
+                    if !streamed {
+                        if !final_content.trim().is_empty() {
+                            self.emit_acp(json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": final_content}
+                            }));
+                        }
+                    } else if let Some(footer) = appended_footer {
+                        let chunk = if content.trim().is_empty() {
+                            footer
+                        } else {
+                            format!("\n\n{footer}")
+                        };
                         self.emit_acp(json!({
                             "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": content}
+                            "content": {"type": "text", "text": chunk}
                         }));
                     }
                 } else if self.interactive {
-                    if !streamed && !content.trim().is_empty() {
-                        println!("{content}");
+                    if !streamed && !final_content.trim().is_empty() {
+                        println!("{final_content}");
+                    } else if streamed {
+                        if let Some(footer) = appended_footer {
+                            if content.trim().is_empty() {
+                                println!("{footer}");
+                            } else {
+                                println!("\n\n{footer}");
+                            }
+                        }
                     }
                 } else {
-                    println!("{content}");
+                    println!("{final_content}");
                     eprintln!("nib: done {}", self.meter());
                 }
                 self.save("stopped", None);
@@ -7440,6 +7823,8 @@ impl Agent {
             }
             self.schema_nudges = 0;
             self.unrun_cmd_nudges = 0;
+            self.wake_decision_nudges = 0;
+            self.last_pre_wake_nudge_content.clear();
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
@@ -8063,6 +8448,8 @@ fn open_agent_with_state(
         empties: 0,
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
+        wake_decision_nudges: 0,
+        last_pre_wake_nudge_content: String::new(),
         ctx: prev_meta["ctx"].as_u64().unwrap_or(0),
         compacted_since_usage: false,
         cost: prev_meta["cost_usd"].as_f64().unwrap_or(0.0),
@@ -8149,6 +8536,8 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         empties: 0,
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
+        wake_decision_nudges: 0,
+        last_pre_wake_nudge_content: String::new(),
         ctx: 0,
         compacted_since_usage: false,
         cost: 0.0,
@@ -10555,7 +10944,8 @@ mod tests {
     }
 
     /// An agent that holds `msgs` as if it had read them from disk.
-    fn test_agent(dir: PathBuf, cfg: Value, msgs: Vec<Value>) -> Agent {
+    fn test_agent(dir: PathBuf, mut cfg: Value, msgs: Vec<Value>) -> Agent {
+        cfg["require_wake_decision"] = json!(false);
         fs::create_dir_all(&dir).unwrap();
         let disk = transcript_to_jsonl(&msgs);
         if !disk.is_empty() {
@@ -10598,6 +10988,8 @@ mod tests {
             empties: 0,
         schema_nudges: 0,
         unrun_cmd_nudges: 0,
+        wake_decision_nudges: 0,
+        last_pre_wake_nudge_content: String::new(),
             ctx: 0,
             compacted_since_usage: false,
             cost: 0.0,
@@ -12156,7 +12548,8 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             serde_json::to_string_pretty(&json!({
                 "model": "gpt-6.2-astra",
                 "api_base": base,
-                "api_format": "openai"
+                "api_format": "openai",
+                "require_wake_decision": false
             }))
             .unwrap(),
         )
@@ -15496,7 +15889,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         fs::create_dir_all(root.join(".nib")).unwrap();
         fs::write(
             root.join(".nib/config.json"),
-            json!({"api_base": base, "api_key": "k", "model": "mock-m", "api_format": "openai"}).to_string(),
+            json!({"api_base": base, "api_key": "k", "model": "mock-m", "api_format": "openai", "require_wake_decision": false}).to_string(),
         )
         .unwrap();
 
@@ -15979,6 +16372,208 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let meta = read_meta(&dir);
         assert_eq!(meta["context_warning"], false);
         assert_eq!(meta["ctx_pct"], 20.0);
+    }
+
+    #[test]
+    fn test_wake_decision_parser_and_defaults() {
+        let now = 1_800_000_000_000u64;
+        assert_eq!(defaults_with(&|_| None)["require_wake_decision"], json!(true));
+        assert_eq!(
+            defaults_with(&|k| (k == "NIB_REQUIRE_WAKE_DECISION").then(|| "0".into()))["require_wake_decision"],
+            json!(false)
+        );
+        assert_eq!(
+            defaults_with(&|k| (k == "NIB_REQUIRE_WAKE_DECISION").then(|| "true".into()))["require_wake_decision"],
+            json!(true)
+        );
+
+        let d_rel = parse_wake_decision_at("Shipped build.\n\nnext wake: in 30m (reason: verify deploy)", now)
+            .expect("relative wake");
+        assert_eq!(
+            d_rel,
+            WakeDecision::At {
+                wake_at_ms: now + 1_800_000,
+                reason: Some("verify deploy".into()),
+                was_relative: true,
+            }
+        );
+
+        let d_plus = parse_wake_decision_at("Queued.\n`next wake: +45s (reason: poll status)`", now)
+            .expect("backtick +45s wake");
+        assert_eq!(
+            d_plus,
+            WakeDecision::At {
+                wake_at_ms: now + 45_000,
+                reason: Some("poll status".into()),
+                was_relative: true,
+            }
+        );
+
+        let d_none = parse_wake_decision_at("Done!\n\n**next wake: none (reason: task complete)**", now)
+            .expect("explicit none");
+        assert_eq!(
+            d_none,
+            WakeDecision::None {
+                reason: Some("task complete".into()),
+            }
+        );
+        assert_eq!(
+            parse_wake_decision_at("All set.\nnext wake: off", now),
+            Some(WakeDecision::None { reason: None })
+        );
+
+        assert!(parse_wake_decision_at("Loop.\nnext wake: */5 * * * * (reason: poll)", now).is_none());
+        assert!(parse_wake_decision_at("Loop.\nnext wake: @hourly (reason: poll)", now).is_none());
+    }
+
+    #[test]
+    fn test_stop_requires_wake_decision_nudge_and_recovery() {
+        let tmp = TempDir::new("wake-req");
+        let root = &tmp.0;
+        let state_dir = root.join(".nib");
+        let reg = state_dir.join("agents.jsonl");
+
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            // Case 1 turn 1 (missing decision)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Finished step 1 of migration."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+            // Case 1 turn 2 (bare footer only after nudge)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "next wake: in 15m (reason: verify step 2)"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 12}
+            })),
+            // Case 2 turn 1 (past timestamp)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "All done.\nnext wake: 2020-01-01T00:00Z (reason: old)"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+            // Case 2 turn 2 (explicit none)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "All done.\n\nnext wake: none (reason: awaiting user)"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 12}
+            })),
+            // Case 3 turn 1 (premature stop)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Maybe done?"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+            // Case 3 turn 2 (resumes working with bash!)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo kept-working\"}"}}]}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 12}
+            })),
+            // Case 3 turn 3 (finishes with explicit none)
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Verified kept-working.\n\nnext wake: none (reason: fully verified)"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 14, "completion_tokens": 14}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_key"] = json!("k");
+        cfg["model"] = json!("mock-m");
+        cfg["api_format"] = json!("openai");
+
+        // Case 1: missing decision -> nudged -> bare relative footer -> preserves body + normalizes UTC + arms wake
+        let dir1 = agents_dir(root).join("req1");
+        fs::create_dir_all(dir1.join("out")).unwrap();
+        let mut ag1 = test_agent(dir1.clone(), cfg.clone(), vec![json!({"role": "user", "content": "migrate"})]);
+        ag1.cfg["require_wake_decision"] = json!(true);
+        ag1.name = "req1".into();
+        ag1.root = root.to_path_buf();
+        ag1.state_dir = state_dir.clone();
+        ag1.registry = reg.clone();
+        assert_eq!(ag1.run(), 0);
+        let w1 = read_wake_state(&dir1).expect("relative wake armed");
+        assert_eq!(w1.reason.as_deref(), Some("verify step 2"));
+        let last1 = ag1.msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(last1.contains("Finished step 1 of migration."), "pre-nudge body must be preserved: {last1}");
+        let expected_ts1 = format_iso_utc(w1.wake_at_ms, false);
+        assert!(last1.contains(&format!("next wake: {expected_ts1} (reason: verify step 2)")), "canonical UTC footer expected: {last1}");
+        let ev1 = fs::read_to_string(dir1.join("events.jsonl")).unwrap();
+        assert!(ev1.contains("Finished step 1 of migration.") && ev1.contains(&expected_ts1), "assistant/stop events must carry enriched final_content");
+
+        // Case 2: past timestamp -> nudged -> explicit none clears prior wake
+        let dir2 = agents_dir(root).join("req2");
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let _ = set_wake_state_in(root, &state_dir, "req2", (now_ms() as u64) + 600_000, Some("old"), false, "cli").unwrap();
+        let mut ag2 = test_agent(dir2.clone(), cfg.clone(), vec![json!({"role": "user", "content": "finish"})]);
+        ag2.cfg["require_wake_decision"] = json!(true);
+        ag2.name = "req2".into();
+        ag2.root = root.to_path_buf();
+        ag2.state_dir = state_dir.clone();
+        ag2.registry = reg.clone();
+        assert_eq!(ag2.run(), 0);
+        assert!(read_wake_state(&dir2).is_none(), "next wake: none must clear prior wake");
+        let ev2 = fs::read_to_string(dir2.join("events.jsonl")).unwrap();
+        assert!(ev2.contains("\"wake_decision_required\"") && ev2.contains("\"past\""));
+        assert!(ev2.contains("\"decision\":\"none\""));
+
+        // Case 3: premature stop -> nudged -> resumes bash -> explicit none
+        let dir3 = agents_dir(root).join("req3");
+        fs::create_dir_all(dir3.join("out")).unwrap();
+        let mut ag3 = test_agent(dir3.clone(), cfg.clone(), vec![json!({"role": "user", "content": "do full job"})]);
+        ag3.cfg["require_wake_decision"] = json!(true);
+        ag3.name = "req3".into();
+        ag3.root = root.to_path_buf();
+        ag3.state_dir = state_dir.clone();
+        ag3.registry = reg.clone();
+        assert_eq!(ag3.run(), 0);
+        assert!(ag3.msgs.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap_or("").contains("kept-working")));
+
+        for _ in 0..7 {
+            assert!(req_rx.try_recv().is_ok());
+        }
+        handle.join().unwrap();
+
+        // Case 4: external wake.json write during turn (e.g. bb nib wake-later) -> NOT nudged, footer appended
+        let dir4 = agents_dir(root).join("req4");
+        fs::create_dir_all(dir4.join("out")).unwrap();
+        let wake_file4 = dir4.join("wake.json");
+        let future_ms4 = (now_ms() as u64) + 1_800_000;
+        let wake_iso4 = format_iso_utc(future_ms4, true);
+        let wake_json4 = json!({
+            "wake_at": wake_iso4,
+            "wake_at_ms": future_ms4,
+            "reason": "bb wake-later check",
+            "set_at_ms": now_ms() as u64,
+            "token": "ext-tok-1",
+            "timer_pid": null
+        }).to_string();
+        let sq = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
+        let write_cmd4 = format!(
+            "printf %s {} > {}",
+            sq(&wake_json4),
+            sq(&wake_file4.to_string_lossy())
+        );
+        let (base4, _rx4, handle4) = spawn_mock_http(vec![
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "bash", "arguments": json!({"command": write_cmd4}).to_string()}}]}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })),
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Armed external wake and pausing."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 12}
+            })),
+        ]);
+        let mut cfg4 = cfg;
+        cfg4["api_base"] = json!(base4);
+        let mut ag4 = test_agent(dir4.clone(), cfg4, vec![json!({"role": "user", "content": "schedule externally"})]);
+        ag4.cfg["require_wake_decision"] = json!(true);
+        ag4.name = "req4".into();
+        ag4.root = root.to_path_buf();
+        ag4.state_dir = state_dir;
+        ag4.registry = reg;
+        assert_eq!(ag4.run(), 0);
+        handle4.join().unwrap();
+        let ev4 = fs::read_to_string(dir4.join("events.jsonl")).unwrap();
+        assert!(!ev4.contains("wake_decision_required"), "external wake.json must satisfy stop gate without nudge: {ev4}");
+        let expected_ts4 = format_iso_utc(future_ms4, false);
+        let last4 = ag4.msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(last4.contains("Armed external wake and pausing.") && last4.contains(&format!("next wake: {expected_ts4} (reason: bb wake-later check)")), "expected appended visible footer: {last4}");
     }
 
 }
