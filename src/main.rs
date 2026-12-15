@@ -2125,6 +2125,10 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "api_key_env": DEFAULT_API_KEY_ENV,
         "api_format": get_env("NIB_API_FORMAT").unwrap_or_default(),
         "reasoning_effort": get_env("NIB_REASONING_EFFORT").unwrap_or_default(),
+        "tail_effort_turn": get_env("NIB_TAIL_EFFORT_TURN")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        "tail_effort": get_env("NIB_TAIL_EFFORT").unwrap_or_default(),
         "model_cmd": env_model_cmd(get_env("NIB_MODEL_CMD")),
         "prompt_cache": true,
         "no_tools": false,
@@ -2163,7 +2167,7 @@ fn merge_config(base: &mut Value, over: &Value, defs: &Value) {
             .as_object()
             .is_some_and(|d| o.keys().filter(|k| d.contains_key(*k)).count() >= 12);
         for (k, v) in o {
-            if matches!(k.as_str(), "model" | "api_format" | "reasoning_effort")
+            if matches!(k.as_str(), "model" | "api_format" | "reasoning_effort" | "tail_effort")
                 && v.as_str() == Some("")
                 && b.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
             {
@@ -2376,12 +2380,18 @@ fn load_config_env_in(
         ("NIB_API_BASE", "api_base"),
         ("NIB_API_FORMAT", "api_format"),
         ("NIB_REASONING_EFFORT", "reasoning_effort"),
+        ("NIB_TAIL_EFFORT", "tail_effort"),
     ] {
         if let Some(val) = get_env(env_k).filter(|s| !s.is_empty()) {
             c[cfg_k] = json!(val);
             if cfg_k == "api_base" {
                 c["_explicit_api_base"] = json!(true);
             }
+        }
+    }
+    if let Some(raw) = get_env("NIB_TAIL_EFFORT_TURN") {
+        if let Ok(n) = raw.trim().parse::<u64>() {
+            c["tail_effort_turn"] = json!(n);
         }
     }
     let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
@@ -5099,6 +5109,29 @@ struct Agent {
     codex_http: Option<ureq::Agent>,
     codex_ws: Option<CodexWsState>,
     codex_ws_disabled: bool,
+    effort_escalation_logged: bool,
+}
+
+fn reasoning_effort_rank(effort: &str) -> Option<u8> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "xhigh" => Some(4),
+        _ => None,
+    }
+}
+
+fn has_event_kind(dir: &Path, kind: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join("events.jsonl")) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v["kind"].as_str().map(|k| k == kind))
+            .unwrap_or(false)
+    })
 }
 
 impl Agent {
@@ -5118,6 +5151,50 @@ impl Agent {
         let _ = fs::create_dir_all(&self.dir);
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("events.jsonl")) {
             let _ = writeln!(f, "{data}");
+        }
+    }
+
+    fn tail_effort_turn(&self) -> u64 {
+        self.cfg["tail_effort_turn"]
+            .as_u64()
+            .or_else(|| {
+                self.cfg["tail_effort_turn"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    fn default_effort_for_current_model(&self) -> &'static str {
+        let req_model = self.cfg["model"].as_str().unwrap_or("");
+        if let Some((SubBackend::Codex, _)) = parse_subscription_model(req_model) {
+            if self.codex_direct_enabled() {
+                return "medium";
+            }
+        }
+        ""
+    }
+
+    fn effective_reasoning_effort(&self, default_if_empty: &str) -> (String, bool) {
+        let base_raw = self.cfg["reasoning_effort"].as_str().map(str::trim).unwrap_or("");
+        let base = if base_raw.is_empty() { default_if_empty } else { base_raw };
+        let threshold = self.tail_effort_turn();
+        if threshold == 0 || self.turn < threshold {
+            return (base.to_string(), false);
+        }
+        let tail_raw = self.cfg["tail_effort"].as_str().map(str::trim).unwrap_or("");
+        let Some(tail_rank) = reasoning_effort_rank(tail_raw) else {
+            return (base.to_string(), false);
+        };
+        let should_escalate = if base.is_empty() {
+            true
+        } else {
+            reasoning_effort_rank(base).is_some_and(|base_rank| tail_rank > base_rank)
+        };
+        if should_escalate {
+            (tail_raw.to_ascii_lowercase(), true)
+        } else {
+            (base.to_string(), false)
         }
     }
 
@@ -5766,7 +5843,8 @@ impl Agent {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
-        if let Some(eff) = self.cfg["reasoning_effort"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let (eff, _) = self.effective_reasoning_effort("");
+        if !eff.is_empty() {
             body["reasoning_effort"] = json!(eff);
         }
         body
@@ -5887,7 +5965,7 @@ impl Agent {
 
     fn call_subscription_cli_with(&mut self, backend: SubBackend, sub_model: &str, cmd_override: Option<&[String]>) -> Result<(Value, bool), String> {
         let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
-        let effort = self.cfg["reasoning_effort"].as_str().unwrap_or("").trim().to_string();
+        let (effort, _) = self.effective_reasoning_effort("");
         let timeout = Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
         let allow_resume = !self.ephemeral
             && self.cfg.get("cli_session_resume").is_none_or(|v| {
@@ -7193,12 +7271,7 @@ impl Agent {
         let (instructions, input) = self.build_responses_input();
         let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
         let tools_opt = if no_tools { None } else { Some(self.build_responses_tools()) };
-        let effort = self.cfg["reasoning_effort"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("medium")
-            .to_string();
+        let (effort, _) = self.effective_reasoning_effort("medium");
 
         if self.codex_ws_should_use(&url) {
             if let Some(ws_url) = ws::http_to_ws_url(&url) {
@@ -7755,6 +7828,21 @@ impl Agent {
                 return 2;
             }
             self.turn += 1;
+            let turn_default_eff = self.default_effort_for_current_model();
+            let (turn_effort, turn_escalated) = self.effective_reasoning_effort(turn_default_eff);
+            if turn_escalated && !self.effort_escalation_logged {
+                let base_raw = self.cfg["reasoning_effort"].as_str().map(str::trim).unwrap_or("");
+                let base_eff = if base_raw.is_empty() { turn_default_eff } else { base_raw };
+                self.effort_escalation_logged = true;
+                self.event(
+                    "effort_escalated",
+                    json!({
+                        "from": base_eff,
+                        "to": turn_effort,
+                        "threshold_turn": self.tail_effort_turn()
+                    }),
+                );
+            }
             let (resp, streamed) = match self.call_model() {
                 Ok(v) => {
                     reverted_edit = false;
@@ -7859,6 +7947,9 @@ impl Agent {
                 });
                 if let Some(ref bs) = billing_source {
                     ev_data["billing_source"] = json!(bs);
+                }
+                if !turn_effort.is_empty() {
+                    ev_data["effort"] = json!(turn_effort);
                 }
                 ag.event("assistant", ev_data);
             };
@@ -8778,6 +8869,7 @@ fn open_agent_with_state(
         .unwrap_or_else(|| new_uuid_v4(&dir));
     let (init_goal, init_goal_status, _) = read_goal_state(&dir, &name);
     let init_wake = read_wake_state(&dir);
+    let effort_escalation_logged = has_event_kind(&dir, "effort_escalated");
     let mut agent = Agent {
         dir,
         root: root.to_path_buf(),
@@ -8840,6 +8932,7 @@ fn open_agent_with_state(
         codex_http: None,
         codex_ws: None,
         codex_ws_disabled: false,
+        effort_escalation_logged,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
     let prev_model = prev_meta["model"].as_str().unwrap_or("").to_string();
@@ -8928,6 +9021,7 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         codex_http: None,
         codex_ws: None,
         codex_ws_disabled: false,
+        effort_escalation_logged: false,
     }
 }
 
@@ -11405,6 +11499,7 @@ mod tests {
             codex_http: None,
             codex_ws: None,
             codex_ws_disabled: false,
+            effort_escalation_logged: false,
         }
     }
 
@@ -17305,5 +17400,264 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert_eq!(body["model"], "opencode-go/deepseek-v4.1-flash");
         assert!(hdrs_low.contains("authorization: bearer proxy-token-xyz"), "headers={hdrs}");
         assert!(!hdrs_low.contains("x-opencode-session:"), "proxy call should not force direct opencode headers: {hdrs}");
+    }
+
+    #[test]
+    fn test_tail_effort_default_off() {
+        let tmp = TempDir::new("tail-effort-default-off");
+        let dir = tmp.0.join(".nib/agents/default_off");
+        let mut cfg = defaults();
+        assert_eq!(cfg["tail_effort_turn"], 0);
+        assert_eq!(cfg["tail_effort"], "");
+        cfg["reasoning_effort"] = json!("medium");
+        let mut ag = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        for t in [1u64, 12, 30] {
+            ag.turn = t;
+            assert_eq!(ag.effective_reasoning_effort(""), ("medium".to_string(), false));
+            assert_eq!(ag.effective_reasoning_effort("medium"), ("medium".to_string(), false));
+        }
+        ag.cfg["reasoning_effort"] = json!("");
+        for t in [1u64, 12, 30] {
+            ag.turn = t;
+            assert_eq!(ag.effective_reasoning_effort(""), ("".to_string(), false));
+            assert_eq!(ag.effective_reasoning_effort("medium"), ("medium".to_string(), false));
+        }
+    }
+
+    #[test]
+    fn test_tail_effort_escalates_at_turn_12() {
+        let tmp = TempDir::new("tail-effort-escalate-12");
+        let dir = tmp.0.join(".nib/agents/escalate12");
+        let mut cfg = defaults();
+        cfg["reasoning_effort"] = json!("medium");
+        cfg["tail_effort_turn"] = json!(12);
+        cfg["tail_effort"] = json!("high");
+        let mut ag = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        for t in 1u64..=11 {
+            ag.turn = t;
+            assert_eq!(ag.effective_reasoning_effort(""), ("medium".to_string(), false), "turn={t}");
+        }
+        ag.turn = 11;
+        assert_eq!(ag.openai_req_body()["reasoning_effort"], "medium");
+        for t in [12u64, 13, 25] {
+            ag.turn = t;
+            assert_eq!(ag.effective_reasoning_effort(""), ("high".to_string(), true), "turn={t}");
+        }
+        ag.turn = 12;
+        assert_eq!(ag.openai_req_body()["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn test_tail_effort_never_downgrades() {
+        let tmp = TempDir::new("tail-effort-no-downgrade");
+        let dir = tmp.0.join(".nib/agents/nodowngrade");
+
+        let mut cfg = defaults();
+        cfg["reasoning_effort"] = json!("high");
+        cfg["tail_effort_turn"] = json!(12);
+        cfg["tail_effort"] = json!("medium");
+        let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "hi"})]);
+        ag.turn = 12;
+        assert_eq!(ag.effective_reasoning_effort("medium"), ("high".to_string(), false));
+        ag.turn = 20;
+        assert_eq!(ag.effective_reasoning_effort(""), ("high".to_string(), false));
+
+        ag.cfg["reasoning_effort"] = json!("xhigh");
+        ag.cfg["tail_effort"] = json!("high");
+        ag.turn = 12;
+        assert_eq!(ag.effective_reasoning_effort("medium"), ("xhigh".to_string(), false));
+
+        ag.cfg["reasoning_effort"] = json!("high");
+        ag.cfg["tail_effort"] = json!("high");
+        ag.turn = 15;
+        assert_eq!(ag.effective_reasoning_effort("medium"), ("high".to_string(), false));
+
+        ag.cfg["reasoning_effort"] = json!("low");
+        ag.cfg["tail_effort"] = json!("xhigh");
+        ag.turn = 12;
+        assert_eq!(ag.effective_reasoning_effort("medium"), ("xhigh".to_string(), true));
+    }
+
+    #[test]
+    fn test_tail_effort_invalid_value_ignored() {
+        let tmp = TempDir::new("tail-effort-invalid");
+        let dir = tmp.0.join(".nib/agents/invalid");
+        let mut cfg = defaults();
+        cfg["reasoning_effort"] = json!("medium");
+        cfg["tail_effort_turn"] = json!(12);
+        cfg["tail_effort"] = json!("turbo");
+        let mut ag = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        ag.turn = 12;
+        assert_eq!(ag.effective_reasoning_effort("medium"), ("medium".to_string(), false));
+        assert_eq!(ag.openai_req_body()["reasoning_effort"], "medium");
+
+        ag.cfg["reasoning_effort"] = json!("");
+        ag.cfg["tail_effort"] = json!("turbo");
+        assert_eq!(ag.effective_reasoning_effort(""), ("".to_string(), false));
+        assert!(ag.openai_req_body().get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_tail_effort_env_and_kv_override() {
+        let tmp = TempDir::new("tail-effort-env-kv");
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(
+            tmp.0.join(".nib/config.json"),
+            json!({"tail_effort_turn": 8, "tail_effort": "medium"}).to_string(),
+        )
+        .unwrap();
+
+        let cfg_env = load_config_env(&tmp.0, None, &[], &|k| match k {
+            "NIB_TAIL_EFFORT_TURN" => Some("12".into()),
+            "NIB_TAIL_EFFORT" => Some("high".into()),
+            _ => None,
+        });
+        assert_eq!(cfg_env["tail_effort_turn"], 12);
+        assert_eq!(cfg_env["tail_effort"], "high");
+
+        assert_eq!(is_kv_override("tail_effort_turn=12"), Some(("tail_effort_turn", "12")));
+        assert_eq!(is_kv_override("tail_effort=high"), Some(("tail_effort", "high")));
+        let parsed = parse_run_args(&[
+            "tail_effort_turn=14".into(),
+            "tail_effort=xhigh".into(),
+            "hello".into(),
+        ])
+        .unwrap();
+        let cfg_kv = load_config_env(&tmp.0, None, &parsed.over, &|k| match k {
+            "NIB_TAIL_EFFORT_TURN" => Some("12".into()),
+            "NIB_TAIL_EFFORT" => Some("high".into()),
+            _ => None,
+        });
+        assert_eq!(cfg_kv["tail_effort_turn"], 14);
+        assert_eq!(cfg_kv["tail_effort"], "xhigh");
+
+        // Empty tail_effort in init template does not clobber configured tail_effort.
+        let defs = defaults_with(&|_| None);
+        let mut base = defs.clone();
+        base["tail_effort"] = json!("high");
+        base["tail_effort_turn"] = json!(12);
+        merge_config(&mut base, &defs, &defs);
+        assert_eq!(base["tail_effort"], "high");
+        assert_eq!(base["tail_effort_turn"], 12);
+    }
+
+    #[test]
+    fn test_codex_ws_effort_switch_on_turn_12() {
+        let tmp = TempDir::new("codex-ws-effort-turn12");
+        let root = &tmp.0;
+        let auth_path = root.join("auth.json");
+        fs::write(
+            &auth_path,
+            json!({"tokens": {"access_token": "tok_eff_1", "account_id": "acct_eff_1"}}).to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Value)>();
+        let server = thread::spawn(move || {
+            // Connection 1: Turn 11 with effort="medium"
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_line1, h1) = ws_test_read_http_req(&mut s1);
+            ws_test_accept(&mut s1, &h1, &[]);
+            let req11 = ws_test_read_json(&mut s1);
+            tx.send((1, req11)).unwrap();
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_eff_11", "name": "bash", "arguments": "{\"command\":\"echo step11\"}"}}),
+            );
+            ws_test_send_json(
+                &mut s1,
+                &json!({"type": "response.completed", "response": {"id": "resp_eff_11", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 15}}}),
+            );
+
+            // Connection 2: Turn 12 reconnects due to st.effort != req.effort, then Turn 13 reuses Connection 2 incrementally
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_line2, h2) = ws_test_read_http_req(&mut s2);
+            ws_test_accept(&mut s2, &h2, &[]);
+            let req12 = ws_test_read_json(&mut s2);
+            tx.send((2, req12)).unwrap();
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_eff_12", "name": "bash", "arguments": "{\"command\":\"echo step12\"}"}}),
+            );
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.completed", "response": {"id": "resp_eff_12", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1100, "input_tokens_details": {"cached_tokens": 1050}, "output_tokens": 20}}}),
+            );
+
+            let req13 = ws_test_read_json(&mut s2);
+            tx.send((2, req13)).unwrap();
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.output_text.delta", "delta": "effort_switch_done"}),
+            );
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "effort_switch_done"}]}}),
+            );
+            ws_test_send_json(
+                &mut s2,
+                &json!({"type": "response.completed", "response": {"id": "resp_eff_13", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1150}, "output_tokens": 12}}}),
+            );
+        });
+
+        let dir = agents_dir(root).join("cdx_eff_switch");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!("codex/gpt-6.3-astra");
+        cfg["tail_effort_turn"] = json!(12);
+        cfg["tail_effort"] = json!("high");
+        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
+        cfg["codex_responses_url"] = json!(format!("ws://{addr}/backend-api/codex/responses"));
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "run tail switch"})]);
+
+        // Direct CodexWsReq.effort resolution check at turn 11 vs 12
+        agent.turn = 11;
+        assert_eq!(agent.effective_reasoning_effort("medium"), ("medium".to_string(), false));
+        agent.turn = 12;
+        assert_eq!(agent.effective_reasoning_effort("medium"), ("high".to_string(), true));
+
+        // Start run at turn 10 -> executes turns 11, 12, 13
+        agent.turn = 10;
+        assert_eq!(agent.run(), 0);
+        server.join().unwrap();
+
+        let (c11, r11) = rx.recv().unwrap();
+        let (c12, r12) = rx.recv().unwrap();
+        let (c13, r13) = rx.recv().unwrap();
+        assert_eq!(c11, 1);
+        assert_eq!(c12, 2);
+        assert_eq!(c13, 2);
+
+        assert_eq!(r11["reasoning"]["effort"], "medium");
+        assert!(r11.get("previous_response_id").is_none());
+        assert_eq!(r12["reasoning"]["effort"], "high");
+        assert!(r12.get("previous_response_id").is_none(), "turn 12 effort switch must resend full input: {r12}");
+        assert_eq!(r13["reasoning"]["effort"], "high");
+        assert_eq!(r13["previous_response_id"], "resp_eff_12", "turn 13 should reuse WS incrementally: {r13}");
+
+        let ev_lines: Vec<Value> = fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let esc_events: Vec<&Value> = ev_lines.iter().filter(|e| e["kind"] == "effort_escalated").collect();
+        assert_eq!(esc_events.len(), 1, "expected one-shot effort_escalated, got {esc_events:?}");
+        assert_eq!(esc_events[0]["turn"], 12);
+        assert_eq!(esc_events[0]["from"], "medium");
+        assert_eq!(esc_events[0]["to"], "high");
+        assert_eq!(esc_events[0]["threshold_turn"], 12);
+
+        let asst_events: Vec<&Value> = ev_lines.iter().filter(|e| e["kind"] == "assistant").collect();
+        assert_eq!(asst_events.len(), 3, "expected 3 assistant events, got {asst_events:?}");
+        assert_eq!(asst_events[0]["turn"], 11);
+        assert_eq!(asst_events[0]["effort"], "medium");
+        assert_eq!(asst_events[1]["turn"], 12);
+        assert_eq!(asst_events[1]["effort"], "high");
+        assert_eq!(asst_events[2]["turn"], 13);
+        assert_eq!(asst_events[2]["effort"], "high");
+        assert!(ev_lines.iter().all(|e| e["kind"] != "codex_ws_fallback"));
     }
 }
