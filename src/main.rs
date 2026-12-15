@@ -2097,7 +2097,7 @@ fn inferred_context_window(model: &str) -> u64 {
         || slug.contains("opus-5")
         || slug.contains("sonnet-5")
         || slug.contains("haiku-5")
-        || slug.starts_with("deepseek-v4")
+        || (slug.starts_with("deepseek-v4") && !slug.ends_with("-free"))
         || slug.starts_with("glm-5")
         || slug.contains("4-6")
         || slug.contains("4.6")
@@ -15452,6 +15452,10 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             ("agy/gemini-4-neon-medium", 1_048_576),
             ("gemini-2.5-pro", 1_048_576),
             ("deepseek/deepseek-v4.1-flash-1017", 1_000_000),
+            ("opencode-go/deepseek-v4.1-flash", 1_000_000),
+            ("opencode-go/deepseek-v4-pro", 1_000_000),
+            ("opencode/deepseek-v4.1-flash-free", 200_000),
+            ("opencode/deepseek-v4-flash-free", 200_000),
             ("deepseek/deepseek-chat", 200_000),
             ("", 200_000),
         ];
