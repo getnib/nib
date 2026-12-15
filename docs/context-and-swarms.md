@@ -2,6 +2,13 @@
 
 `nib` exposes your conversation as `.nib/agents/<name>/transcript.jsonl` (one OpenAI message per line) so you can drop stale outputs instead of hitting runaway `$` costs.
 
+## Automatic 80% Context-Limit Warning (`context_warn_pct`)
+
+`nib` watches `ctx_pct` (`ctx / context_window`) after every model response. At `>= 80%` (default `context_warn_pct: 80`; set `0` to disable), `nib`:
+- Appends `[nib WARNING]` (escalating to `[nib CRITICAL]` at `>= 92%`) with the exact `transcript.lock` and `transcript.jsonl` paths to the turn's tool output and to incoming user prompts when waking above threshold.
+- Records `"context_warning": true` and `"context_warn_pct"` in `meta.json` and `.nib/agents.jsonl`, and logs a `"context_warning"` event in `events.jsonl`.
+- Suppresses stale warnings immediately once a locked transcript edit shrinks `transcript.jsonl` on disk until the next model response reports fresh token usage.
+
 ## When to Edit vs Append
 
 - **Append normally during active debugging:** Every unedited turn hits ~90-98% prompt cache (`$0.15-$0.40/M` read vs `$3-$8/M` input).

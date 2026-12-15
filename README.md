@@ -133,7 +133,7 @@ Concepts are files and conventions. None of them is a command.
 - **Inbox.** `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.
 - **Idle is stopped.** An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.
 - **Stop.** Kill the pid from the registry.
-- **Compaction.** When the meter shows the context filling up, the agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
+- **Compaction & Context-Limit Warning (80%).** When `ctx_pct >= context_warn_pct` (default `80%`, `0` to disable), `nib` automatically appends a `[nib WARNING]` (and `[nib CRITICAL]` at `>=92%`) with exact `transcript.lock` / `transcript.jsonl` paths to tool outputs and wake prompts, and sets `context_warning: true` in `meta.json` and `.nib/agents.jsonl`. The agent takes the lock and edits its own transcript to summarise or drop old turns; shrinking the transcript immediately clears the warning until the next usage report. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
@@ -271,6 +271,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `model_cmd` | `$NIB_MODEL_CMD` (`null`) | Command argv (or string) receiving OpenAI request JSON on `stdin` and writing response JSON on `stdout` |
 | `prompt_cache` | `true` | Attach Anthropic `cache_control` breakpoints to system prompt, tool schema, and latest user turn |
 | `context_window` | `200000` | Context limit in tokens. The meter shows tokens used against it, and a call that overflows it stops the agent with `context_overflow` |
+| `context_warn_pct` | `80` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
 | `max_output_tokens` | `16384` | Max output tokens per completion |
 | `max_turns` | `200` | Stop after N turns (`0` off) |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
