@@ -232,6 +232,16 @@ Before stopping (replying without a tool call), check whether you can still make
 - `next wake: none (reason: <short reason>)` if you intentionally decide not to schedule a follow-up wake (e.g. task complete or waiting on human input).
 Say what was produced and where before that final line.";
 
+const SINGLE_SHOT_PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
+
+Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
+
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%) — compact old completed turns promptly to avoid `context_overflow`.
+
+After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Everything nib stores is under {nibdir}.
+
+This is a single-shot run: once you reply without a tool call, nib exits immediately and nothing will wake you later. Finish all work, wait for any in-flight or background jobs to complete, and verify your results before returning your final answer. Do not stop early or emit a `next wake:` line. Say what was produced and where in your final reply.";
+
 const NO_TOOLS_PROMPT: &str = "You are a helpful assistant. Reply directly in clear plain text. Do not call tools.";
 
 const HELP: &str = r#"nib - a minimal agent loop
@@ -5306,6 +5316,7 @@ struct Agent {
     quiet: bool,
     interactive: bool,
     ephemeral: bool,
+    single_shot: bool,
     color: bool,
     cancel: Arc<AtomicBool>,
     use_global_cancel: bool,
@@ -5929,6 +5940,10 @@ impl Agent {
         res
     }
 
+    fn self_wake_enabled(&self) -> bool {
+        !self.ephemeral && (!self.single_shot || self.acp_sink.is_some())
+    }
+
     /// Split invariant base instructions from dynamic repo/skills/identity developer context.
     fn system_message_parts(&self) -> (String, String) {
         if self.cfg["no_tools"].as_bool() == Some(true) {
@@ -5939,16 +5954,30 @@ impl Agent {
             .or_else(|| fs::read_to_string(self.root.join(".nib/prompt.md")).ok());
         let default_t = self.cfg["timeout_s"].as_u64().unwrap_or(120);
         let max_t = self.cfg["max_timeout_s"].as_u64().unwrap_or(3600);
+        let single_shot_prompt = self.single_shot && self.acp_sink.is_none();
+        let default_prompt = if single_shot_prompt {
+            SINGLE_SHOT_PROMPT
+        } else {
+            PROMPT
+        };
         let instructions = custom
             .as_deref()
-            .unwrap_or(PROMPT)
+            .unwrap_or(default_prompt)
             .replace("{transcript}", &self.dir.join(TRANSCRIPT).to_string_lossy())
             .replace("{nibdir}", &self.state_dir.to_string_lossy())
             .replace("{timeout_s}", &default_t.to_string())
             .replace("{max_timeout_s}", &max_t.to_string());
         let mut dev_parts = Vec::new();
         let rules_cwd = self.work_dir.as_deref().unwrap_or(&self.cwd);
-        let rules = agents_md_block_in(&self.root, &self.state_dir, rules_cwd, &self.dir, home_dir().as_deref(), agents_depth_from_env());
+        let rules = agents_md_block_in_mode(
+            &self.root,
+            &self.state_dir,
+            rules_cwd,
+            &self.dir,
+            home_dir().as_deref(),
+            agents_depth_from_env(),
+            single_shot_prompt,
+        );
         if !rules.is_empty() {
             dev_parts.push(rules);
         }
@@ -8042,12 +8071,13 @@ impl Agent {
         let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let run_start_ms = now_ms() as u64;
-        let run_start_wake = if self.ephemeral {
+        let wake_enabled = self.self_wake_enabled();
+        let run_start_wake = if !wake_enabled {
             None
         } else {
             read_wake_state(&self.dir)
         };
-        let run_start_events_len = if self.ephemeral {
+        let run_start_events_len = if !wake_enabled {
             0
         } else {
             fs::metadata(self.dir.join("events.jsonl")).map(|m| m.len()).unwrap_or(0)
@@ -8302,10 +8332,11 @@ impl Agent {
             }
             if calls.is_empty() {
                 let now_u64 = now_ms() as u64;
+                let wake_enabled = self.self_wake_enabled();
                 let require_wake = !no_tools
-                    && !self.ephemeral
+                    && wake_enabled
                     && self.cfg["require_wake_decision"].as_bool() != Some(false);
-                let wake_changed_on_disk = if self.ephemeral {
+                let wake_changed_on_disk = if !wake_enabled {
                     false
                 } else {
                     let cur_wake = read_wake_state(&self.dir);
@@ -8322,9 +8353,9 @@ impl Agent {
                         (None, None) => false,
                     }
                 };
-                let explicit_wake = !self.ephemeral
+                let explicit_wake = wake_enabled
                     && (wake_touched_explicitly_since(&self.dir, run_start_events_len) || wake_changed_on_disk);
-                let parsed_decision = if self.ephemeral {
+                let parsed_decision = if !wake_enabled {
                     None
                 } else {
                     parse_wake_decision_at(&content, now_u64)
@@ -8397,7 +8428,7 @@ impl Agent {
                     content_enriched = true;
                 }
 
-                if !self.ephemeral {
+                if wake_enabled {
                     match &parsed_decision {
                         Some(WakeDecision::At {
                             wake_at_ms,
@@ -8985,9 +9016,38 @@ fn push_rule_file(path: &Path, body: String, seen: &mut Vec<PathBuf>, out: &mut 
     }
 }
 
+/// Strip daemon/self-wake bullets from the unmodified stock `.nib/AGENTS.md` in single-shot mode.
+/// Custom user/project edits to `.nib/AGENTS.md` are always preserved verbatim.
+fn sanitize_nib_agents_md_for_single_shot(body: &str) -> String {
+    if body.trim() != NIB_AGENTS_MD.trim() {
+        return body.to_string();
+    }
+    body.lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            !t.starts_with("- **Self-Wake & Required Stop-Wake Decision**:")
+                && !t.starts_with("- **Idle is stopped**:")
+                && !t.starts_with("- **No repeatable crons (one-shot wake only)**:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Rules hierarchy (Agents Standard + nib layers), general to specific.
 /// Read again on every model step so edits take effect immediately.
 fn agents_md_block_in(root: &Path, state_dir: &Path, cwd: &Path, agent_dir: &Path, home: Option<&Path>, depth: usize) -> String {
+    agents_md_block_in_mode(root, state_dir, cwd, agent_dir, home, depth, false)
+}
+
+fn agents_md_block_in_mode(
+    root: &Path,
+    state_dir: &Path,
+    cwd: &Path,
+    agent_dir: &Path,
+    home: Option<&Path>,
+    depth: usize,
+    single_shot: bool,
+) -> String {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     if depth >= 1 {
@@ -9040,7 +9100,12 @@ fn agents_md_block_in(root: &Path, state_dir: &Path, cwd: &Path, agent_dir: &Pat
     if let Ok(raw) = fs::read_to_string(root.join(".nib/AGENTS.md")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            push_rule_file(&root.join(".nib/AGENTS.md"), trimmed.to_string(), &mut seen, &mut out);
+            let body = if single_shot {
+                sanitize_nib_agents_md_for_single_shot(trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            push_rule_file(&root.join(".nib/AGENTS.md"), body, &mut seen, &mut out);
         }
     }
     if state_dir != root.join(".nib") {
@@ -9048,7 +9113,12 @@ fn agents_md_block_in(root: &Path, state_dir: &Path, cwd: &Path, agent_dir: &Pat
         if let Ok(raw) = fs::read_to_string(&state_agents) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                push_rule_file(&state_agents, trimmed.to_string(), &mut seen, &mut out);
+                let body = if single_shot {
+                    sanitize_nib_agents_md_for_single_shot(trimmed)
+                } else {
+                    trimmed.to_string()
+                };
+                push_rule_file(&state_agents, body, &mut seen, &mut out);
             }
         }
     }
@@ -9220,6 +9290,7 @@ fn open_agent_with_state(
         quiet,
         interactive,
         ephemeral: false,
+        single_shot: false,
         color,
         cancel: Arc::new(AtomicBool::new(false)),
         use_global_cancel,
@@ -9315,6 +9386,7 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         quiet,
         interactive: false,
         ephemeral: true,
+        single_shot: true,
         color: false,
         cancel: Arc::new(AtomicBool::new(false)),
         use_global_cancel: false,
@@ -10499,6 +10571,7 @@ struct ParsedRunArgs {
     name: String,
     name_explicit: bool,
     fresh: bool,
+    print_mode: bool,
     /// The positional task: literal text, `@file`, or `-` for stdin.
     task: Option<String>,
     over: Vec<(String, String)>,
@@ -10552,6 +10625,7 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         name: "main".to_string(),
         name_explicit: false,
         fresh: false,
+        print_mode: false,
         task: None,
         over: vec![],
     };
@@ -10563,6 +10637,11 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             match a.as_str() {
                 "--" => {
                     end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-p" | "--print" => {
+                    parsed.print_mode = true;
                     i += 1;
                     continue;
                 }
@@ -11147,6 +11226,22 @@ fn detach_output_from_tool(dir: &Path, started_by_agent: bool) {
     }
 }
 
+/// Decide whether a non-interactive task run is single-shot (must complete and exit without self-wake).
+/// Preserves Primitive #12 Self-Wake for external wake schedulers (`NIB_EXTERNAL_WAKE_SCHEDULER=1`),
+/// self-wake firings (`NIB_WAKE_FIRE=1`), and named daemon/swarm agents (`nib -n <name> ...` without `-p`).
+fn is_single_shot_task_mode(
+    print_mode: bool,
+    name_explicit: bool,
+    has_parent: bool,
+    external_wake_scheduler: bool,
+    is_self_wake: bool,
+) -> bool {
+    if external_wake_scheduler || is_self_wake {
+        return false;
+    }
+    print_mode || (!name_explicit && !has_parent)
+}
+
 /// Run one task and exit when it ends: `nib [-m MODEL] [-n NAME] <task|@file|->`.
 /// A task sent to a running agent is a ping: the text is appended to its
 /// transcript and this command returns at once. A stopped or errored agent
@@ -11189,6 +11284,13 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
         cfg["max_turns"] = json!(1);
     }
+    let single_shot = is_single_shot_task_mode(
+        parsed.print_mode,
+        parsed.name_explicit,
+        parent.is_some(),
+        external_wake_scheduler_enabled(),
+        is_self_wake,
+    );
     let ephemeral = no_tools && !parsed.name_explicit;
     let mut a = if ephemeral {
         open_ephemeral_agent_with_state(root, &state_dir, dir, cfg)
@@ -11202,7 +11304,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         setup_agent_env(root, &state_dir, &name);
         #[cfg(unix)]
         detach_output_from_tool(&dir, parent.is_some());
-        open_agent_with_state(root, &state_dir, dir, true, cfg, parent, false, false).unwrap_or_else(|e| die(&e))
+        let mut ag = open_agent_with_state(root, &state_dir, dir, true, cfg, parent, false, false).unwrap_or_else(|e| die(&e));
+        ag.single_shot = single_shot;
+        ag
     };
     a.cwd = launch_cwd;
     if a.task.is_empty() {
@@ -11695,7 +11799,7 @@ fn main() {
             0
         }
         Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..], parent),
-        Some("-p") | Some("--print") => cmd_task(&root, &args[1..], parent),
+        Some("-p") | Some("--print") => cmd_task(&root, &args, parent),
         Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("wake") => cmd_wake(&root, &args[1..], parent),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
@@ -11706,7 +11810,7 @@ fn main() {
         }
         // Interactive when there is no task and a person is at the terminal; otherwise a task run.
         Some(_) => {
-            if parse_run_args(&args).is_ok_and(|p| p.task.is_none())
+            if parse_run_args(&args).is_ok_and(|p| p.task.is_none() && !p.print_mode)
                 && io::stdin().is_terminal()
                 && io::stdout().is_terminal()
             {
@@ -11817,6 +11921,7 @@ mod tests {
             quiet: true,
             interactive: false,
             ephemeral: false,
+            single_shot: false,
             color: false,
             cancel: Arc::new(AtomicBool::new(false)),
             use_global_cancel: false,
@@ -12742,6 +12847,7 @@ print(json.dumps(out))
                 name: "rev".into(),
                 name_explicit: true,
                 fresh: true,
+                print_mode: false,
                 task: Some("fix tests".into()),
                 over: vec![("model".into(), "gpt-6.2-astra".into()), ("model_extra".into(), "1".into())],
             }
@@ -12750,7 +12856,7 @@ print(json.dumps(out))
         // No name: the agent is `main`.
         assert_eq!(
             parse_run_args(&[]).unwrap(),
-            ParsedRunArgs { name: "main".into(), name_explicit: false, fresh: false, task: None, over: vec![] }
+            ParsedRunArgs { name: "main".into(), name_explicit: false, fresh: false, print_mode: false, task: None, over: vec![] }
         );
 
         let before = parse_run_args(&s(&["model=gpt-6.2-astra", "fix tests"])).unwrap();
@@ -17405,6 +17511,120 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let expected_ts4 = format_iso_utc(future_ms4, false);
         let last4 = ag4.msgs.last().unwrap()["content"].as_str().unwrap();
         assert!(last4.contains("Armed external wake and pausing.") && last4.contains(&format!("next wake: {expected_ts4} (reason: bb wake-later check)")), "expected appended visible footer: {last4}");
+    }
+
+    #[test]
+    fn test_single_shot_print_mode_skips_self_wake_prompt_and_stop_gate() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // 1. CLI parsing recognizes -p / --print in leading or mid-command position.
+        let p_lead = parse_run_args(&s(&["-p", "-m", "mock-m", "solve task"])).unwrap();
+        assert!(p_lead.print_mode);
+        assert!(!p_lead.name_explicit);
+        assert_eq!(p_lead.task.as_deref(), Some("solve task"));
+
+        let p_mid = parse_run_args(&s(&["-n", "ci", "--print", "run tests"])).unwrap();
+        assert!(p_mid.print_mode);
+        assert!(p_mid.name_explicit);
+        assert_eq!(p_mid.name, "ci");
+
+        // 2. Mode matrix: single-shot for -p (without external wake scheduler), preserved for daemon/external/wake-fire.
+        assert!(is_single_shot_task_mode(true, false, false, false, false));   // nib -p "task"
+        assert!(is_single_shot_task_mode(true, true, false, false, false));    // nib -p -n ci "task"
+        assert!(is_single_shot_task_mode(false, false, false, false, false));  // nib "task"
+        assert!(!is_single_shot_task_mode(true, true, false, true, false));   // nib -p -n thr with NIB_EXTERNAL_WAKE_SCHEDULER=1
+        assert!(!is_single_shot_task_mode(false, true, false, false, false)); // nib -n worker "task" &
+        assert!(!is_single_shot_task_mode(false, true, true, false, false));  // spawned worker from parent agent
+        assert!(!is_single_shot_task_mode(true, false, false, false, true));  // NIB_WAKE_FIRE=1
+
+        // 3. System prompt & stock .nib/AGENTS.md sanitization in single-shot mode vs preserved mode.
+        let tmp = TempDir::new("single-shot-wake");
+        let root = &tmp.0;
+        let state_dir = root.join(".nib");
+        let reg = state_dir.join("agents.jsonl");
+        write_nib_agents_md_in(&state_dir);
+
+        let (base, req_rx, handle) = spawn_mock_http(vec![
+            // Case A: single-shot agent returns plain answer (no next wake footer) -> 1 turn, no nudge.
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Experiment finished and verified."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+            })),
+            // Case B: single-shot agent happens to include a next wake line -> still does NOT arm wake.json.
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": "Done.
+
+next wake: in 45m (reason: accidental)"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 12}
+            })),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_key"] = json!("k");
+        cfg["model"] = json!("mock-m");
+        cfg["api_format"] = json!("openai");
+        cfg["require_wake_decision"] = json!(true);
+
+        let dir1 = agents_dir(root).join("oneshot1");
+        fs::create_dir_all(dir1.join("out")).unwrap();
+        let mut ag1 = test_agent(dir1.clone(), cfg.clone(), vec![json!({"role": "user", "content": "run 45m experiment"})]);
+        ag1.cfg["require_wake_decision"] = json!(true);
+        ag1.name = "oneshot1".into();
+        ag1.root = root.to_path_buf();
+        ag1.state_dir = state_dir.clone();
+        ag1.registry = reg.clone();
+        ag1.single_shot = true;
+
+        let sys_single = ag1.system_message();
+        assert!(sys_single.contains("single-shot run"), "expected single-shot guidance: {sys_single}");
+        assert!(sys_single.contains("wait for any in-flight or background jobs"), "expected wait-for-jobs guidance: {sys_single}");
+        assert!(!sys_single.contains("Whenever you stop, you MUST decide when to wake up next"), "must omit mandatory wake prompt: {sys_single}");
+        assert!(!sys_single.contains("Exit when your turn is done"), "must omit exit-early prompt: {sys_single}");
+        assert!(!sys_single.contains("**Idle is stopped**"), "must omit stock AGENTS.md Idle-is-stopped bullet: {sys_single}");
+        assert!(!sys_single.contains("**Self-Wake & Required Stop-Wake Decision**"), "must omit stock AGENTS.md Self-Wake bullet: {sys_single}");
+
+        assert_eq!(ag1.run(), 0);
+        assert_eq!(ag1.turn, 1, "single-shot must not trigger stop-wake nudge");
+        assert!(read_wake_state(&dir1).is_none());
+        let ev1 = fs::read_to_string(dir1.join("events.jsonl")).unwrap();
+        assert!(!ev1.contains("wake_decision_required"), "unexpected wake nudge event: {ev1}");
+
+        // Verify the actual system prompt sent over HTTP was single-shot.
+        let (_, body1, _) = req_rx.recv().unwrap();
+        let sent_sys = body1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sent_sys.contains("single-shot run") && !sent_sys.contains("**Idle is stopped**"));
+
+        // Case B: accidental next wake line in single-shot output must not arm wake.json.
+        let dir2 = agents_dir(root).join("oneshot2");
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let mut ag2 = test_agent(dir2.clone(), cfg.clone(), vec![json!({"role": "user", "content": "finish"})]);
+        ag2.cfg["require_wake_decision"] = json!(true);
+        ag2.name = "oneshot2".into();
+        ag2.root = root.to_path_buf();
+        ag2.state_dir = state_dir.clone();
+        ag2.registry = reg.clone();
+        ag2.single_shot = true;
+        assert_eq!(ag2.run(), 0);
+        assert!(read_wake_state(&dir2).is_none(), "single-shot must not arm wake.json from footer");
+        let _ = req_rx.recv().unwrap();
+        handle.join().unwrap();
+
+        // Case C: persistent / daemon / interactive / external-scheduler mode keeps full Self-Wake instructions.
+        ag1.single_shot = false;
+        let sys_persistent = ag1.system_message();
+        assert!(sys_persistent.contains("Whenever you stop, you MUST decide when to wake up next"));
+        assert!(sys_persistent.contains("**Self-Wake & Required Stop-Wake Decision**"));
+        assert!(sys_persistent.contains("**Idle is stopped**"));
+
+        // Case D: custom .nib/AGENTS.md is preserved verbatim even in single-shot mode.
+        fs::write(state_dir.join("AGENTS.md"), "# Custom Project Rules
+Keep builds green.
+").unwrap();
+        ag1.single_shot = true;
+        let sys_custom = ag1.system_message();
+        assert!(sys_custom.contains("# Custom Project Rules"));
+        assert!(sys_custom.contains("Keep builds green."));
     }
 
 
