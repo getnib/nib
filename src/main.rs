@@ -10003,7 +10003,7 @@ fn write_rpc_line(writer: &Arc<std::sync::Mutex<Box<dyn Write + Send>>>, payload
     }
 }
 
-fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: R, writer: W) -> i32 {
+fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: R, writer: W, parent: Option<&str>) -> i32 {
     let shared_writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>> =
         Arc::new(std::sync::Mutex::new(Box::new(writer)));
     let mut sessions: std::collections::HashMap<String, AcpSession> = std::collections::HashMap::new();
@@ -10095,7 +10095,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                     if let Some(g) = params["goal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         let st = params["goalStatus"].as_str();
                         let notify_goal = params["notifyGoal"].as_bool().unwrap_or(false);
-                        if let Err(e) = update_goal_state_in(&cwd, &state_dir, &sid, Some(Some(g)), st, None, notify_goal) {
+                        if let Err(e) = update_goal_state_in(&cwd, &state_dir, &sid, Some(Some(g)), st, parent, notify_goal) {
                             if let Some(rid) = id {
                                 write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
                             }
@@ -10103,7 +10103,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                         }
                     }
                 }
-                let mut agent = open_agent_with_state(&cwd, &state_dir, dir.clone(), true, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
+                let mut agent = open_agent_with_state(&cwd, &state_dir, dir.clone(), true, cfg.clone(), parent.map(str::to_owned), false, false).unwrap_or_else(|e| die(&e));
                 agent.quiet = true;
                 agent.color = false;
                 agent.cwd = cwd.clone();
@@ -10275,7 +10275,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                 };
                 let status = params["goalStatus"].as_str().or_else(|| params["status"].as_str());
                 let notify = params["notify"].as_bool().unwrap_or(true);
-                match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, None, notify) {
+                match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, parent, notify) {
                     Ok(res) => {
                         let wake = read_wake_state(&sess.dir);
                         write_rpc_line(&shared_writer, &json!({
@@ -10544,10 +10544,10 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
     0
 }
 
-fn cmd_acp(root: &Path) -> i32 {
+fn cmd_acp(root: &Path, parent: Option<&str>) -> i32 {
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
-    run_acp_loop(root, reader, io::stdout())
+    run_acp_loop(root, reader, io::stdout(), parent)
 }
 
 fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
@@ -11802,7 +11802,7 @@ fn main() {
         Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("wake") => cmd_wake(&root, &args[1..], parent),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
-        Some("--acp") => cmd_acp(&root),
+        Some("--acp") => cmd_acp(&root, parent.as_deref()),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
             0
@@ -13484,7 +13484,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
 
         // Step 1: initialize + session/new to obtain real sessionId, then drive set_model + prompt.
         let out_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(input.as_bytes()), SharedBuf(out_bytes.clone())), 0);
+        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(input.as_bytes()), SharedBuf(out_bytes.clone()), None), 0);
         let init_lines: Vec<Value> = String::from_utf8(out_bytes.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -13504,7 +13504,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 6, "method": "unknown/method", "params": {}})
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone()), Some("test-coordinator")), 0);
         handle.join().unwrap();
 
         let _r1 = req_rx.recv().unwrap();
@@ -13526,6 +13526,9 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             && v["params"]["update"]["content"]["text"] == "ACP finished cleanly."));
         let prompt_resp = rpc_lines.iter().find(|v| v["id"] == 5).unwrap();
         assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+        // Loading an ACP session must carry the launcher's parent through the completed turn.
+        let entry = registry_entry(&tmp.0.join(".nib/agents.jsonl"), &sid).unwrap();
+        assert_eq!(entry["parent"], "test-coordinator");
         let unknown_resp = rpc_lines.iter().find(|v| v["id"] == 6).unwrap();
         assert_eq!(unknown_resp["error"]["code"], -32601);
     }
@@ -13614,7 +13617,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "Initial ACP goal"}})
         );
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone()), None), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -13633,7 +13636,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_goal", "params": {"sessionId": &sid, "goal": "Edited ACP goal", "goalStatus": "paused"}})
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone()), None), 0);
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -16820,7 +16823,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "ACP wake goal"}})
         );
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone()), None), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -16840,7 +16843,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": &sid, "prompt": [{"type": "text", "text": "user interrupts early"}]}}),
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone()), None), 0);
 
         let acp_in3 = format!(
             "{}\n{}\n{}\n",
@@ -16850,7 +16853,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"sessionId": &sid, "isSelfWake": true, "prompt": [{"type": "text", "text": "[self-wake] ping"}]}}),
         );
         let out3 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone()), None), 0);
         handle.join().unwrap();
 
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
@@ -17098,7 +17101,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             }
         }
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(input1), BufWriter(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(input1), BufWriter(out1.clone()), None), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -17114,7 +17117,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         ];
         let input2 = acp_cron_reqs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(input2), BufWriter(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, io::Cursor::new(input2), BufWriter(out2.clone()), None), 0);
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
             .unwrap()
             .lines()
