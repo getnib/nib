@@ -10097,7 +10097,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, parent: Opti
                     if let Some(g) = params["goal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         let st = params["goalStatus"].as_str();
                         let notify_goal = params["notifyGoal"].as_bool().unwrap_or(false);
-                        if let Err(e) = update_goal_state_in(&cwd, &state_dir, &sid, Some(Some(g)), st, None, notify_goal) {
+                        if let Err(e) = update_goal_state_in(&cwd, &state_dir, &sid, Some(Some(g)), st, parent.as_deref(), notify_goal) {
                             if let Some(rid) = id {
                                 write_rpc_line(&shared_writer, &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":e}}));
                             }
@@ -10277,7 +10277,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, parent: Opti
                 };
                 let status = params["goalStatus"].as_str().or_else(|| params["status"].as_str());
                 let notify = params["notify"].as_bool().unwrap_or(true);
-                match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, None, notify) {
+                match update_goal_state_in(&sess.root, &sess.state_dir, sid, new_text, status, parent.as_deref(), notify) {
                     Ok(res) => {
                         let wake = read_wake_state(&sess.dir);
                         write_rpc_line(&shared_writer, &json!({
