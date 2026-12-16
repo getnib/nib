@@ -1769,9 +1769,38 @@ fn looks_like_cron_expr(raw: &str) -> bool {
     })
 }
 
+#[cfg(test)]
+const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
+    "NIB_STATE_DIR",
+    "NIB_ROOT",
+    "AGENTS_ROOT",
+    "NIB_AGENT",
+    "NIB_PARENT",
+    "NIB_API_BASE",
+    "NIB_API_FORMAT",
+    "NIB_API_KEY",
+    "NIB_MODEL",
+    "NIB_MODEL_CMD",
+    "NIB_REASONING_EFFORT",
+    "NIB_TAIL_EFFORT",
+    "NIB_TAIL_EFFORT_TURN",
+    "NIB_REQUIRE_WAKE_DECISION",
+    "NIB_WAKE_FIRE",
+    "NIB_EXTERNAL_WAKE_SCHEDULER",
+    "NIB_QUIET",
+    "NIB_WORKSPACE_CWD",
+];
+
+fn runtime_env_var(key: &str) -> Option<String> {
+    #[cfg(test)]
+    if ISOLATED_TEST_ENV_KEYS.contains(&key) {
+        return None;
+    }
+    env::var(key).ok()
+}
+
 fn external_wake_scheduler_enabled() -> bool {
-    env::var("NIB_EXTERNAL_WAKE_SCHEDULER")
-        .ok()
+    runtime_env_var("NIB_EXTERNAL_WAKE_SCHEDULER")
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
@@ -2204,7 +2233,7 @@ fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathB
 
 fn find_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    find_root_with(&cwd, &|k| env::var(k).ok())
+    find_root_with(&cwd, &runtime_env_var)
 }
 
 fn find_state_dir_with(root: &Path, launch_cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
@@ -2216,7 +2245,7 @@ fn find_state_dir_with(root: &Path, launch_cwd: &Path, get_env: &dyn Fn(&str) ->
 }
 
 fn find_state_dir(root: &Path, launch_cwd: &Path) -> PathBuf {
-    find_state_dir_with(root, launch_cwd, &|k| env::var(k).ok())
+    find_state_dir_with(root, launch_cwd, &runtime_env_var)
 }
 
 fn env_model_cmd(raw: Option<String>) -> Value {
@@ -2349,7 +2378,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
 
 #[cfg(test)]
 fn defaults() -> Value {
-    let mut c = defaults_with(&|k| env::var(k).ok());
+    let mut c = defaults_with(&runtime_env_var);
     c["require_wake_decision"] = json!(false);
     c
 }
@@ -2629,7 +2658,7 @@ fn load_config_env(root: &Path, home: Option<&Path>, overrides: &[(String, Strin
 
 fn load_config_in(root: &Path, state_dir: &Path, overrides: &[(String, String)]) -> Value {
     let home = home_dir();
-    load_config_env_in(root, state_dir, home.as_deref(), overrides, &|k| env::var(k).ok().filter(|v| !v.is_empty()))
+    load_config_env_in(root, state_dir, home.as_deref(), overrides, &|k| runtime_env_var(k).filter(|v| !v.is_empty()))
 }
 
 #[allow(dead_code)]
@@ -7806,7 +7835,7 @@ impl Agent {
             return res;
         }
         let explicit_proxy = self.cfg["_explicit_api_base"].as_bool() == Some(true)
-            || env::var("NIB_API_BASE").ok().is_some_and(|s| !s.trim().is_empty());
+            || runtime_env_var("NIB_API_BASE").is_some_and(|s| !s.trim().is_empty());
         let opencode_go_model = if explicit_proxy {
             None
         } else {
@@ -7857,7 +7886,7 @@ impl Agent {
         let mut key = if let Some(ref auth) = opencode_go_auth {
             auth.token.clone()
         } else {
-            env::var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default()
+            runtime_env_var(self.cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV)).unwrap_or_default()
         };
         let mut opencode_refreshed_on_401 = false;
         let opencode_session = if opencode_go_model.is_some() {
@@ -11336,7 +11365,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         die("empty task");
     }
     let dir = agents_dir_in(&state_dir).join(&name);
-    let is_self_wake = env::var("NIB_WAKE_FIRE").ok().as_deref() == Some("1");
+    let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
         if parsed.fresh {
@@ -11855,7 +11884,7 @@ fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
-    let parent = env::var("NIB_AGENT").ok().filter(|s| !s.trim().is_empty());
+    let parent = runtime_env_var("NIB_AGENT").filter(|s| !s.trim().is_empty());
     let root = find_root();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
@@ -16261,6 +16290,24 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         let lg_msgs = parse_transcript(&fs::read_to_string(&lgpath).unwrap()).unwrap();
         assert_eq!(lg_msgs.len(), 5);
         assert_eq!(lg_msgs, msgs[..5]);
+    }
+
+    #[test]
+    fn test_unit_tests_isolate_ambient_nib_session_env() {
+        let tmp = TempDir::new("env-isolation");
+        assert_eq!(find_state_dir(&tmp.0, &tmp.0), tmp.0.join(".nib"));
+        assert!(!external_wake_scheduler_enabled());
+        for key in [
+            "NIB_STATE_DIR",
+            "NIB_ROOT",
+            "NIB_API_BASE",
+            "NIB_MODEL",
+            "NIB_AGENT",
+            "NIB_WAKE_FIRE",
+            "NIB_EXTERNAL_WAKE_SCHEDULER",
+        ] {
+            assert_eq!(runtime_env_var(key), None, "{key} must be isolated in unit tests");
+        }
     }
 
     #[test]

@@ -18,7 +18,31 @@ fn check_goal_parent(load: bool) {
     fs::create_dir(&root).unwrap();
     let state = root.join(".nib");
     fs::create_dir(&state).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nib"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nib"));
+    for key in [
+        "NIB_STATE_DIR",
+        "NIB_ROOT",
+        "AGENTS_ROOT",
+        "NIB_API_BASE",
+        "NIB_API_FORMAT",
+        "NIB_API_KEY",
+        "NIB_MODEL",
+        "NIB_MODEL_CMD",
+        "NIB_REASONING_EFFORT",
+        "NIB_TAIL_EFFORT",
+        "NIB_TAIL_EFFORT_TURN",
+        "NIB_REQUIRE_WAKE_DECISION",
+        "NIB_AGENT",
+        "NIB_PARENT",
+        "NIB_WAKE_FIRE",
+        "NIB_EXTERNAL_WAKE_SCHEDULER",
+        "NIB_QUIET",
+        "NIB_WORKSPACE_CWD",
+        "NIB_WAKE_BIN",
+    ] {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd
         .arg("--acp")
         .current_dir(&root)
         .env("HOME", &root)
