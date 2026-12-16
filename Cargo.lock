@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "nibsh"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "base64",
  "libc",
