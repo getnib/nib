@@ -5268,6 +5268,8 @@ struct Agent {
     msgs: Vec<Value>,
     /// The transcript file as nib last read or wrote it.
     disk: String,
+    /// Byte length of `self.disk` known to be persisted identically in `transcript.last_good.jsonl`.
+    last_good_len: Option<usize>,
     /// The tail of `msgs` that is not on disk yet.
     pending: Vec<Value>,
     turn: u64,
@@ -5514,6 +5516,7 @@ impl Agent {
             let _ = fs::create_dir_all(self.dir.join("out"));
             self.disk = transcript_to_jsonl(&self.msgs);
             write_atomic(&tpath, &self.disk);
+            self.last_good_len = None;
             self.pending.clear();
             self.event("transcript_restored", json!({"msgs": self.msgs.len(), "reason": "missing_on_disk"}));
             return true;
@@ -5562,6 +5565,7 @@ impl Agent {
                 }
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
+                self.last_good_len = None;
                 true
             }
             Err(why) => {
@@ -5572,11 +5576,75 @@ impl Agent {
             }
         };
         if readable && !self.pending.is_empty() {
-            self.disk = transcript_to_jsonl(&self.msgs);
-            write_atomic(&tpath, &self.disk);
+            let delta = transcript_to_jsonl(&self.pending);
+            let can_append = !self.disk.is_empty()
+                && self.disk.ends_with('\n')
+                && fs::metadata(&tpath).is_ok_and(|m| m.len() == self.disk.len() as u64);
+            if can_append
+                && fs::OpenOptions::new()
+                    .append(true)
+                    .open(&tpath)
+                    .and_then(|mut f| f.write_all(delta.as_bytes()))
+                    .is_ok()
+            {
+                self.disk.push_str(&delta);
+            } else {
+                self.disk = transcript_to_jsonl(&self.msgs);
+                write_atomic(&tpath, &self.disk);
+                self.last_good_len = None;
+            }
             self.pending.clear();
         }
         readable
+    }
+
+    /// Persist `self.disk` to `transcript.last_good.jsonl`, appending only newly
+    /// added bytes whenever the existing snapshot is already an exact prefix.
+    fn sync_last_good_transcript(&mut self) {
+        if self.ephemeral {
+            return;
+        }
+        let lg_path = self.dir.join(LAST_GOOD_TRANSCRIPT);
+        let target_len = self.disk.len();
+        if let Some(prev_len) = self.last_good_len {
+            if prev_len <= target_len
+                && self.disk.is_char_boundary(prev_len)
+                && fs::metadata(&lg_path).is_ok_and(|m| m.len() == prev_len as u64)
+            {
+                if prev_len == target_len {
+                    return;
+                }
+                if fs::OpenOptions::new()
+                    .append(true)
+                    .open(&lg_path)
+                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[prev_len..]))
+                    .is_ok()
+                {
+                    self.last_good_len = Some(target_len);
+                    return;
+                }
+            }
+        }
+        if let Ok(existing) = fs::read_to_string(&lg_path) {
+            if existing == self.disk {
+                self.last_good_len = Some(target_len);
+                return;
+            }
+            if !existing.is_empty()
+                && existing.ends_with('\n')
+                && self.disk.starts_with(&existing)
+                && fs::OpenOptions::new()
+                    .append(true)
+                    .open(&lg_path)
+                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[existing.len()..]))
+                    .is_ok()
+            {
+                self.last_good_len = Some(target_len);
+                return;
+            }
+        }
+        write_atomic(&lg_path, &self.disk);
+        self.last_good_len = Some(target_len);
     }
 
     /// Bring the transcript file up to date, then write the meter and the
@@ -8131,9 +8199,7 @@ impl Agent {
             let (resp, streamed) = match self.call_model() {
                 Ok(v) => {
                     reverted_edit = false;
-                    if !self.ephemeral {
-                        write_atomic(&self.dir.join(LAST_GOOD_TRANSCRIPT), &self.disk);
-                    }
+                    self.sync_last_good_transcript();
                     v
                 }
                 Err(e) => {
@@ -8156,6 +8222,7 @@ impl Agent {
                                 }
                                 self.msgs = good_msgs;
                                 self.disk = good_raw;
+                                self.last_good_len = Some(self.disk.len());
                                 self.pending.clear();
                                 self.sub_session = None;
                                 self.codex_turn_state = None;
@@ -9250,6 +9317,7 @@ fn open_agent_with_state(
         cfg,
         msgs,
         disk,
+        last_good_len: None,
         pending: vec![],
         turn: prev_meta["turn"].as_u64().unwrap_or(0),
         tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
@@ -9346,6 +9414,7 @@ fn open_ephemeral_agent_with_state(root: &Path, state_dir: &Path, dir: PathBuf, 
         cfg,
         msgs: vec![],
         disk: String::new(),
+        last_good_len: None,
         pending: vec![],
         turn: 0,
         tok_in: 0,
@@ -10846,6 +10915,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.msgs.clear();
             agent.pending.clear();
             agent.disk.clear();
+            agent.last_good_len = None;
             agent.sub_session = None;
             agent.codex_session_id = new_uuid_v4(&agent.dir);
             agent.codex_turn_state = None;
@@ -11881,6 +11951,7 @@ mod tests {
             cfg,
             msgs,
             disk,
+            last_good_len: None,
             pending: vec![],
             turn: 0,
             tok_in: 0,
@@ -16129,6 +16200,105 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         assert_eq!(ag2.msgs.last().unwrap()["content"], "recovered_after_revert");
         let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(evs.contains("\"kind\":\"transcript_edit_reverted\""), "evs={evs}");
+    }
+
+    #[test]
+    fn test_transcript_and_last_good_append_in_place_across_turns() {
+        let tmp = TempDir::new("append-inplace");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("app");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, _rx, handle) = spawn_mock_http(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf step1\"}"}}]
+            }}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf step2\"}"}}]
+            }}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "all_done"}}], "usage": {"prompt_tokens": 30, "completion_tokens": 4}})),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "start"})]);
+        ag.cfg["step_turns"] = json!(1);
+        assert_eq!(ag.run(), 0);
+
+        let tpath = dir.join(TRANSCRIPT);
+        let lgpath = dir.join(LAST_GOOD_TRANSCRIPT);
+        #[cfg(unix)]
+        let (t_ino1, lg_ino1) = {
+            use std::os::unix::fs::MetadataExt;
+            (fs::metadata(&tpath).unwrap().ino(), fs::metadata(&lgpath).unwrap().ino())
+        };
+        let t_len1 = fs::metadata(&tpath).unwrap().len();
+        let lg_len1 = fs::metadata(&lgpath).unwrap().len();
+
+        // Reopen agent (cold start) and execute 2 more turns (prefix-append + fast-path append).
+        let mut ag2 = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        assert_eq!(ag2.run(), 0);
+        handle.join().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&tpath).unwrap().ino(), t_ino1, "transcript.jsonl should append in-place without full rewrite");
+            assert_eq!(fs::metadata(&lgpath).unwrap().ino(), lg_ino1, "transcript.last_good.jsonl should append in-place without full rewrite");
+        }
+        assert!(fs::metadata(&tpath).unwrap().len() > t_len1);
+        assert!(fs::metadata(&lgpath).unwrap().len() > lg_len1);
+
+        let msgs = parse_transcript(&fs::read_to_string(&tpath).unwrap()).unwrap();
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs.last().unwrap()["content"], "all_done");
+        let lg_msgs = parse_transcript(&fs::read_to_string(&lgpath).unwrap()).unwrap();
+        assert_eq!(lg_msgs.len(), 5);
+        assert_eq!(lg_msgs, msgs[..5]);
+    }
+
+    #[test]
+    fn test_transcript_last_good_rewrites_after_accepted_external_edit() {
+        let tmp = TempDir::new("last-good-rewrite");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("rew");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+
+        let (base, _rx, handle) = spawn_mock_http(vec![
+            (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf ok\"}"}}]
+            }}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "accepted_edit"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 4}})),
+        ]);
+
+        let mut cfg = defaults();
+        cfg["model"] = json!("test-model");
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+
+        let mut ag = test_agent(dir.clone(), cfg.clone(), vec![json!({"role": "user", "content": "original_start"})]);
+        ag.cfg["step_turns"] = json!(1);
+        assert_eq!(ag.run(), 0);
+
+        // Externally compact/rewrite transcript.jsonl so last_good is no longer a prefix.
+        let edited = transcript_to_jsonl(&[json!({"role": "user", "content": "compacted_start"})]);
+        fs::write(dir.join(TRANSCRIPT), &edited).unwrap();
+
+        let mut ag2 = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        assert_eq!(ag2.run(), 0);
+        handle.join().unwrap();
+
+        let lg_raw = fs::read_to_string(dir.join(LAST_GOOD_TRANSCRIPT)).unwrap();
+        assert_eq!(lg_raw, edited);
+        assert_eq!(ag2.msgs.last().unwrap()["content"], "accepted_edit");
     }
 
     #[test]
