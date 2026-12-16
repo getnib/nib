@@ -13685,6 +13685,53 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
     }
 
     #[test]
+    fn test_acp_session_never_touches_live_state_dir() {
+        let live = TempDir::new("live-state-sentinel");
+        let tmp = TempDir::new("acp-own-state");
+        let prev = env::var_os("NIB_STATE_DIR");
+        env::set_var("NIB_STATE_DIR", &live.0);
+        let (_base, _rx, handle) = spawn_mock_http(vec![]);
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(
+            tmp.0.join(".nib/config.json"),
+            json!({"model": "test-model", "api_base": "http://127.0.0.1:1", "api_format": "openai", "require_wake_decision": false}).to_string(),
+        )
+        .unwrap();
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cwd_s = tmp.0.to_string_lossy().into_owned();
+        let input = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": []}})
+        );
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(run_acp_loop(&tmp.0, None, io::Cursor::new(input.as_bytes()), Sink(out.clone())), 0);
+        handle.join().unwrap();
+        let lines: Vec<Value> = String::from_utf8(out.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let sid = lines.iter().find(|v| v["id"] == 2).unwrap()["result"]["sessionId"].as_str().unwrap().to_string();
+        assert!(tmp.0.join(".nib/agents").join(&sid).exists(), "session must live under the test temp state dir");
+        let touched: Vec<_> = fs::read_dir(&live.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+        match prev {
+            Some(v) => env::set_var("NIB_STATE_DIR", v),
+            None => env::remove_var("NIB_STATE_DIR"),
+        }
+        assert!(touched.is_empty(), "live NIB_STATE_DIR was touched: {touched:?}");
+    }
+
+    #[test]
     fn test_goal_primitive_cli_registry_repl_and_acp() {
         let tmp = TempDir::new("goal-primitive");
         let root = &tmp.0;
