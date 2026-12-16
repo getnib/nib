@@ -9191,6 +9191,8 @@ fn open_agent_with_state(
     };
     let registry: PathBuf = if registered { state_dir.join("agents.jsonl") } else { PathBuf::new() };
     let prev_meta = if msgs.is_empty() { Value::Null } else { read_meta(&dir) };
+    // A reloaded session keeps the parent it was started under.
+    let parent = parent.or_else(|| prev_meta["parent"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string));
     let prev_task = if msgs.is_empty() {
         String::new()
     } else {
@@ -10003,7 +10005,7 @@ fn write_rpc_line(writer: &Arc<std::sync::Mutex<Box<dyn Write + Send>>>, payload
     }
 }
 
-fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: R, writer: W) -> i32 {
+fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, parent: Option<String>, mut reader: R, writer: W) -> i32 {
     let shared_writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>> =
         Arc::new(std::sync::Mutex::new(Box::new(writer)));
     let mut sessions: std::collections::HashMap<String, AcpSession> = std::collections::HashMap::new();
@@ -10103,7 +10105,7 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
                         }
                     }
                 }
-                let mut agent = open_agent_with_state(&cwd, &state_dir, dir.clone(), true, cfg.clone(), None, false, false).unwrap_or_else(|e| die(&e));
+                let mut agent = open_agent_with_state(&cwd, &state_dir, dir.clone(), true, cfg.clone(), parent.clone(), false, false).unwrap_or_else(|e| die(&e));
                 agent.quiet = true;
                 agent.color = false;
                 agent.cwd = cwd.clone();
@@ -10544,10 +10546,10 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(root: &Path, mut reader: 
     0
 }
 
-fn cmd_acp(root: &Path) -> i32 {
+fn cmd_acp(root: &Path, parent: Option<String>) -> i32 {
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
-    run_acp_loop(root, reader, io::stdout())
+    run_acp_loop(root, parent, reader, io::stdout())
 }
 
 fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
@@ -11802,7 +11804,7 @@ fn main() {
         Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("wake") => cmd_wake(&root, &args[1..], parent),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
-        Some("--acp") => cmd_acp(&root),
+        Some("--acp") => cmd_acp(&root, parent),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
             0
@@ -13428,6 +13430,58 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
     }
 
     #[test]
+    fn test_acp_session_keeps_parent_on_new_and_load() {
+        let tmp = TempDir::new("acp-parent");
+        let reply = |n: u64| (200, json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": format!("done {n}")}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+        }));
+        let (base, _rx, handle) = spawn_mock_http(vec![reply(1), reply(2)]);
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        fs::write(
+            tmp.0.join(".nib/config.json"),
+            json!({"model": "test-model", "api_base": base, "api_format": "openai", "require_wake_decision": false}).to_string(),
+        )
+        .unwrap();
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |parent: Option<String>, reqs: Vec<Value>| -> Vec<Value> {
+            let input = reqs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+            let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            assert_eq!(run_acp_loop(&tmp.0, parent, io::Cursor::new(input.into_bytes()), Buf(out.clone())), 0);
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let cwd_s = tmp.0.to_string_lossy().into_owned();
+        let prompt = |id: u64, sid: &str| json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}});
+
+        // A session started by agent "boss" records boss as its parent.
+        let lines = run(Some("boss".into()), vec![
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": []}}),
+        ]);
+        let sid = lines.iter().find(|v| v["id"] == 2).unwrap()["result"]["sessionId"].as_str().unwrap().to_string();
+        run(Some("boss".into()), vec![json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}), prompt(4, &sid)]);
+        let dir = tmp.0.join(".nib/agents").join(&sid);
+        assert_eq!(read_meta(&dir)["parent"], "boss");
+
+        // A later server without NIB_AGENT reloads the session and keeps the recorded parent.
+        run(None, vec![json!({"jsonrpc": "2.0", "id": 5, "method": "session/load", "params": {"sessionId": &sid, "cwd": &cwd_s}}), prompt(6, &sid)]);
+        handle.join().unwrap();
+        assert_eq!(read_meta(&dir)["parent"], "boss");
+        let reg = registry_entry(&tmp.0.join(".nib/agents.jsonl"), &sid).unwrap();
+        assert_eq!(reg["parent"], "boss");
+    }
+
+    #[test]
     fn test_acp_stdio_jsonrpc_roundtrip() {
         let tmp = TempDir::new("acp-roundtrip");
         let (base, req_rx, handle) = spawn_mock_http(vec![
@@ -13484,7 +13538,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
 
         // Step 1: initialize + session/new to obtain real sessionId, then drive set_model + prompt.
         let out_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(input.as_bytes()), SharedBuf(out_bytes.clone())), 0);
+        assert_eq!(run_acp_loop(&tmp.0, None, io::Cursor::new(input.as_bytes()), SharedBuf(out_bytes.clone())), 0);
         let init_lines: Vec<Value> = String::from_utf8(out_bytes.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -13504,7 +13558,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 6, "method": "unknown/method", "params": {}})
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(&tmp.0, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(&tmp.0, None, io::Cursor::new(session_msgs.as_bytes()), SharedBuf(out2.clone())), 0);
         handle.join().unwrap();
 
         let _r1 = req_rx.recv().unwrap();
@@ -13614,7 +13668,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "Initial ACP goal"}})
         );
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -13633,7 +13687,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_goal", "params": {"sessionId": &sid, "goal": "Edited ACP goal", "goalStatus": "paused"}})
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -16820,7 +16874,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": &cwd_s, "mcpServers": [], "goal": "ACP wake goal"}})
         );
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(acp_in1.as_bytes()), SharedBuf(out1.clone())), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -16840,7 +16894,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": &sid, "prompt": [{"type": "text", "text": "user interrupts early"}]}}),
         );
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(acp_in2.as_bytes()), SharedBuf(out2.clone())), 0);
 
         let acp_in3 = format!(
             "{}\n{}\n{}\n",
@@ -16850,7 +16904,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"sessionId": &sid, "isSelfWake": true, "prompt": [{"type": "text", "text": "[self-wake] ping"}]}}),
         );
         let out3 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(acp_in3.as_bytes()), SharedBuf(out3.clone())), 0);
         handle.join().unwrap();
 
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
@@ -17098,7 +17152,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             }
         }
         let out1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(input1), BufWriter(out1.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(input1), BufWriter(out1.clone())), 0);
         let lines1: Vec<Value> = String::from_utf8(out1.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -17114,7 +17168,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         ];
         let input2 = acp_cron_reqs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
         let out2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        assert_eq!(run_acp_loop(root, io::Cursor::new(input2), BufWriter(out2.clone())), 0);
+        assert_eq!(run_acp_loop(root, None, io::Cursor::new(input2), BufWriter(out2.clone())), 0);
         let lines2: Vec<Value> = String::from_utf8(out2.lock().unwrap().clone())
             .unwrap()
             .lines()
