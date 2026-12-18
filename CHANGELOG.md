@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Public face & release packaging:** README leads with the demo GIF and one link row (website, walkthrough, docs, CLI reference, benchmarks, verified results, knowledge graph, changelog); landing page fixes stale "ten primitives" copy and links the walkthrough and trace pages; trace/walkthrough links to removed examples point to the `v0.2.1` tag. Linux release binaries are built on Ubuntu 22.04 (glibc 2.35+, runs on Debian 12) instead of Ubuntu 24.04; Windows arm64 (`aarch64-pc-windows-msvc`) binaries are published and `install.ps1` picks x86_64 or arm64 from `PROCESSOR_ARCHITECTURE`; `install.sh` fails clearly when a downloaded binary cannot run on the host.
+- **Examples:** `examples/kg/watch.py` maps new git commits to components (plus transitive `depends_on` dependents) and writes idempotent `run` events; `examples/skills/bug-hunting/SKILL.md` drives the five-stage target → detect → validate → reproduce → patch loop with `examples/kg/kg.py`.
+
 ## v0.2.15
 
 - **Prune: Codex WebSocket transport removed** (`src/ws.rs`, `codex_ws` / `NIB_CODEX_WS`). `codex/*` uses the HTTP SSE path it already fell back to. Extra-CA support (`NIB_CA_FILE` / `SSL_CERT_FILE`) moved to `src/tls.rs`. Harness code (non-test lines) goes from 16,616 to 15,330 (all source incl. tests: 26,721 to 24,810).
