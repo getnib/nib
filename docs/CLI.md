@@ -42,7 +42,7 @@ A task sent to an agent that is already running is a **message**: it arrives bef
 nib goal [-n NAME] [--status active|done|paused | --clear] [--no-ping] [--json] [text|@file|-]
 ```
 
-Reads or sets the chat-scoped goal in `.nib/agents/NAME/goal.md`, mirrored as `goal` / `goal_status` in `.nib/agents/<name>/meta.json`, `.nib/agents.jsonl` and ACP. Setting the goal delivers one plain user message into `transcript.jsonl` (`--no-ping` skips it). `--clear` removes the goal and cannot be combined with goal text. `nib goal` never sends automated reminders and never checks completion: the agent manages the goal itself.
+Reads or sets the chat-scoped goal in `.nib/agents/NAME/goal.md`, mirrored as `goal` / `goal_status` in `.nib/agents/<name>/meta.json`, `.nib/agents.jsonl` and ACP. Setting the goal delivers one plain user message into `transcript.jsonl` (`--no-ping` skips it). `--clear` removes the goal and cannot be combined with goal text. To close an active goal, the agent ends a final reply with `<!-- GOAL_COMPLETE -->` on a line of its own (`<!-- GOAL_CANCELLED -->` clears the goal; cancel wins if both appear); quoting either marker mid-line does nothing. A goal file with the line `<!-- nib:ongoing -->` is never closed by a marker, and paused or done goals are left alone. `nib goal` never sends automated reminders and never polls for completion: the agent manages the goal itself.
 
 ## `nib wake`
 
