@@ -59,7 +59,7 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 
 ## `nib --acp`
 
-Speaks the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 over stdio) so an editor or orchestrator can drive `nib` with its single `bash` tool and `.nib/` state. It exposes the goal (`session/get_goal`, `session/set_goal`, `goal_update`) and the self-wake (`nib/wake_get`, `nib/wake_set`, `wake_update`) in addition to turns. Editor setup examples are in the [README](../README.md#editor-and-acp).
+Speaks the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 over stdio) so an editor or orchestrator can drive `nib` with its `bash` tool (`view_image` included) and `.nib/` state. It exposes the goal (`session/get_goal`, `session/set_goal`, `goal_update`) and the self-wake (`nib/wake_get`, `nib/wake_set`, `wake_update`) in addition to turns. Editor setup examples are in the [README](../README.md#editor-and-acp).
 
 ## Interactive session
 
