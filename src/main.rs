@@ -690,7 +690,11 @@ fn sail_input_from_chat(msgs: &[Value], send_reasoning: bool) -> Vec<Value> {
                         continue;
                     }
                     let args = match &f["arguments"] {
-                        Value::String(s) => s.clone(),
+                        // Sail rejects a call whose arguments are not JSON; old transcripts
+                        // can hold truncated or plain-text ones, so wrap those as a string.
+                        Value::String(s) if serde_json::from_str::<Value>(s).is_ok() => s.clone(),
+                        Value::String(s) if s.trim().is_empty() => "{}".into(),
+                        Value::String(s) => json!({"raw_arguments": s}).to_string(),
                         Value::Null => "{}".into(),
                         v => v.to_string(),
                     };
@@ -19557,6 +19561,13 @@ Keep builds green.
         let items2 = sail_input_from_chat(&more, true);
         assert_eq!(&items2[..items.len()], &items[..]);
         assert!(sail_input_from_chat(&msgs, false).iter().all(|i| i["type"] != "reasoning"));
+        // Non-JSON arguments from old transcripts are wrapped so Sail accepts them.
+        let bad = vec![json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "x", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"ls"}},
+            {"id": "y", "type": "function", "function": {"name": "bash", "arguments": ""}}]})];
+        let items = sail_input_from_chat(&bad, true);
+        assert_eq!(serde_json::from_str::<Value>(items[0]["arguments"].as_str().unwrap()).unwrap()["raw_arguments"], "{\"command\": \"ls");
+        assert_eq!(items[1]["arguments"], "{}");
     }
 
     #[test]
