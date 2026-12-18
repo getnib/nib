@@ -1,0 +1,121 @@
+# CLI reference
+
+One binary. Everything it keeps is under `.nib/` (or `$NIB_STATE_DIR`). Run `nib --help` for the short version; this page is the long one.
+
+## Synopsis
+
+```text
+nib                                            interactive session (when stdin/stdout are a terminal)
+nib -i [-n NAME] [-m MODEL] [--fresh]          start the interactive session explicitly
+nib [-n NAME] [-m MODEL] [--fresh] [--no-tools] <task|@file|->
+                                               run one task and exit when it ends; `-` reads the task from stdin
+nib -p ...                                     the same, explicitly (print mode)
+nib -n <name> "task" &                         start an agent in the background
+nib goal [-n NAME] [--status S|--clear] [text|@file|-]
+                                               read or set the chat-scoped goal.md
+nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--json]
+                                               one-shot self-wake only
+nib --acp                                      Agent Client Protocol server (JSON-RPC over stdio)
+nib -V | --version                             print the version
+nib -h | --help                                print the built-in help
+```
+
+The command is always `nib`. The task is text, `@file`, or `-` for stdin.
+
+## Global flags
+
+| Flag | Meaning |
+| --- | --- |
+| `-n`, `--name NAME` | The agent, kept in `.nib/agents/NAME` (default: `main`). |
+| `-m`, `--model MODEL` | Model ID or subscription prefix: `claude/*`, `agy/*`, `codex/*`, `opencode-go/*`, `sail/<model>`, or an API model ID. |
+| `-i`, `--interactive` | Force the interactive session. |
+| `-p`, `--print` | Force a single task run, even in a terminal. |
+| `--fresh` | Drop the agent's transcript and meter before it starts. |
+| `--no-tools` | Omit the `bash` tool schema and answer in one turn. |
+| `key=value` | Override any setting for this run: `max_turns=0`, `api_base=...`, `context_window=...`, ... See [Settings](../README.md#settings). |
+
+A task sent to an agent that is already running is a **message**: it arrives before that agent's next model step and the command returns at once. A task sent to a stopped agent wakes it and continues from its transcript.
+
+## `nib goal`
+
+```text
+nib goal [-n NAME] [--status active|done|paused | --clear] [--no-ping] [--json] [text|@file|-]
+```
+
+Reads or sets the chat-scoped goal in `.nib/agents/NAME/goal.md`, mirrored as `goal` / `goal_status` in `.nib/agents/<name>/meta.json`, `.nib/agents.jsonl` and ACP. Setting the goal delivers one plain user message into `transcript.jsonl` (`--no-ping` skips it). `--clear` removes the goal and cannot be combined with goal text. `nib goal` never sends automated reminders and never checks completion: the agent manages the goal itself.
+
+## `nib wake`
+
+```text
+nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]
+```
+
+Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, `2h`, `1d`. State lives in `.nib/agents/NAME/wake.json` and surfaces as `next_wake_at`, `next_wake_at_ms`, `next_wake_reason` in `meta.json` and `.nib/agents.jsonl`.
+
+- Repeatable crons are intentionally disabled; there is no `--every`/`--cron`.
+- In standalone mode `nib` spawns a lightweight detached one-shot timer. `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` leaves timing to an external host. `NIB_WAKE_BIN` points at an alternate wake handler.
+- Any incoming external message (a ping, a new task) cancels the pending wake automatically, so there is no duplicate turn.
+- An agent can also arm a wake by ending a reply with a visible line: `next wake: <ISO-8601 | in 12m> (reason: ...)`.
+
+## `nib --acp`
+
+Speaks the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC 2.0 over stdio) so an editor or orchestrator can drive `nib` with its single `bash` tool and `.nib/` state. It exposes the goal (`session/get_goal`, `session/set_goal`, `goal_update`) and the self-wake (`nib/wake_get`, `nib/wake_set`, `wake_update`) in addition to turns. Editor setup examples are in the [README](../README.md#editor-and-acp).
+
+## Interactive session
+
+Streams the reply, prints each command before running it, and Ctrl+C stops the current turn without leaving the session.
+
+| Input | Effect |
+| --- | --- |
+| `/help` (`/h`, `/?`) | Built-in command list. |
+| `/diff` | Show `git status` and `git diff` in the workspace. |
+| `/cost` | Show tokens, cached tokens, cost and transcript size. |
+| `/model [NAME]` | Show or switch the model for the next turn. |
+| `/goal [TEXT\|status S\|clear]` | Read, set or update the chat goal. |
+| `/wake [DUR\|ISO [REASON]\|clear]` | Show, arm or clear the one-shot self-wake. |
+| `/clear` | Reset the conversation history for a new task. |
+| `/exit`, `/quit` | Save state and exit. |
+| `!<cmd>` | Run a local shell command without calling the model. |
+| `<line>\` | Continue the prompt across multiple lines. |
+
+## Environment variables
+
+| Variable | Meaning |
+| --- | --- |
+| `NIB_MODEL` | Default model (`-m` wins). |
+| `NIB_ROOT` | Project root; rules and `.nib/` are resolved from here. Defaults to the directory where you launched `nib`. |
+| `NIB_STATE_DIR` | Override only where state goes (default `<root>/.nib`). |
+| `NIB_API_BASE`, `NIB_API_KEY`, `NIB_API_FORMAT` | OpenAI- or Anthropic-compatible endpoint, key and wire format. |
+| `NIB_MODEL_CMD` | Command that receives the request JSON on stdin and writes the response JSON on stdout. |
+| `NIB_REASONING_EFFORT` | `low`, `medium`, `high` where the provider supports it. |
+| `NIB_AGENT` | The agent name stamped into registry entries and child processes. |
+| `NIB_REQUIRE_WAKE_DECISION` | `1` (default) blocks stopping without a wake decision; `0` disables. |
+| `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |
+| `NIB_WAKE_BIN` | Alternate wake timer executable. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses the signed-in `claude`, `codex`, `agy` and `opencode` CLIs without a key. |
+| `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
+
+Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
+
+## Files and state
+
+```text
+.nib/
+  agents.jsonl              registry: one line per agent (name, pid, parent, task, status, goal, next_wake_*)
+  AGENTS.md                 nib's short built-in intro (docs/default-agents.md)
+  config.json               settings
+  agents/<name>/
+    transcript.jsonl        the conversation, one message per line (editable under the lock)
+    transcript.lock         lock for transcript edits
+    goal.md                 chat-scoped goal document
+    wake.json               scheduled self-wake state (if armed)
+    meta.json               the meter: age_s, turn, status, tokens, ctx_pct, cost_usd, edits, goal, wake
+    events.jsonl            transcript edit and goal/wake event log
+    AGENTS.md               this agent's rules (optional)
+    inbox/                  plain folder, yours to use
+    out/                    full tool output when truncated
+```
+
+`.nib/` is a free folder: `nib` owns `agents/` and `agents.jsonl`, you may add anything else. Stop an agent by killing the pid in the registry. Read the meter with `jq . .nib/agents/<name>/meta.json`, the registry with `jq -c . .nib/agents.jsonl`.
+
+See also: [Primitives](PRIMITIVES.md) · [Concepts](CONCEPTS.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).

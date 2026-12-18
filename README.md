@@ -31,6 +31,7 @@ A smart agent can figure out everything from the goal alone, so the harness must
 <p align="center">
   <a href="https://getnib.github.io/nib/">Website</a> ·
   <a href="docs/README.md">Docs</a> ·
+  <a href="docs/CLI.md">CLI reference</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
   <a href="docs/PROOF.md">Verified results</a> ·
   <a href="docs/knowledge-graph.md">Knowledge graph</a> ·
