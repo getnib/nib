@@ -2229,6 +2229,12 @@ const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
     "NIB_EXTERNAL_WAKE_SCHEDULER",
     "NIB_QUIET",
     "NIB_WORKSPACE_CWD",
+    "NIB_ADVISOR_BRIDGE",
+    "NIB_ADVISOR_MODEL",
+    "NIB_ADVISOR_SEAT",
+    "NIB_ADVISOR_BUDGET_USD",
+    "NIB_ADVISOR_LEARN",
+    "NIB_ORG",
 ];
 
 fn runtime_env_var(key: &str) -> Option<String> {
@@ -7148,6 +7154,223 @@ impl Agent {
         msgs
     }
 
+    fn advisor_cfg(&self) -> Option<AdvisorCfg> {
+        advisor_cfg_with(&self.cfg, &runtime_env_var)
+    }
+
+    /// API-equivalent dollars this chat has spent on advisors (kept in by_model, so it survives resume).
+    fn advisor_spent_usd(&self) -> f64 {
+        self.by_model
+            .iter()
+            .filter(|(k, _)| k.starts_with("advisor:"))
+            .map(|(_, s)| s.api_cost_usd)
+            .sum()
+    }
+
+    /// The advisor tool: the driver's own proposal is logged first, then the
+    /// seat is asked unless the adaptive policy samples it out, within the
+    /// per-chat budget, metered at the API-equivalent price.
+    fn advisor_call(&mut self, args: &Value) -> String {
+        let Some(a) = self.advisor_cfg() else {
+            return "error: no advisor configured".into();
+        };
+        let question = args["question"].as_str().unwrap_or("").trim().to_string();
+        let proposal = args["proposal"].as_str().unwrap_or("").trim().to_string();
+        let context = args["context"].as_str().unwrap_or("").trim().to_string();
+        let dt = args["decision_type"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if question.is_empty() || proposal.is_empty() {
+            return "error: advisor needs question and your own proposal (write your answer first)"
+                .into();
+        }
+        let dt_ok = dt.len() <= 64
+            && dt.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && dt
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !dt_ok {
+            return "error: decision_type must be a short word such as verdict, plan, review or triage".into();
+        }
+        let spent = self.advisor_spent_usd();
+        if a.budget_usd > 0.0 && spent >= a.budget_usd {
+            self.event("advisor", json!({"seat": a.seat, "model": a.model, "decision_type": dt, "skipped": "budget", "spent_usd": spent}));
+            return format!(
+                "[advisor budget exhausted: ${spent:.4} of ${:.2} for this chat] Your proposal stands; decide yourself.",
+                a.budget_usd
+            );
+        }
+        let situation = format!(
+            "Decision type: {dt}\n\nQuestion:\n{question}\n\nContext:\n{}\n\nAnswer directly: your recommended decision first, then the key reasons.",
+            if context.is_empty() { "(none)" } else { &context }
+        );
+        let t0 = Instant::now();
+        self.bg += 1;
+        let stem = self
+            .dir
+            .join("out")
+            .join(format!("advisor-{}-{}", self.turn, self.bg));
+        let _ = fs::create_dir_all(self.dir.join("out"));
+        let usage_path = stem.with_extension("usage.json");
+        let (answer, called, source, pair_id, policy, err) = if a.learn.is_empty() {
+            match advisor_bridge_ask(&a.bridge, &a.model, &situation, a.timeout_s) {
+                Ok((ans, u)) => {
+                    let _ = fs::write(&usage_path, u.to_string());
+                    (
+                        ans,
+                        true,
+                        "advisor".to_string(),
+                        Value::Null,
+                        Value::Null,
+                        None,
+                    )
+                }
+                Err(e) => (
+                    String::new(),
+                    true,
+                    "error".into(),
+                    Value::Null,
+                    Value::Null,
+                    Some(e),
+                ),
+            }
+        } else {
+            let proposal_path = stem.with_extension("proposal.txt");
+            let _ = fs::write(&proposal_path, &proposal);
+            let exe = env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "nib".into());
+            let relay = format!(
+                "{} __advisor-relay {} {} {}",
+                sh_quote(&exe),
+                sh_quote(&a.bridge),
+                sh_quote(&a.model),
+                sh_quote(&usage_path.to_string_lossy())
+            );
+            let mut c = Command::new(&a.learn[0]);
+            c.args(&a.learn[1..]).args([
+                "ask",
+                "--org",
+                &a.org,
+                "--chat",
+                &self.name,
+                "--type",
+                &dt,
+                "--advisor",
+                &a.model,
+                "--situation",
+                "-",
+                "--proposal",
+                &format!("@{}", proposal_path.to_string_lossy()),
+                "--cmd",
+                &relay,
+            ]);
+            c.env("NIB_ADVISOR_TIMEOUT_S", a.timeout_s.to_string());
+            match self.run_command_with_timeout(
+                &mut c,
+                situation.as_bytes(),
+                Duration::from_secs(a.timeout_s + 60),
+            ) {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                    let parsed = stdout.lines().rev().find_map(|l| {
+                        serde_json::from_str::<Value>(l.trim())
+                            .ok()
+                            .filter(Value::is_object)
+                    });
+                    match parsed {
+                        Some(v) if o.code == Some(0) => (
+                            v["answer"].as_str().unwrap_or("").to_string(),
+                            v["called"].as_bool().unwrap_or(false),
+                            v["source"].as_str().unwrap_or("advisor").to_string(),
+                            v["pair_id"].clone(),
+                            v["policy"].clone(),
+                            None,
+                        ),
+                        _ => {
+                            let e = format!(
+                                "advisor_learn exited {:?}: {}",
+                                o.code,
+                                truncate(String::from_utf8_lossy(&o.stderr).trim(), 300)
+                            );
+                            // The proposal is logged; a failed seat call still costs nothing we can see.
+                            (
+                                String::new(),
+                                true,
+                                "error".into(),
+                                Value::Null,
+                                Value::Null,
+                                Some(e),
+                            )
+                        }
+                    }
+                }
+                Err(e) => (
+                    String::new(),
+                    true,
+                    "error".into(),
+                    Value::Null,
+                    Value::Null,
+                    Some(e),
+                ),
+            }
+        };
+        let usage = fs::read_to_string(&usage_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let cost = usage.as_ref().and_then(|u| advisor_api_cost(&a.model, u));
+        if let Some(u) = usage.as_ref() {
+            let e = self
+                .by_model
+                .entry(format!("advisor:{}", a.model))
+                .or_default();
+            e.turns += 1;
+            e.tok_in += u["prompt_tokens"].as_u64().unwrap_or(0);
+            e.tok_cached += u["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            e.tok_out += u["completion_tokens"].as_u64().unwrap_or(0);
+            e.api_cost_usd += cost.unwrap_or(0.0);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        self.event(
+            "advisor",
+            json!({"seat": a.seat, "model": a.model, "decision_type": dt, "called": called, "source": source,
+                   "pair_id": pair_id, "policy": policy, "api_equivalent_usd": cost, "seconds": (secs * 10.0).round() / 10.0,
+                   "error": err}),
+        );
+        if let Some(e) = err {
+            return format!(
+                "error: advisor {} failed: {e}. Your proposal stands unless you retry.",
+                a.seat
+            );
+        }
+        let budget = if a.budget_usd > 0.0 {
+            format!(" of ${:.2}", a.budget_usd)
+        } else {
+            String::new()
+        };
+        let spent = self.advisor_spent_usd();
+        let pol = match policy["mode"].as_str() {
+            Some(m) => format!(" | policy {m} {}/{}", policy["agree"], policy["n"]),
+            None => String::new(),
+        };
+        if !called {
+            return format!(
+                "[advisor {} skipped by audit sampling{pol}] Your proposal stands:\n{proposal}",
+                a.seat
+            );
+        }
+        format!(
+            "[advisor {}/{} | {source}{pol} | ${:.4} | chat ${spent:.4}{budget}]\n{answer}",
+            a.seat,
+            a.model,
+            cost.unwrap_or(0.0)
+        )
+    }
+
     fn openai_tools(&self) -> Vec<Value> {
         if self.cfg["no_tools"].as_bool() == Some(true) {
             return vec![];
@@ -7170,6 +7393,18 @@ impl Agent {
                 }, "required": ["path"]}
             }}),
         ];
+        if let Some(a) = self.advisor_cfg() {
+            tools.push(json!({"type": "function", "function": {
+                "name": "advisor",
+                "description": format!("Ask the {} advisor ({}) about a hard decision. Write your own answer in `proposal` first; it is logged and compared with the advisor's. Costs from a per-chat budget; once you agree with the advisor often, most calls return your proposal.", a.seat, a.model),
+                "parameters": {"type": "object", "properties": {
+                    "question": {"type": "string", "description": "the decision to make, self-contained"},
+                    "context": {"type": "string", "description": "facts, evidence and constraints the advisor needs"},
+                    "decision_type": {"type": "string", "description": "one word: verdict, plan, review, triage, ..."},
+                    "proposal": {"type": "string", "description": "your own proposed answer, written before asking"}
+                }, "required": ["question", "decision_type", "proposal"]}
+            }}));
+        }
         tools.extend(self.mcp.openai_tools());
         tools
     }
@@ -10471,6 +10706,14 @@ impl Agent {
                         }
                         o
                     }
+                } else if tool_name == "advisor" && self.advisor_cfg().is_some() {
+                    if !self.quiet && !self.interactive && self.acp_sink.is_none() {
+                        eprintln!(
+                            "$ advisor {}",
+                            truncate(args["question"].as_str().unwrap_or(""), 200)
+                        );
+                    }
+                    self.advisor_call(&args)
                 } else if self.mcp.has_tool(tool_name) {
                     let mcp_args = match &f["arguments"] {
                         Value::String(s) if s.trim().is_empty() => json!({}),
@@ -14200,6 +14443,150 @@ fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
     run_wake_wait(&root, &state_dir, &name, at_ms, &token)
 }
 
+/// One advisor seat: an OpenAI-compatible bridge (the hub's :18794/:18796/:18797
+/// pattern, one sleeping box per seat) plus the per-chat budget and the
+/// advisor_learn.py logger. From `advisor` in config, then NIB_ADVISOR_* env.
+#[derive(Clone, Debug, PartialEq)]
+struct AdvisorCfg {
+    seat: String,
+    bridge: String,
+    model: String,
+    budget_usd: f64,
+    org: String,
+    learn: Vec<String>,
+    timeout_s: u64,
+}
+
+fn advisor_cfg_with(cfg: &Value, get_env: &dyn Fn(&str) -> Option<String>) -> Option<AdvisorCfg> {
+    let a = &cfg["advisor"];
+    let pick = |key: &str, env_key: &str| -> String {
+        get_env(env_key)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| a[key].as_str().map(String::from))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let bridge = pick("bridge", "NIB_ADVISOR_BRIDGE");
+    let model = pick("model", "NIB_ADVISOR_MODEL");
+    if bridge.is_empty() || model.is_empty() {
+        return None;
+    }
+    let seat = Some(pick("seat", "NIB_ADVISOR_SEAT"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| model.split('/').next().unwrap_or("advisor").to_string());
+    let budget_usd = get_env("NIB_ADVISOR_BUDGET_USD")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .or_else(|| a["budget_usd"].as_f64())
+        .unwrap_or(0.0);
+    let org = Some(pick("org", "NIB_ORG"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nib".into());
+    let learn = match get_env("NIB_ADVISOR_LEARN").filter(|s| !s.trim().is_empty()) {
+        Some(path) => vec!["python3".to_string(), path.trim().to_string()],
+        None => match &a["learn"] {
+            Value::String(s) if !s.trim().is_empty() => {
+                vec!["python3".to_string(), s.trim().to_string()]
+            }
+            Value::Array(v) => v
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect(),
+            _ => vec![],
+        },
+    };
+    Some(AdvisorCfg {
+        seat,
+        bridge,
+        model,
+        budget_usd,
+        org,
+        learn,
+        timeout_s: a["timeout_s"].as_u64().unwrap_or(600).max(1),
+    })
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Ask an OpenAI-compatible advisor bridge once. Returns the answer text and the usage object.
+fn advisor_bridge_ask(
+    bridge: &str,
+    model: &str,
+    prompt: &str,
+    timeout_s: u64,
+) -> Result<(String, Value), String> {
+    let base = bridge.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+    let body =
+        json!({"model": model, "stream": false, "messages": [{"role": "user", "content": prompt}]});
+    let http = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_s))
+        .build();
+    let v: Value = match http.post(&url).send_json(&body) {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| format!("advisor bridge body: {e}"))?,
+        Err(ureq::Error::Status(code, r)) => {
+            return Err(format!(
+                "advisor bridge HTTP {code}: {}",
+                truncate(&r.into_string().unwrap_or_default(), 300)
+            ))
+        }
+        Err(e) => return Err(format!("advisor bridge: {e}")),
+    };
+    let answer = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok((answer, v["usage"].clone()))
+}
+
+/// API-equivalent price of one advisor answer, from its token usage. None when the model has no list price.
+fn advisor_api_cost(model: &str, usage: &Value) -> Option<f64> {
+    let pi = usage["prompt_tokens"].as_u64().unwrap_or(0);
+    let pc = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let po = usage["completion_tokens"].as_u64().unwrap_or(0);
+    let (cw, cw5, cw1h) = usage_cache_write_breakdown(usage);
+    compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po)
+}
+
+/// `nib __advisor-relay BRIDGE MODEL USAGE_FILE`: the advisor command that
+/// advisor_learn.py runs. Prompt on stdin, answer on stdout, usage to the file.
+fn cmd_advisor_relay(args: &[String]) -> i32 {
+    let [bridge, model, usage_file, ..] = args else {
+        eprintln!("usage: nib __advisor-relay BRIDGE MODEL USAGE_FILE");
+        return 2;
+    };
+    let mut prompt = String::new();
+    if io::stdin().read_to_string(&mut prompt).is_err() {
+        return 2;
+    }
+    let timeout = runtime_env_var("NIB_ADVISOR_TIMEOUT_S")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    match advisor_bridge_ask(bridge, model, &prompt, timeout) {
+        Ok((answer, usage)) => {
+            let _ = fs::write(usage_file, usage.to_string());
+            print!("{answer}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
@@ -14222,6 +14609,7 @@ fn main() {
         Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("wake") => cmd_wake(&root, &args[1..], parent),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
+        Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
         Some("-V") | Some("--version") => {
             println!("nib {}", env!("CARGO_PKG_VERSION"));
@@ -23825,5 +24213,160 @@ Keep builds green.
             .to_lowercase()
             .contains("pong"));
         assert!(u["cost_usd"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn advisor_cfg_from_config_and_env() {
+        let mut cfg = defaults();
+        assert_eq!(advisor_cfg_with(&cfg, &|_| None), None);
+        cfg["advisor"] = json!({"bridge": "http://127.0.0.1:18796", "model": "claude-sonnet-5-5", "budget_usd": 2.5,
+                                "learn": "/opt/advisor_learn.py"});
+        let a = advisor_cfg_with(&cfg, &|_| None).unwrap();
+        assert_eq!(
+            (a.seat.as_str(), a.org.as_str(), a.budget_usd),
+            ("claude-sonnet-5-5", "nib", 2.5)
+        );
+        assert_eq!(a.learn, vec!["python3", "/opt/advisor_learn.py"]);
+        let env = |k: &str| match k {
+            "NIB_ADVISOR_SEAT" => Some("claude".to_string()),
+            "NIB_ADVISOR_BUDGET_USD" => Some("0.5".to_string()),
+            "NIB_ORG" => Some("secbot".to_string()),
+            _ => None,
+        };
+        let a = advisor_cfg_with(&cfg, &env).unwrap();
+        assert_eq!(
+            (a.seat.as_str(), a.org.as_str(), a.budget_usd),
+            ("claude", "secbot", 0.5)
+        );
+        assert!(
+            (advisor_api_cost(
+                "claude-sonnet-5-5",
+                &json!({"prompt_tokens": 1_000_000, "completion_tokens": 100_000})
+            )
+            .unwrap()
+                - 3.0)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn advisor_tool_on_sail_driver_meters_and_budgets() {
+        let usage = json!({"input_tokens": 500, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 10});
+        let (base, rx, handle) = spawn_mock_http(vec![
+            (
+                202,
+                json!({"id": "r1", "status": "completed", "service_tier": "flex", "output": [
+                {"type": "function_call", "call_id": "adv1", "name": "advisor",
+                 "arguments": "{\"question\":\"Ship it?\",\"decision_type\":\"verdict\",\"proposal\":\"yes\",\"context\":\"tests pass\"}"}],
+                "usage": usage}),
+            ),
+            (200, sail_models_listing()),
+            (
+                200,
+                json!({"choices": [{"message": {"role": "assistant", "content": "Yes, ship."}}],
+                         "usage": {"prompt_tokens": 1000, "completion_tokens": 100}}),
+            ),
+            (
+                202,
+                json!({"id": "r2", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "shipped"}]}], "usage": usage}),
+            ),
+        ]);
+        let (_tmp, dir, mut agent) = sail_test_agent("advisor-run", &base, "decide");
+        agent.cfg["advisor"] = json!({"bridge": base.trim_end_matches("/v1"), "model": "claude-sonnet-5-5", "seat": "claude", "budget_usd": 0.004});
+        assert!(agent
+            .openai_tools()
+            .iter()
+            .any(|t| t["function"]["name"] == "advisor"));
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+        let reqs: Vec<_> = rx.try_iter().collect();
+        assert!(reqs[2].0.starts_with("POST /v1/chat/completions"));
+        assert_eq!(reqs[2].1["model"], "claude-sonnet-5-5");
+        let prompt = reqs[2].1["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains("Ship it?") && prompt.contains("tests pass") && !prompt.contains("yes")
+        );
+        assert!(reqs[0].1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "advisor"));
+        let tool_out = agent.msgs.iter().find(|m| m["role"] == "tool").unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            tool_out.contains("Yes, ship.") && tool_out.contains("claude/claude-sonnet-5-5"),
+            "{tool_out}"
+        );
+        // 1000 in at $2/M + 100 out at $10/M = $0.003, API-equivalent.
+        assert!((agent.advisor_spent_usd() - 0.003).abs() < 1e-12);
+        assert_eq!(
+            read_meta(&dir)["by_model"]["advisor:claude-sonnet-5-5"]["turns"],
+            1
+        );
+        assert!(fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .contains("\"advisor\""));
+        // A second call past the budget never reaches the seat.
+        agent
+            .by_model
+            .get_mut("advisor:claude-sonnet-5-5")
+            .unwrap()
+            .api_cost_usd = 0.004;
+        let out =
+            agent.advisor_call(&json!({"question": "q", "decision_type": "plan", "proposal": "p"}));
+        assert!(out.contains("budget exhausted"), "{out}");
+        assert!(agent
+            .advisor_call(&json!({"question": "q", "decision_type": "plan"}))
+            .starts_with("error:"));
+        assert!(agent
+            .advisor_call(&json!({"question": "q", "decision_type": "../x", "proposal": "p"}))
+            .starts_with("error:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisor_logs_through_advisor_learn_and_honors_audit_skip() {
+        let tmp = TempDir::new("advisor-learn");
+        let script = tmp.0.join("fake_learn.sh");
+        let log = tmp.0.join("args.txt");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {log}\nfor a in \"$@\"; do case \"$a\" in @*) cat \"${{a#@}}\" >> {log};; esac; done\ncat >> {log}\necho '{{\"pair_id\":\"p1\",\"called\":false,\"answer\":\"yes\",\"source\":\"proposal\",\"policy\":{{\"mode\":\"audit\",\"agree\":28,\"n\":30,\"call\":false}}}}'\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (_t2, _dir, mut agent) =
+            sail_test_agent("advisor-learn-agent", "http://127.0.0.1:9/v1", "x");
+        agent.cfg["advisor"] = json!({"bridge": "http://127.0.0.1:9", "model": "claude-sonnet-5-5", "org": "secbot",
+                                      "learn": [script.to_string_lossy()]});
+        let out = agent.advisor_call(&json!({"question": "Is it critical?", "decision_type": "verdict", "proposal": "yes, RCE"}));
+        assert!(
+            out.contains("skipped by audit sampling")
+                && out.contains("audit 28/30")
+                && out.contains("yes, RCE"),
+            "{out}"
+        );
+        let logged = fs::read_to_string(&log).unwrap();
+        for want in [
+            "ask",
+            "--org\nsecbot",
+            "--type\nverdict",
+            "--advisor\nclaude-sonnet-5-5",
+            "--situation\n-",
+            "__advisor-relay",
+            "yes, RCE",
+            "Is it critical?",
+        ] {
+            assert!(logged.contains(want), "missing {want:?} in {logged}");
+        }
+        assert_eq!(agent.advisor_spent_usd(), 0.0);
     }
 }

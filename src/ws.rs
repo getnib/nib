@@ -129,7 +129,7 @@ pub fn proxy_blocks_ws(ws_url: &str) -> bool {
 pub fn extra_ca_file() -> Option<std::path::PathBuf> {
     ["NIB_CA_FILE", "SSL_CERT_FILE"]
         .iter()
-        .filter_map(|k| std::env::var_os(k))
+        .filter_map(std::env::var_os)
         .find(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
 }
