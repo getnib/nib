@@ -34,7 +34,7 @@ Two `flex` Responses calls shared a ~50 KB system prefix. The second call only a
 
 At the same price without cache, call 2 would cost `$0.00056545`; it cost `$0.00000225`, saving **`$0.00056320` (99.6%)**. Both calls together cost `$0.00056725`.
 
-Reproduce: `ops/cache_hit_proof.py` in the orchestration repo, or run two calls with the same `prompt_cache_key` against Sail flex and compare `usage.prompt_tokens_details.cached_tokens`.
+Reproduce: run two calls with the same `prompt_cache_key` against Sail flex and compare `usage.prompt_tokens_details.cached_tokens` (or `ops/cache_hit_proof.py` in the orchestration repo). `examples/usage-meter/verify.py` checks the per-agent arithmetic in receipt 2.
 
 ## Receipt 2: a real agent's lifetime meter
 
@@ -51,7 +51,11 @@ Check any agent yourself:
 ```sh
 jq '{model_served,tok_in,tok_cached,tok_out,cache_hit_pct,cost_usd,cost_basis}' \
   .nib/agents/<name>/meta.json
-# recompute: ((tok_in - tok_cached)*0.05 + tok_cached*0 + tok_out*0.15) / 1e6
+# live prices from /v1/models and exact recompute (exit 0 only if diff <= 1e-12):
+SAIL_API_KEY=... python3 examples/usage-meter/verify.py .nib/agents/<name>/meta.json
+# or offline with explicit flex prices:
+python3 examples/usage-meter/verify.py .nib/agents/<name>/meta.json \
+  --input 0.05 --cached 0 --output 0.15
 ```
 
 ## Receipt 3: the invoice, not an estimate
