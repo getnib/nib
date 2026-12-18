@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v0.2.13
+
+- **Native Sail Research flex provider:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (and any `sail/<model>`) now calls Sail directly: background `/v1/responses` on `service_tier: "flex"`, polled with backoff, tool calls and DeepSeek reasoning replayed as Responses items in stable prefix order with a per-chat `prompt_cache_key`, cached tokens reported, exact cost from Sail `/v1/models` flex prices written to the chat meter (`cost_basis: "sail_flex"`), and Sail-only retries with idempotency keys. No router needed.
+
 ## v0.2.8
 
 - **Model-neutral transcript routing & per-model cost logging:**
