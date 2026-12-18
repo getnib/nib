@@ -319,6 +319,7 @@
       </a>
       <nav class="nav">
         <a href="#primitives">Primitives</a>
+        <a href="#usage">Usage proof</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#concepts">Concepts</a>
         <a href="#agents-standard">Agents Standard</a>
@@ -383,6 +384,28 @@ jq -c . .nib/agents.jsonl
 </pre>
     </div>
 
+    <h2 id="usage">Usage you can verify</h2>
+    <p class="sublead">
+      <code>nib</code> meters every step from the provider's reported token usage and live prices. Sail Research flex prices are read from
+      <code>GET /v1/models</code> every hour, never hard-coded: on 2026-12-18 <code>deepseek-ai/DeepSeek-V4.1-Flash-1214</code> flex was
+      <strong>$0.05 input / $0.00 cached input / $0.15 output per 1M</strong>.
+    </p>
+    <div class="glass-card" style="padding:16px 18px; margin:16px 0 20px;">
+      <img src="charts/usage-cache-proof.svg" alt="Two same-prefix Sail flex calls: $0.000565 cold, $0.00000225 warm (99.6% cheaper)" style="width:100%; height:auto;">
+    </div>
+    <p class="sublead">
+      Two same-prefix <code>flex</code> calls cost <strong>$0.00056500</strong> cold and <strong>$0.00000225</strong> warm
+      (11,264 of 11,285 prompt tokens cached, <strong>99.6% cheaper</strong>, recompute diff <code>$0.0</code>). A real agent's lifetime meter —
+      20,181,063 in / 19,741,440 cached / 77,743 out — came to <strong>$0.03364260</strong>, versus <code>$1.02071460</code> at the uncached rate (<strong>96.7% saved</strong>).
+    </p>
+    <div class="glass-card" style="padding:10px 12px; margin:12px 0 18px;">
+      <img src="usage-meter-cards.png" alt="Sail invoice $7.17 beside a $7.93 budget-rate estimate, with active vCPU-h, RAM GB-h, disk GB-h and running/sleeping boxes" style="width:100%; height:auto; border-radius:8px;">
+    </div>
+    <p class="sublead">
+      The dashboard reports Sail's billed invoice (<code>cost_usd_nanos</code>) separately from a budget-rate estimate, because the estimate ran 30–40% above the bill.
+      Receipts, formulas and <code>jq</code> commands: <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">docs/usage-meter.md</a>.
+    </p>
+
     <h2 id="primitives">Primitives</h2>
     <p class="sublead">Twelve primitives, and nothing built on top of them.</p>
     <div class="table-wrap glass-card">
@@ -442,7 +465,7 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
           <tr><td><strong>No repeatable crons (one-shot wake only)</strong></td><td>Repeatable crons cause runaway loops and stale ticks, so <code>nib</code> disables them. An agent wakes only via a one-shot Self-Wake (Primitive #12) or an external ping (<code>nib -n &lt;name&gt; "msg"</code>), and any incoming ping auto-cancels a pending wake.</td><td>self-wake, ping</td></tr>
-          <tr><td><strong>Budgets &amp; Prompt Caching</strong></td><td>Read <code>meta.json</code> (<code>api_cost_usd</code>, <code>cache_hit_pct</code>) across all models — <code>claude/*</code> (<code>$2&ndash;$8</code> in / <code>$0.20</code> cached, <code>5m</code>/<code>1h</code> sliding TTL), <code>codex/*</code> (<code>$8&ndash;$10</code> in / <code>$0.40&ndash;$1</code> cached, <code>~5&ndash;10m</code> to <code>24h</code> TTL), <code>agy/*</code> (<code>$2&ndash;$3</code> in / <code>$0.10&ndash;$0.15</code> cached, <code>~3&ndash;5m</code>/<code>1h</code> TTL), <code>glm/*</code> (<code>$0.50</code>/<code>$0.05</code>, <code>~5m</code> TTL), <code>deepseek</code> (<code>$0.28</code>/<code>$0.028</code>, <code>~5m</code> TTL). See <a href="https://github.com/getnib/nib/blob/main/docs/pricing-and-caching.md">Pricing &amp; Prompt Caching</a>.</td><td>meter</td></tr>
+          <tr><td><strong>Budgets &amp; Prompt Caching</strong></td><td>Read <code>meta.json</code> (<code>api_cost_usd</code>, <code>cache_hit_pct</code>) across all models — <code>claude/*</code> (<code>$2&ndash;$8</code> in / <code>$0.20</code> cached, <code>5m</code>/<code>1h</code> sliding TTL), <code>codex/*</code> (<code>$8&ndash;$10</code> in / <code>$0.40&ndash;$1</code> cached, <code>~5&ndash;10m</code> to <code>24h</code> TTL), <code>agy/*</code> (<code>$2&ndash;$3</code> in / <code>$0.10&ndash;$0.15</code> cached, <code>~3&ndash;5m</code>/<code>1h</code> TTL), <code>glm/*</code> (<code>$0.50</code>/<code>$0.05</code>, <code>~5m</code> TTL), <code>deepseek</code> (<code>$0.28</code>/<code>$0.028</code>, <code>~5m</code> TTL), <code>sail</code> DeepSeek V4.1 Flash 1214 flex (<code>$0.05</code>/<code>$0.00</code>/<code>$0.15</code>, live from <code>/v1/models</code>). See <a href="https://github.com/getnib/nib/blob/main/docs/pricing-and-caching.md">Pricing &amp; Prompt Caching</a> and <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">The Usage Meter</a>.</td><td>meter</td></tr>
           <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
         </tbody>
       </table>
