@@ -338,6 +338,8 @@ If `.nib/prompt.md` exists, it replaces the built-in system prompt.
 
 ## FAQ
 
+First-run error messages and fixes: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
 **How does transcript editing work, and what about races?**
 The transcript is a text file with one message per line. `nib` reads it again before every model step, so an edit takes effect at the next step. Only one editor holds the lock at a time:
 
