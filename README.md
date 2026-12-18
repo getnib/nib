@@ -48,13 +48,13 @@ nib --version   # expected: nib 0.2.x
 
 Prebuilt Linux binaries are built on Ubuntu 22.04 (glibc 2.35+) and verified on Debian 12. On an older distro use `cargo install --git https://github.com/getnib/nib --locked` (Rust 1.80+).
 
-### Windows (PowerShell, x86_64)
+### Windows (PowerShell, x86_64 &amp; arm64)
 
 ```powershell
 irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex
 ```
 
-Verifies `SHA256SUMS.txt`, extracts `nib.exe` to `%LOCALAPPDATA%\Programs\nib\bin`, and adds it to your user `PATH`. Uses `bash` when available or falls back to `cmd /D /S /C` with Job Object timeout cleanup.
+Verifies `SHA256SUMS.txt`, extracts `nib.exe` to `%LOCALAPPDATA%\Programs\nib\bin`, and adds it to your user `PATH`. The installer picks the x86_64 or ARM64 archive from `PROCESSOR_ARCHITECTURE`; Windows ARM64 is built but not yet tested on ARM hardware. Uses `bash` when available or falls back to `cmd /D /S /C` with Job Object timeout cleanup.
 
 Or via Scoop:
 
