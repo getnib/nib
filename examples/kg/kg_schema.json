@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knowledge-graph event",
+  "description": "One JSON line in <store>/events/*.jsonl. Append only. A later event with the same id supersedes an earlier one in snapshots.",
+  "type": "object",
+  "required": ["id", "type", "target", "commit", "agent", "model", "ts"],
+  "properties": {
+    "id": {"type": "string", "description": "Stable id, e.g. comp:parser, inv:parser.no_oob, find:1"},
+    "type": {"enum": ["component", "invariant", "spec", "verdict", "counterexample", "assumption", "leak", "finding", "run", "advisor"]},
+    "target": {"type": "string"},
+    "commit": {"type": "string", "description": "Target commit the node is valid at"},
+    "agent": {"type": "string"},
+    "model": {"type": "string"},
+    "ts": {"type": "string", "format": "date-time"},
+    "cost_usd": {"type": "number", "minimum": 0},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["rel", "to"],
+        "properties": {
+          "rel": {"enum": ["depends_on", "calls", "assumes", "discharged_by", "violates", "found_by", "patched_by", "checks", "leaks_in"]},
+          "to": {"type": "string"}
+        }
+      }
+    },
+    "data": {"type": "object"}
+  }
+}
