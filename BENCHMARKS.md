@@ -34,6 +34,22 @@ Every **API Cost ($)** figure below is **actual token usage priced at public API
 
 ## Measured Results (2026-12-14)
 
+### 0. Terminal-Bench 4.1 — Full 59-Task CPU Cohort, Codex Pair (Completed 2026-12-16)
+
+Same 59-task CPU cohort pre-registered above, five Harbor job batches, `nib@64f9266` vs official
+`codex` CLI on `GPT-6.3 Astra`:
+
+| Pair (Model) | Harness | n | Solved | API Cost / task | Delta |
+| --- | --- | ---: | --- | --- | --- |
+| **GPT-6.3 Astra** | Official `codex` CLI | 59 | 35/59 (`59.32%`) | $1.1336 | — |
+| **GPT-6.3 Astra** | `nib codex/` (`64f9266`) | 59 | **38/59 (`64.41%`)** | $1.1625 (`+2.6%`) | **+5.08 pp** |
+
+The cohort was paused at 36/59 (`20/36` vs `19/36`, listed below); the remaining 23 tasks came in
+`18/23` vs `16/23`. The paused snapshot's cost gap (`+14.4%`, `92.1%` vs `96.9%` cache hit) was
+removed by the prefix-preserving fixes that shipped in `40661e1`. A paired **SWE-bench Verified**
+run (`n=500`, `nib@d2fc6ce`) is listed as a cost note only in [docs/PROOF.md](docs/PROOF.md): same
+raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
+
 ### 1. Terminal-Bench 4.1 — 5-Task Smoke Baseline (Pre-Fix vs Official CLIs)
 
 Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pass rate, actual API cost (`$`), cache hit rate, and latency prior to applying our session-resumption (`01cb947`) and Codex/multimodal (`fbdc0d8`) fixes to TB 4.1:
