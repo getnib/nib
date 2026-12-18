@@ -324,6 +324,7 @@
         <a href="#agents-standard">Agents Standard</a>
         <a href="#subscriptions">Subscriptions</a>
         <a href="#frameworks">IDE &amp; ACP</a>
+        <a href="#security">Security</a>
         <a href="#faq">FAQ</a>
         <a class="btn" href="https://github.com/getnib/nib">GitHub</a>
       </nav>
@@ -446,7 +447,7 @@ jq -c . .nib/agents.jsonl
 
     <h2 id="benchmarks">Benchmarks (CWE-Bench Public, Harbor TB 4.1 &amp; CyberGym-E2E)</h2>
     <p class="sublead">
-      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>59</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — leading with <strong>Pass Rate</strong>, <strong>Actual API Cost ($)</strong> (actual observed token usage priced at public API list rates: uncached input + cache reads + cache writes + output, reflecting observed cache hits/misses rather than a hypothetical cached or uncached assumption), <strong>Cache Hit %</strong>, and <strong>Latency</strong> in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>. How each number is verified (paired harness swaps, five-stage evidence in an append-only knowledge graph, fail-closed regression gate, and what we do not claim yet) is in <a href="https://github.com/getnib/nib/blob/main/docs/PROOF.md">docs/PROOF.md</a>.
+      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>59</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — reporting <strong>Pass Rate</strong>, <strong>Actual API Cost ($)</strong> (actual observed token usage priced at public API list rates: uncached input + cache reads + cache writes + output, reflecting observed cache hits/misses rather than a hypothetical cached or uncached assumption), <strong>Cache Hit %</strong>, and <strong>Latency</strong> in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>. How each number is verified (paired harness swaps, five-stage evidence in an append-only knowledge graph, fail-closed regression gate, and what we do not claim yet) is in <a href="https://github.com/getnib/nib/blob/main/docs/PROOF.md">docs/PROOF.md</a>.
     </p>
     <div class="glass-card" style="padding:16px 24px; margin:14px 0 20px;">
       <p style="margin:0; font-size:14.5px; color:var(--nib-text-pri); line-height:1.55;">
@@ -477,7 +478,7 @@ jq -c . .nib/agents.jsonl
 
     <h2 id="difference">Difference vs other CLIs</h2>
     <p class="sublead">
-      Other coding CLIs hide session telemetry, compaction rewrites, and prompt-cache state inside private runtime memory.
+      Most other coding CLIs keep session telemetry, compaction rewrites, and prompt-cache state inside private runtime memory.
       <code>nib</code> exposes all of it in plain files on disk so another agent or script can inspect or edit a live run, with paired same-model Harbor evaluations and list-price API accounting in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
     </p>
     <div class="table-wrap glass-card">
@@ -496,7 +497,7 @@ jq -c . .nib/agents.jsonl
     <h2 id="agents-standard">Agents Standard</h2>
     <p class="sublead">
       <code>nib</code> reads the files other agents already use, following the <a href="https://agentsstandard.com">Agents Standard</a>.
-      The root is <code>$AGENTS_ROOT</code>, or the directory where you launched <code>nib</code>. <code>nib</code> never reads above the root.
+      The root is <code>$AGENTS_ROOT</code>, or the directory where you launched <code>nib</code>. Project files are read only under that root; the user-level paths below (<code>~/.agents/</code>, <code>~/.nib/</code>, <code>~/.config/nib/</code>) are the exceptions.
     </p>
     <div class="glass-card" style="padding:18px 44px; margin:16px 0 26px;">
       <p style="margin:0 0 10px; font-size:15px; color:var(--nib-text-pri);">Rules load into the system message in this order, most general first. All of them are plain markdown.</p>
@@ -584,6 +585,22 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
   }
 }</pre>
       </div>
+    </div>
+
+    <h2 id="security">Security</h2>
+    <p class="sublead">
+      <code>nib</code> runs model-issued shell commands with your user permissions and <strong>does not ask for confirmation</strong>.
+      It is a small harness, not a sandbox or a secret vault. Read
+      <a href="https://github.com/getnib/nib/blob/main/SECURITY.md">SECURITY.md</a> and
+      <a href="https://github.com/getnib/nib/blob/main/docs/SECRETS.md">docs/SECRETS.md</a> for the threat model, on-disk state,
+      credential handling and the per-lane age-key quickstart.
+    </p>
+    <div class="glass-card" style="padding:16px 24px; margin:14px 0 22px;">
+      <ul style="margin:0; padding-left:22px; font-size:15px; color:var(--nib-text-sec);">
+        <li>Run untrusted repositories or prompts in a container or VM, or set <code>shell</code> to wrap commands (for example <code>docker exec</code>).</li>
+        <li>Keep model credentials in environment variables or your signed-in provider CLI; <code>.nib/</code> transcripts and config are plain text and ignored by git by default.</li>
+        <li>Use one age key per lane and read each record only through a pipe into the trusted process (<a href="https://github.com/getnib/nib/blob/main/docs/SECRETS.md">docs/SECRETS.md</a>).</li>
+      </ul>
     </div>
 
     <h2 id="faq">FAQ</h2>
