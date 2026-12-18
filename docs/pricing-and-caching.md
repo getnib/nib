@@ -17,8 +17,11 @@ Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` margi
 | `gemini-4-carbon` / `argon` | `agy/*` (Gemini/Antigravity) | `$2.00` | `$0.10` | `$2.00` | `$10.00` | flat |
 | `glm-5.4` / `glm-5.3-flash` | `glm/*` (Z.ai/GLM) | `$0.50` | `$0.05` | `$0.50` | `$2.00` | flat |
 | `deepseek-chat` / `reasoner` | `deepseek` | `$0.28` | `$0.028` | `$0.28` | `$0.42` | flat |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1214` | Sail Research (`flex`) | `$0.05` | `$0.00` | — | `$0.15` | flat |
 
 Override any rate in `.nib/config.json` (`price_in_per_m`, `price_cached_per_m`, `price_out_per_m`, or `model_prices`).
+
+For Sail Research (`sail_flex`), prices are read live from `GET /v1/models` every hour instead of hard-coded; on 2026-12-18 the flex tier was `$0.05` input, `$0.00` cached input and `$0.15` output per 1M. See [The Usage Meter](usage-meter.md) for a cache-hit proof with real token counts.
 
 ## Prompt Cache TTL & How It Works
 

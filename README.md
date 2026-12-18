@@ -92,6 +92,14 @@ jq -c . .nib/agents.jsonl                    # who is running
 
 In an interactive session `nib` streams the reply, prints each command before it runs, and Ctrl+C stops the current turn without leaving the session.
 
+## Usage you can verify
+
+`nib` meters every step from the provider's reported token usage and live prices. Sail Research flex prices are read from `GET /v1/models` every hour, never hard-coded: on 2026-12-18 `deepseek-ai/DeepSeek-V4.1-Flash-1214` flex was **$0.05 input / $0.00 cached input / $0.15 output per 1M**. Two same-prefix `flex` calls cost **$0.00056500** cold and **$0.00000225** warm (11,264 of 11,285 prompt tokens cached, **99.6% cheaper**, recompute diff `$0.0`). A real agent's lifetime meter — 20,181,063 in / 19,741,440 cached / 77,743 out — came to **$0.03364260**, versus `$1.02071460` at the uncached rate (**96.7% saved**). The dashboard reports Sail's billed invoice (`cost_usd_nanos`) separately from a budget-rate estimate, because the estimate ran 30–40% above the bill.
+
+![Two same-prefix Sail flex calls: $0.000565 cold, $0.00000225 warm](docs/charts/usage-cache-proof.svg)
+
+Receipts, formulas, `jq` commands and the invoice screenshot: [docs/usage-meter.md](docs/usage-meter.md).
+
 ## Primitives
 
 Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations, prune queue) and [docs/CONCEPTS.md](docs/CONCEPTS.md) (every concept mapped to primitives).
