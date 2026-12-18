@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **`advisor` tool:** a driver asks a configured advisor seat (Claude/Codex/Antigravity/GLM/OpenCode Go bridge) about a decision after writing its own proposal. It runs within a per-chat budget, is metered at the API-equivalent price, and logs through `advisor_learn.py ask` with adaptive audit sampling.
+
 ## v0.2.14
 
 - **Sail:** tool-call arguments in old transcripts that are not valid JSON are wrapped as `{"raw_arguments": ...}`, so Sail stops rejecting them with HTTP 400. Requests also keep only the newest 6 images (`sail_max_images`); older ones become a short text note. Both were found resuming the migrated CEO chats.
