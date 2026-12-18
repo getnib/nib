@@ -18,6 +18,25 @@ cargo build --release --locked
 ./bench/footprint.sh
 ```
 
+## Repository map
+
+| Path | What it is |
+| --- | --- |
+| `src/main.rs` | The harness: CLI, agent loop, providers, tools, ACP server, and the unit tests (`#[cfg(test)] mod tests` at the bottom). |
+| `src/mcp.rs`, `src/tls.rs` | MCP client (stdio / http) and TLS roots. |
+| `docs/` | User docs; start at [docs/README.md](docs/README.md). `docs/index.html` plus its assets is the GitHub Pages landing page. |
+| `examples/` | Small stdlib reference pieces: `kg/kg.py` (append-only knowledge graph writer) and `lane-keys/` (age reader). |
+| `bench/` | Footprint and comparison helpers (`footprint.sh`, `compaction.py`, `compare.sh`). |
+| `tests/` | Integration tests (ACP goal and parent). |
+| `install.sh`, `install.ps1` | Installers that verify `SHA256SUMS.txt` from the latest release. |
+| `.github/workflows/` | `ci.yml` (tests on Linux, macOS and Windows), `pages.yml` (deploys `docs/` to GitHub Pages on pushes to `main` that touch `docs/**`), `release.yml` (tag-triggered builds, archives and checksums). |
+
+## Docs and the site
+
+- User docs are markdown under `docs/`. Add new pages to the index in [docs/README.md](docs/README.md).
+- The landing page is the static `docs/index.html`; the Pages workflow publishes `docs/` to https://getnib.github.io/nib/. Open the file locally to check a change and keep the relative asset paths (`og-card.png`, `demo.gif`, `charts/`, `nib-mark.svg`) valid.
+- The README is the front door. Tie every claim or number to a receipt in [docs/PROOF.md](docs/PROOF.md), [docs/usage-meter.md](docs/usage-meter.md) or [BENCHMARKS.md](BENCHMARKS.md), and keep the README, `docs/index.html` and the built-in intro (`NIB_AGENTS_MD`) describing the same behaviour.
+
 ## Pull Requests
 
 - Keep changes focused and include unit or mock-HTTP integration tests in `src/main.rs`.
