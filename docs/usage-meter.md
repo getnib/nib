@@ -58,7 +58,7 @@ jq '{model_served,tok_in,tok_cached,tok_out,cache_hit_pct,cost_usd,cost_basis}' 
 
 A page that labels a budget-rate estimate as "spend" overstates the bill. In this fleet the budget-rate estimate ran 30–40% above Sail's actual invoice on 2026-12-15 (`$13.05` estimated vs `$9.30` billed for the day; `$56.70` vs `$36.93` month to date). The dashboard now shows both, invoice first:
 
-![Sail invoice $7.17 beside a $7.93 budget-rate estimate, with active vCPU-h, RAM GB-h, disk GB-h and running/sleeping boxes](assets/usage-meter-cards.png)
+![Sail invoice $7.17 beside a $7.93 budget-rate estimate, with active vCPU-h, RAM GB-h, disk GB-h and running/sleeping boxes](../assets/usage-meter-cards.png)
 
 *Live Usage page, 2026-12-17 9:24 PM PT: Sail's billed cost (`cost_usd_nanos`) is $7.17; the budget-rate estimate at Ram's rates is $7.93.*
 

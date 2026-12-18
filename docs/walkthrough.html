@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Inside nib: 1 Rust file, 3 crates | Architecture Walkthrough</title>
+  <title>Inside nib (v0.2.8): early one-file design, 3 crates | Architecture Walkthrough</title>
   <meta name="description" content="Notes on nib: dual OpenAI/Anthropic wire + SSE streaming in ureq, subscription CLI routing (claude/agy/codex), Agent Client Protocol (nib acp), Unix process-group &amp; Windows Job Object timeouts, lock-safe transcript.json reloading, .nib/bin/ hooks, and interactive REPL slash commands.">
-  <meta property="og:title" content="Inside nib: 1 Rust file, 3 crates">
+  <meta property="og:title" content="Inside nib (v0.2.8): early one-file design, 3 crates">
   <meta property="og:description" content="1 Rust file (5,607 core LOC, 7,805 total), 3 direct crates (serde_json, ureq, libc), 2.69 MB stripped binary, 2.43 ms cold start, cross-platform Linux/macOS/Windows.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://getnib.github.io/nib/walkthrough.html">
@@ -104,14 +104,14 @@
     </header>
 
     <div class="badge mono">Architecture Notes · v0.2.8</div>
-    <h1>Inside <span class="accent">nib</span>: 1 Rust file, 3 crates</h1>
+    <h1>Inside <span class="accent">nib</span> v0.2.8: early one-file design, 3 crates</h1>
     <p style="border-left:3px solid #E69F5C; padding-left:12px; color:#A4AEBE;">
       This page records an earlier design. The current design is on the
       <a href="./index.html">front page</a> and in the <a href="https://github.com/getnib/nib#readme">README</a>.
     </p>
     <p class="lead">
-      <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in one
-      Rust source file (<code>src/main.rs</code>, <code>5,607</code> core LOC / <code>7,805</code> total LOC) and three
+      <code>nib</code> implements the <a class="ext" href="https://arxiv.org/abs/2612.02442">FreeHand</a> loop in this
+      v0.2.8 snapshot as one Rust source file (<code>src/main.rs</code>, <code>5,607</code> core LOC / <code>7,805</code> total LOC, now split into <code>main.rs</code>/<code>mcp.rs</code>/<code>tls.rs</code>) and three
       direct crates (<code>serde_json</code>, <code>ureq</code>, plus <code>libc</code> on Unix). The binary gives the
       model one <code>bash</code> tool, keeps the live conversation in <code>transcript.json</code> on disk, delegates
       multi-agent commands to editable scripts in <code>.nib/bin/</code>, and runs natively across Linux, macOS, and
