@@ -6,3 +6,4 @@
 - [context-and-swarms.md](context-and-swarms.md): transcript editing, compaction and swarms.
 - [pricing-and-caching.md](pricing-and-caching.md): prices, prompt caching and meters.
 - [usage-meter.md](usage-meter.md): verified meter numbers: live Sail flex prices, a same-prefix cache-hit proof (99.6% cheaper), a real agent's lifetime meter (96.7% saved) and invoice vs estimate.
+- [SECRETS.md](SECRETS.md): secret handling, on-disk state, egress/sandbox boundaries and the per-lane age key quickstart.
