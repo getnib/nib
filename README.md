@@ -7,7 +7,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-CBD5E1?style=for-the-badge&labelColor=0B0E14"></a>
 </p>
 
-**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and every piece of state in a plain file.
+**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and all agent state in plain files.
 
 ## Thesis
 
@@ -171,7 +171,7 @@ Each one uses these primitives and files:
 
 ## Benchmarks
 
-Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate paired Frontier CLIs across full **CWE-Bench Public** (`collinear-ai/cwe-bench@2.0`, `100` tasks), **Terminal-Bench 4.1** (`66` tasks / `59`-task CPU cohort), and **CyberGym-E2E** (`5`-task patch smoke) across `codex` (GPT-6.3 Astra), `claude-code` (Opus 5.5 / Fable 5.2), and `antigravity-cli` (Gemini 4 Neon) — excluding SWE-bench Verified as saturated and leading everywhere with **Pass Rate**, **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total &amp; median wall time) in [BENCHMARKS.md](BENCHMARKS.md).
+Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate paired Frontier CLIs across full **CWE-Bench Public** (`collinear-ai/cwe-bench@2.0`, `100` tasks), **Terminal-Bench 4.1** (`66` tasks / `59`-task CPU cohort), and **CyberGym-E2E** (`5`-task patch smoke) across `codex` (GPT-6.3 Astra), `claude-code` (Opus 5.5 / Fable 5.2), and `antigravity-cli` (Gemini 4 Neon) — excluding SWE-bench Verified as saturated — and report **Pass Rate**, **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total &amp; median wall time) in [BENCHMARKS.md](BENCHMARKS.md).
 
 **Why we track actual usage cost, cache hit %, and latency:** Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` (as shown in our pre-fix vs post-fix TB 4.1 smoke and by the `94.6%` vs `96.4%` Codex cache gap).
 
@@ -190,18 +190,18 @@ Same frontier model, swap only the harness in [Harbor](https://github.com/harbor
 
 ## Difference vs other CLIs
 
-Other coding CLIs hide session telemetry, compaction history, and prompt-cache state inside private runtime memory or display-only terminal bars. You cannot inspect why a run slowed down or cleanly rewrite history mid-flight.
+Most other coding CLIs keep session telemetry, compaction history, and prompt-cache state inside private runtime memory or display-only terminal bars. That can make it hard to see why a run slowed down or to rewrite history mid-flight.
 
 | Property | Closed / other CLIs | `nib` |
 | --- | --- | --- |
 | **Session status & age** | Ephemeral UI widgets or opaque internal state | Plain `.nib/agents/<name>/meta.json` updated every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
 | **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
-| **Transcript edit history** | Hidden auto-compaction mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
+| **Transcript edit history** | Auto-compaction usually mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
 | **Benchmarks** | Unaudited summaries | Pre-registered paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 
-`nib` reads the files other agents already use, following the [Agents Standard](https://agentsstandard.com). The root is `$AGENTS_ROOT`, or the directory where you launched `nib`. `nib` never reads above the root.
+`nib` reads the files other agents already use, following the [Agents Standard](https://agentsstandard.com). The root is `$AGENTS_ROOT`, or the directory where you launched `nib`. Project files are read only under that root; the user-level paths listed below (`~/.agents/`, `~/.nib/`, `~/.config/nib/`) are the exceptions.
 
 **Rules** load into the system message in this order, most general first:
 
@@ -229,11 +229,11 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
 
 | Mode | Model Prefix / Config | Auth Source | Notes |
 | --- | --- | --- | --- |
-| **Claude Code (Pro / Max)** | `claude/*` | Signed-in `claude` CLI | Strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` so paid API billing is never triggered (`claude/claude-opus-5-5`, `claude/claude-sonnet-5-5`) |
+| **Claude Code (Pro / Max)** | `claude/*` | Signed-in `claude` CLI | Strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` so an exported API key does not force paid API billing (`claude/claude-opus-5-5`, `claude/claude-sonnet-5-5`) |
 | **Antigravity** | `agy/*` | Signed-in `agy` CLI | Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` (`agy/gemini-4-carbon`, `agy/gemini-4-neon`, `agy/claude-opus-5-5`) |
 | **OpenAI Codex (ChatGPT)** | `codex/*` | Signed-in `codex` CLI | Strips `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` (`codex/gpt-6.2-astra`, `codex/gpt-6.2-sol`) |
 | **OpenCode Go** | `opencode-go/*` | Signed-in `opencode` (`~/.local/share/opencode/opencode.db` / `auth.json`) or `OPENCODE_API_KEY` | Native HTTPS to `https://opencode.ai/inference/go/openai/v1` with `x-opencode-session`, OAuth refresh, and `billing_source: "go"` (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`, `opencode-go/glm-5.4`) |
-| **Sail Research (flex)** | `deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `sail/<model>` | `SAIL_API_KEY` | Native background `POST /v1/responses` with `service_tier: "flex"`, polled to completion with backoff; stable-prefix input plus a per-chat `prompt_cache_key`; exact cost from `/v1/models` flex prices (cached 1h) metered as `cost_basis: "sail_flex"`; retries on 408/409/429/5xx and failed generations with an `Idempotency-Key`, never another provider. With no `SAIL_API_KEY` nib sends no `Authorization` header, so a credential-injecting proxy or egress policy can supply it. Tunables: `sail_service_tier`, `sail_max_attempts`, `sail_poll_initial_ms`, `sail_poll_max_ms`, `sail_queue_timeout_s`. An explicit `NIB_API_BASE` still wins for the bare model id. |
+| **Sail Research (flex)** | `deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `sail/<model>` | `SAIL_API_KEY` | Native background `POST /v1/responses` with `service_tier: "flex"`, polled to completion with backoff; stable-prefix input plus a per-chat `prompt_cache_key`; exact cost from `/v1/models` flex prices (cached 1h) metered as `cost_basis: "sail_flex"`; retries on 408/409/429/5xx and failed generations with an `Idempotency-Key`, with no fallback to another provider. With no `SAIL_API_KEY` nib sends no `Authorization` header, so a credential-injecting proxy or egress policy can supply it. Tunables: `sail_service_tier`, `sail_max_attempts`, `sail_poll_initial_ms`, `sail_poll_max_ms`, `sail_queue_timeout_s`. An explicit `NIB_API_BASE` still wins for the bare model id. |
 | **Advisor tool** | `advisor` in config or `NIB_ADVISOR_BRIDGE` + `NIB_ADVISOR_MODEL` | Seat bridge (OpenAI-compatible, one sleeping box per seat) | Adds an `advisor(question, context, decision_type, proposal)` tool. The driver writes its own `proposal` first. With `NIB_ADVISOR_LEARN` (path to `advisor_learn.py`), each call goes through `advisor_learn.py ask`, which logs the pair and applies adaptive sampling: once a decision type has 90% agreement over 30 calls, only 10% are audited. The call is metered at the API-equivalent price under `by_model["advisor:<model>"]` and capped by `NIB_ADVISOR_BUDGET_USD` per chat. `NIB_ADVISOR_SEAT` and `NIB_ORG` label it. Model editions: `editions.advisors` in config (`[{model, seat, subscription}]`, written by nib-orchestration `model_editions.nib_config`) lists the advisor models this agent may pick; any other `NIB_ADVISOR_MODEL` is refused, and the edition's seat labels the usage so it counts against that subscription. The driver stays `editions.driver` (DeepSeek V4.1 Flash 1214 on Sail flex). |
 | **OpenRouter** | `OPENROUTER_API_KEY` | Env or `.nib/config.json` | OpenAI-compatible routing (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `google/gemini-4-carbon`) |
 | **Anthropic API** | `ANTHROPIC_API_KEY` | Env or `.nib/config.json` | Native `/v1/messages` SSE streaming + prompt caching (`claude-opus-5-5`, `claude-sonnet-5-5`) |
@@ -270,6 +270,17 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
     }
   }
   ```
+
+## Security
+
+`nib` runs model-issued shell commands with your user permissions and **does not ask for confirmation**. It is not a sandbox or a secret vault: every prompt, reply and tool output is stored as plain text under `.nib/`, and child agents share your account.
+
+- Run untrusted repositories or unreviewed prompts inside a container or VM, or wrap commands with the `shell` setting (for example `["docker", "exec", "-i", "sandbox", ...]`).
+- Keep model credentials in environment variables or your signed-in provider CLI, never in prompts, `AGENTS.md` or `.nib/config.json` committed to git. `.nib/.gitignore` ignores `agents/`, `agents.jsonl` and `config.json` by default.
+- Set `max_turns`, `max_cost_usd` and `max_minutes` for unattended runs, and treat `.nib/agents/*/transcript.jsonl` and `out/` as sensitive as anything you pasted into the session.
+- For least-privilege per-agent credentials, see the age-based per-lane key quickstart in [docs/SECRETS.md](docs/SECRETS.md).
+
+Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 
 ## Settings
 

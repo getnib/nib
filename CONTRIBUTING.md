@@ -1,6 +1,6 @@
 # Contributing to nib
 
-`nib` is one Rust source file with ten primitives and nothing on top. Before adding a feature, ask whether it needs code at all. Most ideas belong in a skill, an `AGENTS.md` file or a shell command that the agent runs with `bash`.
+`nib` is a small Rust binary with twelve primitives and nothing on top. Before adding a feature, ask whether it needs code at all. Most ideas belong in a skill, an `AGENTS.md` file or a shell command that the agent runs with `bash`.
 
 ## Philosophy
 
