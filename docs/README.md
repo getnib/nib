@@ -1,0 +1,7 @@
+# nib docs
+
+- [PRIMITIVES.md](PRIMITIVES.md): the minimal harness primitives, their interface, status and code location, plus the prune queue.
+- [CONCEPTS.md](CONCEPTS.md): every concept (swarms, lanes, floors, knowledge base, nightly dream, autoresearch, ...) and the primitives it is built from.
+- [default-agents.md](default-agents.md): the built-in intro every agent sees.
+- [context-and-swarms.md](context-and-swarms.md): transcript editing, compaction and swarms.
+- [pricing-and-caching.md](pricing-and-caching.md): prices, prompt caching and meters.

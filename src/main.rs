@@ -24,14 +24,14 @@ use std::{
 };
 
 mod mcp;
-mod ws;
+mod tls;
 
 /// Every HTTP client: ureq with the default roots plus an extra CA bundle when one is set
 /// (`NIB_CA_FILE` / `SSL_CERT_FILE`), so nib works behind TLS-re-signing egress proxies.
 pub(crate) fn http_agent() -> ureq::AgentBuilder {
     let b = ureq::AgentBuilder::new();
-    if ws::extra_ca_file().is_some() {
-        b.tls_config(ws::http_tls_config())
+    if tls::extra_ca_file().is_some() {
+        b.tls_config(tls::http_tls_config())
     } else {
         b
     }
@@ -4751,18 +4751,11 @@ fn parse_anthropic_sse<R: BufRead>(
 enum ResponsesEventOutcome {
     Continue,
     Completed,
-    Error {
-        status: Option<u16>,
-        code: Option<String>,
-        retry_after_s: Option<u64>,
-        message: String,
-    },
+    Error { message: String },
 }
 
 struct ResponsesParsed {
     value: Value,
-    response_id: Option<String>,
-    assistant_items: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -4834,40 +4827,21 @@ impl ResponsesStreamAcc {
             }
             "response.failed" => {
                 let err = &v["response"]["error"];
-                let status = v["status"].as_u64().map(|n| n as u16);
-                let code = err["code"].as_str().map(String::from);
                 let msg = err["message"]
                     .as_str()
                     .map(String::from)
                     .unwrap_or_else(|| err.to_string());
                 ResponsesEventOutcome::Error {
-                    status,
-                    code,
-                    retry_after_s: None,
                     message: format!("model error: {}", truncate(&msg, 600)),
                 }
             }
             "error" => {
-                let status = v["status"].as_u64().map(|n| n as u16);
-                let code = v["error"]["code"]
-                    .as_str()
-                    .or_else(|| v["code"].as_str())
-                    .map(String::from);
-                let retry_after_s =
-                    header_lookup_ci(&v["headers"], "retry-after").and_then(|val| match val {
-                        Value::String(s) => parse_retry_after(Some(s.as_str())),
-                        Value::Number(n) => n.as_u64().map(|s| s.clamp(1, 300)),
-                        _ => None,
-                    });
                 let msg = v["error"]["message"]
                     .as_str()
                     .or_else(|| v["message"].as_str())
                     .map(String::from)
                     .unwrap_or_else(|| v.to_string());
                 ResponsesEventOutcome::Error {
-                    status,
-                    code,
-                    retry_after_s,
                     message: format!("model error: {}", truncate(&msg, 600)),
                 }
             }
@@ -4879,11 +4853,6 @@ impl ResponsesStreamAcc {
         let Some(resp_obj) = self.completed else {
             return Err("responses stream ended before response.completed".into());
         };
-        let response_id = resp_obj["id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
         let output_items: Vec<Value> = if !self.items_by_idx.is_empty() {
             self.items_by_idx.into_values().collect()
         } else {
@@ -4950,25 +4919,6 @@ impl ResponsesStreamAcc {
         } else {
             texts.concat()
         };
-        // Mirror build_responses_input's exact assistant item order so incremental
-        // previous_response_id prefix matching stays bit-for-bit aligned.
-        let mut assistant_items = Vec::with_capacity(reasoning_items.len() + 1 + tool_calls.len());
-        assistant_items.extend(reasoning_items.iter().cloned());
-        if !final_text.is_empty() {
-            assistant_items.push(json!({
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": final_text}]
-            }));
-        }
-        for tc in &tool_calls {
-            assistant_items.push(json!({
-                "type": "function_call",
-                "call_id": tc["id"],
-                "name": tc["function"]["name"],
-                "arguments": tc["function"]["arguments"]
-            }));
-        }
         let finish = if !tool_calls.is_empty() {
             "tool_calls"
         } else if resp_obj["status"].as_str() == Some("incomplete") {
@@ -5017,11 +4967,7 @@ impl ResponsesStreamAcc {
         if let Some(m) = nonempty_model(&resp_obj["model"]) {
             out["model"] = json!(m);
         }
-        Ok(ResponsesParsed {
-            value: out,
-            response_id,
-            assistant_items,
-        })
+        Ok(ResponsesParsed { value: out })
     }
 }
 
@@ -6133,29 +6079,26 @@ enum CodexDirectErr {
     Fatal(String),
 }
 
-enum WsAttemptErr {
-    FallbackHttp(String),
-    FallbackCli(String),
-    Fatal(String),
+/// Cumulative wall-clock split for the meter, carried across runs in meta.json.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Timing {
+    /// Active time of earlier runs; the current run adds `start.elapsed()`.
+    active_prev_ms: u64,
+    model_ms: u64,
+    queue_ms: u64,
+    tool_ms: u64,
 }
 
-struct CodexWsState {
-    conn: ws::WsConn,
-    ws_url: String,
-    model: String,
-    effort: String,
-    tools_key: String,
-    last_response_id: Option<String>,
-    known_items: Vec<Value>,
-}
-
-struct CodexWsReq<'a> {
-    sub_model: &'a str,
-    ws_url: &'a str,
-    instructions: &'a str,
-    full_input: &'a [Value],
-    effort: &'a str,
-    tools: Option<&'a [Value]>,
+impl Timing {
+    fn from_meta(meta: &Value) -> Self {
+        let f = |k: &str| meta[k].as_u64().unwrap_or(0);
+        Timing {
+            active_prev_ms: f("time_active_ms"),
+            model_ms: f("time_model_ms"),
+            queue_ms: f("time_queue_ms"),
+            tool_ms: f("time_tool_ms"),
+        }
+    }
 }
 
 struct TurnUsage {
@@ -6217,6 +6160,7 @@ struct Agent {
     /// The tail of `msgs` that is not on disk yet.
     pending: Vec<Value>,
     turn: u64,
+    timing: Timing,
     tok_in: u64,
     tok_out: u64,
     tok_cached: u64,
@@ -6278,8 +6222,6 @@ struct Agent {
     codex_turn_state: Option<String>,
     codex_cookies: BTreeMap<String, String>,
     codex_http: Option<ureq::Agent>,
-    codex_ws: Option<CodexWsState>,
-    codex_ws_disabled: bool,
     effort_escalation_logged: bool,
 }
 
@@ -6681,6 +6623,8 @@ impl Agent {
             "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
             "cost_usd": self.cost, "api_cost_usd": self.api_cost, "opencode_allowance_usd": self.opencode_allowance_usd, "cost_basis": cost_basis,
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
+            "time_active_ms": self.timing.active_prev_ms + self.start.elapsed().as_millis() as u64,
+            "time_model_ms": self.timing.model_ms, "time_queue_ms": self.timing.queue_ms, "time_tool_ms": self.timing.tool_ms, "turns_n": self.turn,
             "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
             "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
@@ -8425,7 +8369,6 @@ impl Agent {
         self.sub_session = None;
         self.codex_turn_state = None;
         self.codex_cookies.clear();
-        self.codex_ws = None;
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -8494,47 +8437,6 @@ impl Agent {
             .collect()
     }
 
-    fn codex_ws_explicit(&self) -> Option<bool> {
-        match &self.cfg["codex_ws"] {
-            Value::Bool(b) => return Some(*b),
-            Value::String(s)
-                if matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off"
-                ) =>
-            {
-                return Some(false);
-            }
-            Value::String(s)
-                if matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") =>
-            {
-                return Some(true);
-            }
-            _ => {}
-        }
-        match env::var("NIB_CODEX_WS").ok().as_deref().map(str::trim) {
-            Some("0" | "false" | "FALSE" | "off" | "OFF") => Some(false),
-            Some("1" | "true" | "TRUE" | "on" | "ON") => Some(true),
-            _ => None,
-        }
-    }
-
-    fn codex_ws_should_use(&self, url: &str) -> bool {
-        if self.codex_ws_disabled {
-            return false;
-        }
-        match self.codex_ws_explicit() {
-            Some(false) => false,
-            Some(true) => ws::http_to_ws_url(url).is_some_and(|w| !ws::proxy_blocks_ws(&w)),
-            None => {
-                let default_on = url.starts_with("wss://")
-                    || url.starts_with("ws://")
-                    || url.starts_with("https://");
-                default_on && ws::http_to_ws_url(url).is_some_and(|w| !ws::proxy_blocks_ws(&w))
-            }
-        }
-    }
-
     fn capture_codex_cookie_str(&mut self, raw: &str) {
         let pair = raw.split(';').next().unwrap_or("").trim();
         if let Some((k, v)) = pair.split_once('=') {
@@ -8549,19 +8451,6 @@ impl Agent {
     fn capture_codex_cookies(&mut self, r: &ureq::Response) {
         for raw in r.all("set-cookie") {
             self.capture_codex_cookie_str(raw);
-        }
-    }
-
-    fn capture_codex_headers(&mut self, headers: &[(String, String)]) {
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("set-cookie") {
-                self.capture_codex_cookie_str(v);
-            } else if k.eq_ignore_ascii_case("x-codex-turn-state") {
-                let ts = v.trim();
-                if !ts.is_empty() {
-                    self.codex_turn_state = Some(ts.to_string());
-                }
-            }
         }
     }
 
@@ -8715,403 +8604,6 @@ impl Agent {
         (String::new(), input)
     }
 
-    fn call_codex_responses_ws_with(
-        &mut self,
-        auth: &CodexAuth,
-        req: &CodexWsReq<'_>,
-        indicator: &mut ThinkingIndicator,
-    ) -> Result<(Value, bool), WsAttemptErr> {
-        let tools_key = req
-            .tools
-            .and_then(|t| serde_json::to_string(t).ok())
-            .unwrap_or_default();
-        let mut last = String::new();
-        let mut limited = false;
-        let mut retry_after_s: Option<u64> = None;
-        let mut attempt = 0u64;
-        let mut stale_reconnects = 0u32;
-        let mut force_full = false;
-        loop {
-            if self.cancelled() {
-                self.codex_ws = None;
-                return Err(WsAttemptErr::Fatal("interrupted by user".into()));
-            }
-            let max_attempts = if limited { 5 } else { 3 };
-            if attempt >= max_attempts {
-                break;
-            }
-            if attempt > 0 {
-                let s = if let Some(ra) = retry_after_s.take() {
-                    ra
-                } else if limited {
-                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
-                } else {
-                    2u64.pow(attempt as u32)
-                };
-                let cancel_flag = self.cancel.clone();
-                let use_global = self.use_global_cancel;
-                if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
-                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
-                }) {
-                    self.codex_ws = None;
-                    return Err(WsAttemptErr::Fatal("interrupted by user".into()));
-                }
-                *indicator = ThinkingIndicator::show(
-                    self.interactive && self.color && io::stdout().is_terminal(),
-                );
-            }
-            let Some(req_timeout) = self.request_timeout_for_budget() else {
-                self.codex_ws = None;
-                return Err(WsAttemptErr::Fatal(
-                    "max_minutes budget exhausted during model request".into(),
-                ));
-            };
-
-            if let Some(ref st) = self.codex_ws {
-                if st.ws_url != req.ws_url
-                    || st.model != req.sub_model
-                    || st.effort != req.effort
-                    || st.tools_key != tools_key
-                {
-                    self.codex_ws = None;
-                }
-            }
-            let reused_conn = self.codex_ws.is_some();
-
-            if self.codex_ws.is_none() {
-                let mut hdrs: Vec<(String, String)> = vec![
-                    (
-                        "Authorization".into(),
-                        format!("Bearer {}", auth.access_token),
-                    ),
-                    ("User-Agent".into(), "codex_cli_rs/0.177.3".into()),
-                    ("originator".into(), "codex_cli_rs".into()),
-                    ("session_id".into(), self.codex_session_id.clone()),
-                    ("session-id".into(), self.codex_session_id.clone()),
-                    ("thread-id".into(), self.codex_session_id.clone()),
-                    ("x-client-request-id".into(), self.codex_session_id.clone()),
-                    (
-                        "x-codex-window-id".into(),
-                        format!("{}:0", self.codex_session_id),
-                    ),
-                    (
-                        "OpenAI-Beta".into(),
-                        "responses_websockets=2026-02-06".into(),
-                    ),
-                ];
-                if let Some(ref acct) = auth.account_id {
-                    hdrs.push(("ChatGPT-Account-Id".into(), acct.clone()));
-                }
-                if let Some(ref ts) = self.codex_turn_state {
-                    hdrs.push(("x-codex-turn-state".into(), ts.clone()));
-                }
-                if let Some(cookie_hdr) = self.codex_cookie_header() {
-                    hdrs.push(("Cookie".into(), cookie_hdr));
-                }
-                let connect_timeout = req_timeout.min(Duration::from_secs(30));
-                match ws::WsConn::connect(req.ws_url, &hdrs, connect_timeout) {
-                    Ok((conn, resp_hdrs)) => {
-                        self.capture_codex_headers(&resp_hdrs);
-                        self.codex_ws = Some(CodexWsState {
-                            conn,
-                            ws_url: req.ws_url.to_string(),
-                            model: req.sub_model.to_string(),
-                            effort: req.effort.to_string(),
-                            tools_key: tools_key.clone(),
-                            last_response_id: None,
-                            known_items: Vec::new(),
-                        });
-                    }
-                    Err(ws::WsError::HandshakeStatus {
-                        status,
-                        headers,
-                        body,
-                    }) => {
-                        self.capture_codex_headers(&headers);
-                        let msg = format!("WS HTTP {status}: {}", truncate(&body, 600));
-                        if status == 401 {
-                            return Err(WsAttemptErr::FallbackCli(msg));
-                        }
-                        if status == 429 {
-                            retry_after_s = headers
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                                .and_then(|(_, v)| parse_retry_after(Some(v.as_str())));
-                            limited = true;
-                            last = msg;
-                            self.event("model_error", json!({"attempt": attempt, "error": last}));
-                            attempt += 1;
-                            continue;
-                        }
-                        if status >= 500 || status == 408 {
-                            last = msg;
-                            self.event("model_error", json!({"attempt": attempt, "error": last}));
-                            attempt += 1;
-                            continue;
-                        }
-                        self.codex_ws_disabled = true;
-                        return Err(WsAttemptErr::FallbackHttp(msg));
-                    }
-                    Err(ws::WsError::Cancelled) => {
-                        return Err(WsAttemptErr::Fatal("interrupted by user".into()));
-                    }
-                    Err(e) => {
-                        return Err(WsAttemptErr::FallbackHttp(format!("ws connect: {e}")));
-                    }
-                }
-            }
-
-            let (use_prev_id, payload_str) = {
-                let st = self.codex_ws.as_ref().expect("codex_ws initialized");
-                let prev = if !force_full {
-                    st.last_response_id.as_ref().and_then(|pid| {
-                        let klen = st.known_items.len();
-                        if klen > 0
-                            && req.full_input.len() > klen
-                            && req.full_input[..klen] == st.known_items[..]
-                        {
-                            Some((pid.clone(), &req.full_input[klen..]))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                };
-                let payload_input = match &prev {
-                    Some((_, delta)) => Value::Array(delta.to_vec()),
-                    None => Value::Array(req.full_input.to_vec()),
-                };
-                let mut payload = json!({
-                    "type": "response.create",
-                    "model": req.sub_model,
-                    "instructions": req.instructions,
-                    "input": payload_input,
-                    "reasoning": {"effort": req.effort},
-                    "store": false,
-                    "include": ["reasoning.encrypted_content"],
-                    "prompt_cache_key": self.codex_session_id,
-                });
-                if let Some((ref pid, _)) = prev {
-                    payload["previous_response_id"] = json!(pid);
-                }
-                if let Some(ts) = req.tools {
-                    payload["tools"] = Value::Array(ts.to_vec());
-                    payload["tool_choice"] = json!("auto");
-                    payload["parallel_tool_calls"] = json!(true);
-                }
-                (prev.is_some(), payload.to_string())
-            };
-
-            if let Err(e) = self
-                .codex_ws
-                .as_mut()
-                .expect("codex_ws initialized")
-                .conn
-                .send_text(&payload_str)
-            {
-                self.codex_ws = None;
-                if reused_conn && stale_reconnects == 0 {
-                    self.event(
-                        "codex_ws_reconnect",
-                        json!({"reason": "send", "error": truncate(&e.to_string(), 200)}),
-                    );
-                    stale_reconnects += 1;
-                    force_full = true;
-                    continue;
-                }
-                last = format!("ws send: {e}");
-                self.event("model_error", json!({"attempt": attempt, "error": last}));
-                attempt += 1;
-                continue;
-            }
-
-            let interactive = self.interactive;
-            let mut streamed = false;
-            let cancel_flag = self.cancel.clone();
-            let use_global = self.use_global_cancel;
-            let is_canc =
-                || cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled());
-            let acp_sink = self.acp_sink.clone();
-            let deadline = Instant::now() + req_timeout;
-            let mut acc = ResponsesStreamAcc::default();
-            let mut received_any_event = false;
-
-            enum ReadStop {
-                Completed,
-                ApiErr {
-                    status: Option<u16>,
-                    code: Option<String>,
-                    retry_after_s: Option<u64>,
-                    message: String,
-                },
-                WsErr(ws::WsError),
-            }
-
-            let stop = {
-                let conn = &mut self.codex_ws.as_mut().expect("codex_ws initialized").conn;
-                loop {
-                    match conn.read_text(deadline, &is_canc) {
-                        Ok(txt) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-                                continue;
-                            };
-                            let ev_type = v["type"].as_str().unwrap_or("");
-                            if matches!(
-                                ev_type,
-                                "response.created"
-                                    | "response.in_progress"
-                                    | "response.output_item.added"
-                                    | "response.output_item.done"
-                                    | "response.output_text.delta"
-                                    | "response.reasoning_summary_text.delta"
-                                    | "response.reasoning_text.delta"
-                                    | "response.completed"
-                                    | "response.incomplete"
-                                    | "response.failed"
-                                    | "error"
-                            ) {
-                                received_any_event = true;
-                            }
-                            let mut on_text = |chunk: &str| {
-                                stream_text_delta(
-                                    acp_sink.as_ref(),
-                                    interactive,
-                                    indicator,
-                                    &mut streamed,
-                                    chunk,
-                                );
-                            };
-                            let mut on_thinking = |chunk: &str| {
-                                indicator.pulse_thinking(chunk);
-                            };
-                            match acc.feed(&v, &mut on_text, &mut on_thinking) {
-                                ResponsesEventOutcome::Continue => {}
-                                ResponsesEventOutcome::Completed => break ReadStop::Completed,
-                                ResponsesEventOutcome::Error {
-                                    status,
-                                    code,
-                                    retry_after_s,
-                                    message,
-                                } => {
-                                    break ReadStop::ApiErr {
-                                        status,
-                                        code,
-                                        retry_after_s,
-                                        message,
-                                    };
-                                }
-                            }
-                        }
-                        Err(e) => break ReadStop::WsErr(e),
-                    }
-                }
-            };
-
-            if let Some(ts) = acc.turn_state.take() {
-                self.codex_turn_state = Some(ts);
-            }
-
-            match stop {
-                ReadStop::Completed => match acc.finish() {
-                    Ok(parsed) => {
-                        if let Some(ref mut st) = self.codex_ws {
-                            st.last_response_id = parsed.response_id;
-                            let mut next_known = req.full_input.to_vec();
-                            next_known.extend(parsed.assistant_items);
-                            st.known_items = next_known;
-                        }
-                        return Ok((parsed.value, streamed));
-                    }
-                    Err(e) => {
-                        self.codex_ws = None;
-                        if failure_reason(&e) == "context_overflow" {
-                            return Err(WsAttemptErr::Fatal(e));
-                        }
-                        last = e;
-                    }
-                },
-                ReadStop::ApiErr {
-                    status,
-                    code,
-                    retry_after_s: ra,
-                    message,
-                } => {
-                    if failure_reason(&message) == "context_overflow" {
-                        self.codex_ws = None;
-                        return Err(WsAttemptErr::Fatal(message));
-                    }
-                    let is_prev_err = use_prev_id
-                        && (matches!(status, Some(400 | 404))
-                            || code.as_deref().is_some_and(|c| {
-                                c.to_ascii_lowercase().contains("previous_response")
-                            })
-                            || message.to_ascii_lowercase().contains("previous_response"));
-                    if is_prev_err {
-                        if let Some(ref mut st) = self.codex_ws {
-                            st.last_response_id = None;
-                            st.known_items.clear();
-                        }
-                        force_full = true;
-                        if stale_reconnects == 0 {
-                            self.event("codex_ws_reconnect", json!({"reason": "previous_response_id", "error": truncate(&message, 200)}));
-                            stale_reconnects += 1;
-                            continue;
-                        }
-                        last = message;
-                        self.event("model_error", json!({"attempt": attempt, "error": last}));
-                        attempt += 1;
-                        continue;
-                    }
-                    if matches!(status, Some(400 | 422)) && self.should_trigger_transcript_revert()
-                    {
-                        self.codex_ws = None;
-                        return Err(WsAttemptErr::Fatal(message));
-                    }
-                    if status == Some(401) {
-                        self.codex_ws = None;
-                        return Err(WsAttemptErr::FallbackCli(message));
-                    }
-                    if status == Some(429) {
-                        limited = true;
-                        retry_after_s = ra;
-                        last = message;
-                        self.event("model_error", json!({"attempt": attempt, "error": last}));
-                        attempt += 1;
-                        continue;
-                    }
-                    if status.is_some_and(|c| c < 500 && c != 429 && c != 408) {
-                        self.codex_ws = None;
-                        return Err(WsAttemptErr::FallbackHttp(message));
-                    }
-                    self.codex_ws = None;
-                    last = message;
-                }
-                ReadStop::WsErr(ws::WsError::Cancelled) => {
-                    self.codex_ws = None;
-                    return Err(WsAttemptErr::Fatal("interrupted by user".into()));
-                }
-                ReadStop::WsErr(e) => {
-                    self.codex_ws = None;
-                    if reused_conn && !received_any_event && stale_reconnects == 0 {
-                        self.event(
-                            "codex_ws_reconnect",
-                            json!({"reason": "read", "error": truncate(&e.to_string(), 200)}),
-                        );
-                        stale_reconnects += 1;
-                        force_full = true;
-                        continue;
-                    }
-                    last = format!("{e}");
-                }
-            }
-            self.event("model_error", json!({"attempt": attempt, "error": last}));
-            attempt += 1;
-        }
-        self.codex_ws = None;
-        Err(WsAttemptErr::FallbackHttp(last))
-    }
-
     fn call_codex_responses_with(
         &mut self,
         sub_model: &str,
@@ -9142,32 +8634,9 @@ impl Agent {
         };
         let (effort, _) = self.effective_reasoning_effort("medium");
 
-        if self.codex_ws_should_use(&url) {
-            if let Some(ws_url) = ws::http_to_ws_url(&url) {
-                let ws_req = CodexWsReq {
-                    sub_model,
-                    ws_url: &ws_url,
-                    instructions: &instructions,
-                    full_input: &input,
-                    effort: &effort,
-                    tools: tools_opt.as_deref(),
-                };
-                match self.call_codex_responses_ws_with(&auth, &ws_req, indicator) {
-                    Ok(res) => return Ok(res),
-                    Err(WsAttemptErr::Fatal(e)) => return Err(CodexDirectErr::Fatal(e)),
-                    Err(WsAttemptErr::FallbackCli(e)) => return Err(CodexDirectErr::Fallback(e)),
-                    Err(WsAttemptErr::FallbackHttp(reason)) => {
-                        self.codex_ws = None;
-                        self.event(
-                            "codex_ws_fallback",
-                            json!({"model": sub_model, "reason": truncate(&reason, 200)}),
-                        );
-                    }
-                }
-            }
-        }
-
-        let http_url = ws::ws_to_http_url(&url);
+        let http_url = url
+            .replacen("wss://", "https://", 1)
+            .replacen("ws://", "http://", 1);
         let mut body = json!({
             "model": sub_model,
             "instructions": instructions,
@@ -9529,9 +8998,17 @@ impl Agent {
             let mut poll_errors = 0u32;
             let mut seen_status = String::new();
             let poll_start = Instant::now();
+            let mut queued_since: Option<Instant> = None;
             loop {
                 let status = obj["status"].as_str().unwrap_or("").to_string();
                 if status != seen_status {
+                    // Time a flex job spends in `queued`, as seen by polling.
+                    if let Some(q) = queued_since.take() {
+                        self.timing.queue_ms += q.elapsed().as_millis() as u64;
+                    }
+                    if status == "queued" {
+                        queued_since = Some(Instant::now());
+                    }
                     self.event(
                         "sail_status",
                         json!({"id": id, "status": status, "elapsed_ms": started.elapsed().as_millis() as u64}),
@@ -10148,7 +9625,10 @@ impl Agent {
                     }),
                 );
             }
-            let (resp, streamed) = match self.call_model() {
+            let model_t0 = Instant::now();
+            let model_res = self.call_model();
+            self.timing.model_ms += model_t0.elapsed().as_millis() as u64;
+            let (resp, streamed) = match model_res {
                 Ok(v) => {
                     reverted_edit = false;
                     self.sync_last_good_transcript();
@@ -10182,7 +9662,6 @@ impl Agent {
                                 self.sub_session = None;
                                 self.codex_turn_state = None;
                                 self.codex_cookies.clear();
-                                self.codex_ws = None;
                                 self.turn = self.turn.saturating_sub(1);
                                 self.event(
                                     "transcript_edit_reverted",
@@ -10758,6 +10237,7 @@ impl Agent {
                 } else {
                     format!("error: unknown tool {}; tools are bash and view_image (plus configured MCP tools)", f["name"])
                 };
+                self.timing.tool_ms += t0.elapsed().as_millis() as u64;
                 if self.acp_sink.is_some() {
                     let status = if out.contains("[exit ") || out.starts_with("error:") {
                         "failed"
@@ -11346,13 +10826,14 @@ fn open_agent_with_state(
     } else {
         read_meta(&dir)
     };
-    // A reloaded session keeps the parent it was started under.
-    let parent = parent.or_else(|| {
-        prev_meta["parent"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-    });
+    // A reloaded session keeps the parent recorded in its meter, so a ping from
+    // a peer never reparents it. To reparent a stopped agent, edit `parent` in
+    // its meta.json; the next run keeps the new value.
+    let parent = prev_meta["parent"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or(parent);
     let prev_task = if msgs.is_empty() {
         String::new()
     } else {
@@ -11428,6 +10909,7 @@ fn open_agent_with_state(
         last_good_len: None,
         pending: vec![],
         turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        timing: Timing::from_meta(&prev_meta),
         tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
         tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
         tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
@@ -11498,8 +10980,6 @@ fn open_agent_with_state(
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
         codex_http: None,
-        codex_ws: None,
-        codex_ws_disabled: false,
         effort_escalation_logged,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
@@ -11558,6 +11038,7 @@ fn open_ephemeral_agent_with_state(
         last_good_len: None,
         pending: vec![],
         turn: 0,
+        timing: Timing::default(),
         tok_in: 0,
         tok_out: 0,
         tok_cached: 0,
@@ -11613,8 +11094,6 @@ fn open_ephemeral_agent_with_state(
         codex_turn_state: None,
         codex_cookies: BTreeMap::new(),
         codex_http: None,
-        codex_ws: None,
-        codex_ws_disabled: false,
         effort_escalation_logged: false,
     }
 }
@@ -13400,7 +12879,6 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.codex_session_id = new_uuid_v4(&agent.dir);
             agent.codex_turn_state = None;
             agent.codex_cookies.clear();
-            agent.codex_ws = None;
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
@@ -14719,6 +14197,7 @@ mod tests {
             last_good_len: None,
             pending: vec![],
             turn: 0,
+            timing: Timing::default(),
             tok_in: 0,
             tok_out: 0,
             tok_cached: 0,
@@ -14774,8 +14253,6 @@ mod tests {
             codex_turn_state: None,
             codex_cookies: BTreeMap::new(),
             codex_http: None,
-            codex_ws: None,
-            codex_ws_disabled: false,
             effort_escalation_logged: false,
         }
     }
@@ -16730,6 +16207,61 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
             .unwrap();
         assert_eq!(cx1["choices"][0]["message"]["content"], "codex plain ok");
         assert!(ag_cdx.dir.join("cli-schema.json").is_file());
+    }
+
+    #[test]
+    fn test_peer_ping_keeps_parent_and_meta_edit_reparents() {
+        let tmp = TempDir::new("reparent");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("worker");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(TRANSCRIPT),
+            "{\"role\":\"user\",\"content\":\"task\"}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("meta.json"), json!({"parent": "boss"}).to_string()).unwrap();
+        // A peer resuming a stopped agent does not become its parent.
+        let a = open_agent(
+            root,
+            dir.clone(),
+            false,
+            defaults(),
+            Some("peer".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(a.parent.as_deref(), Some("boss"));
+        drop(a);
+        // Editing `parent` in meta.json reparents it on the next run.
+        fs::write(dir.join("meta.json"), json!({"parent": "lead"}).to_string()).unwrap();
+        let b = open_agent(
+            root,
+            dir.clone(),
+            false,
+            defaults(),
+            Some("peer".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(b.parent.as_deref(), Some("lead"));
+        drop(b);
+        // A fresh agent with no recorded parent takes the spawner.
+        let fresh = agents_dir(root).join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let c = open_agent(
+            root,
+            fresh,
+            false,
+            defaults(),
+            Some("boss".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.parent.as_deref(), Some("boss"));
     }
 
     #[test]
@@ -19886,353 +19418,6 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         assert_eq!(fb_agent.msgs.last().unwrap()["content"], "cli_fb_done");
     }
 
-    fn ws_test_read_http_req(sock: &mut std::net::TcpStream) -> (String, String) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let hdr_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            let n = sock.read(&mut tmp).unwrap();
-            assert!(n > 0, "unexpected eof reading http headers");
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let head = String::from_utf8_lossy(&buf[..hdr_end - 4]).to_string();
-        let req_line = head.lines().next().unwrap_or("").to_string();
-        (req_line, head)
-    }
-
-    fn ws_test_accept(sock: &mut std::net::TcpStream, head: &str, extra_hdrs: &[(&str, &str)]) {
-        let key = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k.eq_ignore_ascii_case("sec-websocket-key") {
-                    Some(v.trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .expect("missing Sec-WebSocket-Key");
-        let accept = ws::expected_accept_key(&key);
-        let mut resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n"
-        );
-        for (k, v) in extra_hdrs {
-            resp.push_str(&format!("{k}: {v}\r\n"));
-        }
-        resp.push_str("\r\n");
-        sock.write_all(resp.as_bytes()).unwrap();
-        sock.flush().unwrap();
-    }
-
-    fn ws_test_read_json(sock: &mut std::net::TcpStream) -> Value {
-        let mut hdr = [0u8; 2];
-        sock.read_exact(&mut hdr).unwrap();
-        let opcode = hdr[0] & 0x0F;
-        assert_eq!(opcode, 0x1, "expected text frame");
-        assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
-        let len_code = hdr[1] & 0x7F;
-        let len = match len_code {
-            0..=125 => len_code as usize,
-            126 => {
-                let mut b = [0u8; 2];
-                sock.read_exact(&mut b).unwrap();
-                u16::from_be_bytes(b) as usize
-            }
-            127 => {
-                let mut b = [0u8; 8];
-                sock.read_exact(&mut b).unwrap();
-                u64::from_be_bytes(b) as usize
-            }
-            _ => unreachable!(),
-        };
-        let mut mask = [0u8; 4];
-        sock.read_exact(&mut mask).unwrap();
-        let mut payload = vec![0u8; len];
-        sock.read_exact(&mut payload).unwrap();
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
-        serde_json::from_slice(&payload).unwrap()
-    }
-
-    fn ws_test_send_frame(sock: &mut std::net::TcpStream, opcode: u8, payload: &[u8]) {
-        let mut out = Vec::new();
-        out.push(0x80 | (opcode & 0x0F));
-        let len = payload.len();
-        if len < 126 {
-            out.push(len as u8);
-        } else if len <= 65535 {
-            out.push(126);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            out.push(127);
-            out.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        out.extend_from_slice(payload);
-        sock.write_all(&out).unwrap();
-        sock.flush().unwrap();
-    }
-
-    fn ws_test_send_json(sock: &mut std::net::TcpStream, v: &Value) {
-        let s = v.to_string();
-        ws_test_send_frame(sock, 0x1, s.as_bytes());
-    }
-
-    #[test]
-    fn test_codex_ws_persistent_incremental_reconnect_and_fallback() {
-        let tmp = TempDir::new("codex-ws-direct");
-        let root = &tmp.0;
-        let auth_path = root.join("auth.json");
-        fs::write(
-            &auth_path,
-            json!({"tokens": {"access_token": "tok_ws_1", "account_id": "acct_ws_1"}}).to_string(),
-        )
-        .unwrap();
-
-        // Subtest A: Persistent WS with incremental previous_response_id, then silent idle drop + reconnect carrying Cookie & x-codex-turn-state.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<(String, Value)>();
-        let server = thread::spawn(move || {
-            // Connection 1: handles Turn 1 (full) + Turn 2 (incremental), then closes to force reconnect before Turn 3.
-            let (mut s1, _) = listener.accept().unwrap();
-            let (_line1, h1) = ws_test_read_http_req(&mut s1);
-            ws_test_accept(
-                &mut s1,
-                &h1,
-                &[("Set-Cookie", "__oailb=ws_lb_1; Path=/; HttpOnly")],
-            );
-            let req1 = ws_test_read_json(&mut s1);
-            tx.send((h1, req1)).unwrap();
-
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "codex.response.metadata", "headers": {"x-codex-turn-state": "ts_ws_1"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_ws_1", "encrypted_content": "enc_ws_1"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "call_id": "call_ws_1", "name": "bash", "arguments": "{\"command\":\"echo ws_step1\"}"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.completed", "response": {"id": "resp_ws_1", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 20}}}),
-            );
-
-            // Turn 2 on SAME connection -> expect incremental previous_response_id!
-            let req2 = ws_test_read_json(&mut s1);
-            tx.send((String::new(), req2)).unwrap();
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "codex.response.metadata", "headers": {"x-codex-turn-state": "ts_ws_2"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_ws_2", "name": "bash", "arguments": "{\"command\":\"echo ws_step2\"}"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.completed", "response": {"id": "resp_ws_2", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1350, "input_tokens_details": {"cached_tokens": 1152}, "output_tokens": 18}}}),
-            );
-            // Simulate idle drop while bash runs
-            ws_test_send_frame(&mut s1, 0x8, &1001u16.to_be_bytes());
-            drop(s1);
-
-            // Connection 2: Turn 3 reconnect carrying Cookie + x-codex-turn-state, full input, no previous_response_id
-            let (mut s2, _) = listener.accept().unwrap();
-            let (_line2, h2) = ws_test_read_http_req(&mut s2);
-            ws_test_accept(&mut s2, &h2, &[]);
-            let req3 = ws_test_read_json(&mut s2);
-            tx.send((h2, req3)).unwrap();
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.output_text.delta", "delta": "ws_all_done"}),
-            );
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ws_all_done"}]}}),
-            );
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.completed", "response": {"id": "resp_ws_3", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1500, "input_tokens_details": {"cached_tokens": 1280}, "output_tokens": 12}}}),
-            );
-        });
-
-        let dir = agents_dir(root).join("cdx_ws_a");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let mut cfg = defaults();
-        cfg["model"] = json!("codex/gpt-6.3-astra");
-        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        cfg["codex_responses_url"] = json!(format!("ws://{addr}/backend-api/codex/responses"));
-        let mut agent = test_agent(
-            dir.clone(),
-            cfg,
-            vec![json!({"role": "user", "content": "run ws steps"})],
-        );
-        assert_eq!(agent.run(), 0);
-        server.join().unwrap();
-
-        let (h1, r1) = rx.recv().unwrap();
-        let (_, r2) = rx.recv().unwrap();
-        let (h2, r3) = rx.recv().unwrap();
-
-        let h1_lc = h1.to_ascii_lowercase();
-        assert!(h1_lc.contains("authorization: bearer tok_ws_1"), "h1={h1}");
-        assert!(h1_lc.contains("chatgpt-account-id: acct_ws_1"), "h1={h1}");
-        assert!(
-            h1_lc.contains("openai-beta: responses_websockets=2026-02-06"),
-            "h1={h1}"
-        );
-        assert!(h1_lc.contains("session_id:"), "h1={h1}");
-        assert!(h1_lc.contains("session-id:"), "h1={h1}");
-        assert!(h1_lc.contains("thread-id:"), "h1={h1}");
-        assert!(!h1_lc.contains("x-codex-turn-state:"), "h1={h1}");
-        assert!(!h1_lc.contains("cookie:"), "h1={h1}");
-
-        assert_eq!(r1["type"], "response.create");
-        assert!(r1.get("previous_response_id").is_none(), "r1={r1}");
-
-        // Turn 2 must send ONLY delta function_call_output with previous_response_id!
-        assert_eq!(r2["previous_response_id"], "resp_ws_1", "r2={r2}");
-        let r2_in = r2["input"].as_array().unwrap();
-        assert_eq!(r2_in.len(), 1, "expected 1 delta item, got {r2_in:?}");
-        assert_eq!(r2_in[0]["type"], "function_call_output");
-        assert_eq!(r2_in[0]["call_id"], "call_ws_1");
-        assert!(r2_in[0]["output"].as_str().unwrap().contains("ws_step1"));
-
-        // Reconnect must carry updated x-codex-turn-state & Cookie and send full input without previous_response_id
-        let h2_lc = h2.to_ascii_lowercase();
-        assert!(h2_lc.contains("x-codex-turn-state: ts_ws_2"), "h2={h2}");
-        assert!(h2_lc.contains("cookie: __oailb=ws_lb_1"), "h2={h2}");
-        assert!(r3.get("previous_response_id").is_none(), "r3={r3}");
-        let r3_in = r3["input"].as_array().unwrap();
-        assert!(r3_in
-            .iter()
-            .any(|it| it["type"] == "function_call_output" && it["call_id"] == "call_ws_2"));
-        assert!(r3_in
-            .iter()
-            .any(|it| it["type"] == "reasoning" && it["encrypted_content"] == "enc_ws_1"));
-
-        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        assert!(
-            !evs.contains("codex_ws_fallback"),
-            "unexpected ws fallback: {evs}"
-        );
-        assert!(
-            !evs.contains("model_error"),
-            "unexpected model_error on silent idle reconnect: {evs}"
-        );
-        assert!(
-            evs.contains("codex_ws_reconnect"),
-            "expected codex_ws_reconnect telemetry: {evs}"
-        );
-        assert_eq!(agent.msgs.last().unwrap()["content"], "ws_all_done");
-        let meta = read_meta(&dir);
-        assert_eq!(meta["tok_cached"], 1152 + 1280);
-
-        // Subtest B: Stale previous_response_id 400 error recovers automatically with full input on same WS.
-        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr_b = listener_b.local_addr().unwrap();
-        let (tx_b, rx_b) = std::sync::mpsc::channel::<Value>();
-        let server_b = thread::spawn(move || {
-            let (mut s, _) = listener_b.accept().unwrap();
-            let (_, h) = ws_test_read_http_req(&mut s);
-            ws_test_accept(&mut s, &h, &[]);
-            let r1 = ws_test_read_json(&mut s);
-            tx_b.send(r1).unwrap();
-            ws_test_send_json(
-                &mut s,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_b1", "name": "bash", "arguments": "{\"command\":\"echo b1\"}"}}),
-            );
-            ws_test_send_json(
-                &mut s,
-                &json!({"type": "response.completed", "response": {"id": "resp_b1", "status": "completed", "usage": {"input_tokens": 500, "output_tokens": 10}}}),
-            );
-            let r2 = ws_test_read_json(&mut s);
-            tx_b.send(r2).unwrap();
-            ws_test_send_json(
-                &mut s,
-                &json!({"type": "error", "status": 400, "error": {"code": "previous_response_not_found", "message": "Previous response not found"}}),
-            );
-            let r2_retry = ws_test_read_json(&mut s);
-            tx_b.send(r2_retry).unwrap();
-            ws_test_send_json(
-                &mut s,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "recovered_full"}]}}),
-            );
-            ws_test_send_json(
-                &mut s,
-                &json!({"type": "response.completed", "response": {"id": "resp_b2", "status": "completed", "usage": {"input_tokens": 600, "input_tokens_details": {"cached_tokens": 512}, "output_tokens": 8}}}),
-            );
-        });
-        let dir_b = agents_dir(root).join("cdx_ws_b");
-        fs::create_dir_all(dir_b.join("inbox")).unwrap();
-        fs::create_dir_all(dir_b.join("out")).unwrap();
-        let mut cfg_b = defaults();
-        cfg_b["model"] = json!("codex/gpt-6.3-astra");
-        cfg_b["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        cfg_b["codex_responses_url"] = json!(format!("ws://{addr_b}/backend-api/codex/responses"));
-        let mut agent_b = test_agent(
-            dir_b,
-            cfg_b,
-            vec![json!({"role": "user", "content": "test prev recovery"})],
-        );
-        assert_eq!(agent_b.run(), 0);
-        server_b.join().unwrap();
-        let _b1 = rx_b.recv().unwrap();
-        let b2 = rx_b.recv().unwrap();
-        let b2_retry = rx_b.recv().unwrap();
-        assert_eq!(b2["previous_response_id"], "resp_b1");
-        assert!(b2_retry.get("previous_response_id").is_none());
-        assert!(b2_retry["input"].as_array().unwrap().len() > 2);
-        assert_eq!(agent_b.msgs.last().unwrap()["content"], "recovered_full");
-
-        // Subtest C: WS non-101 upgrade rejection (404) falls back cleanly to HTTP SSE and latches codex_ws_disabled.
-        let sse_fb = [
-            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "http_fb_done"}]}}),
-            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 400, "output_tokens": 5}}}),
-        ]
-        .iter()
-        .map(|v| format!("data: {v}\n\n"))
-        .collect::<String>()
-            + "data: [DONE]\n\n";
-        let (fb_url, _fb_rx, fb_handle) = spawn_mock_raw_http(vec![
-            (404, "text/plain", vec![], "ws not supported".into()),
-            (200, "text/event-stream", vec![], sse_fb),
-        ]);
-        let dir_c = agents_dir(root).join("cdx_ws_c");
-        fs::create_dir_all(dir_c.join("inbox")).unwrap();
-        fs::create_dir_all(dir_c.join("out")).unwrap();
-        let mut cfg_c = defaults();
-        cfg_c["model"] = json!("codex/gpt-6.3-astra");
-        cfg_c["codex_ws"] = json!(true);
-        cfg_c["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        cfg_c["codex_responses_url"] = json!(fb_url);
-        let mut agent_c = test_agent(
-            dir_c.clone(),
-            cfg_c,
-            vec![json!({"role": "user", "content": "hi"})],
-        );
-        assert_eq!(agent_c.run(), 0);
-        fb_handle.join().unwrap();
-        let evs_c = fs::read_to_string(dir_c.join("events.jsonl")).unwrap();
-        assert!(
-            evs_c.contains("\"kind\":\"codex_ws_fallback\""),
-            "evs_c={evs_c}"
-        );
-        assert!(agent_c.codex_ws_disabled);
-        assert_eq!(agent_c.msgs.last().unwrap()["content"], "http_fb_done");
-    }
-
     #[test]
     fn test_inferred_context_window_and_output_cap() {
         let defs = defaults_with(&|_| None);
@@ -23193,157 +22378,6 @@ Keep builds green.
     }
 
     #[test]
-    fn test_codex_ws_effort_switch_on_turn_12() {
-        let tmp = TempDir::new("codex-ws-effort-turn12");
-        let root = &tmp.0;
-        let auth_path = root.join("auth.json");
-        fs::write(
-            &auth_path,
-            json!({"tokens": {"access_token": "tok_eff_1", "account_id": "acct_eff_1"}})
-                .to_string(),
-        )
-        .unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, Value)>();
-        let server = thread::spawn(move || {
-            // Connection 1: Turn 11 with effort="medium"
-            let (mut s1, _) = listener.accept().unwrap();
-            let (_line1, h1) = ws_test_read_http_req(&mut s1);
-            ws_test_accept(&mut s1, &h1, &[]);
-            let req11 = ws_test_read_json(&mut s1);
-            tx.send((1, req11)).unwrap();
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_eff_11", "name": "bash", "arguments": "{\"command\":\"echo step11\"}"}}),
-            );
-            ws_test_send_json(
-                &mut s1,
-                &json!({"type": "response.completed", "response": {"id": "resp_eff_11", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 15}}}),
-            );
-
-            // Connection 2: Turn 12 reconnects due to st.effort != req.effort, then Turn 13 reuses Connection 2 incrementally
-            let (mut s2, _) = listener.accept().unwrap();
-            let (_line2, h2) = ws_test_read_http_req(&mut s2);
-            ws_test_accept(&mut s2, &h2, &[]);
-            let req12 = ws_test_read_json(&mut s2);
-            tx.send((2, req12)).unwrap();
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "call_id": "call_eff_12", "name": "bash", "arguments": "{\"command\":\"echo step12\"}"}}),
-            );
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.completed", "response": {"id": "resp_eff_12", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1100, "input_tokens_details": {"cached_tokens": 1050}, "output_tokens": 20}}}),
-            );
-
-            let req13 = ws_test_read_json(&mut s2);
-            tx.send((2, req13)).unwrap();
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.output_text.delta", "delta": "effort_switch_done"}),
-            );
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "effort_switch_done"}]}}),
-            );
-            ws_test_send_json(
-                &mut s2,
-                &json!({"type": "response.completed", "response": {"id": "resp_eff_13", "status": "completed", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1150}, "output_tokens": 12}}}),
-            );
-        });
-
-        let dir = agents_dir(root).join("cdx_eff_switch");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let mut cfg = defaults();
-        cfg["model"] = json!("codex/gpt-6.3-astra");
-        cfg["tail_effort_turn"] = json!(12);
-        cfg["tail_effort"] = json!("high");
-        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        cfg["codex_responses_url"] = json!(format!("ws://{addr}/backend-api/codex/responses"));
-        let mut agent = test_agent(
-            dir.clone(),
-            cfg,
-            vec![json!({"role": "user", "content": "run tail switch"})],
-        );
-
-        // Direct CodexWsReq.effort resolution check at turn 11 vs 12
-        agent.turn = 11;
-        assert_eq!(
-            agent.effective_reasoning_effort("medium"),
-            ("medium".to_string(), false)
-        );
-        agent.turn = 12;
-        assert_eq!(
-            agent.effective_reasoning_effort("medium"),
-            ("high".to_string(), true)
-        );
-
-        // Start run at turn 10 -> executes turns 11, 12, 13
-        agent.turn = 10;
-        assert_eq!(agent.run(), 0);
-        server.join().unwrap();
-
-        let (c11, r11) = rx.recv().unwrap();
-        let (c12, r12) = rx.recv().unwrap();
-        let (c13, r13) = rx.recv().unwrap();
-        assert_eq!(c11, 1);
-        assert_eq!(c12, 2);
-        assert_eq!(c13, 2);
-
-        assert_eq!(r11["reasoning"]["effort"], "medium");
-        assert!(r11.get("previous_response_id").is_none());
-        assert_eq!(r12["reasoning"]["effort"], "high");
-        assert!(
-            r12.get("previous_response_id").is_none(),
-            "turn 12 effort switch must resend full input: {r12}"
-        );
-        assert_eq!(r13["reasoning"]["effort"], "high");
-        assert_eq!(
-            r13["previous_response_id"], "resp_eff_12",
-            "turn 13 should reuse WS incrementally: {r13}"
-        );
-
-        let ev_lines: Vec<Value> = fs::read_to_string(dir.join("events.jsonl"))
-            .unwrap()
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .collect();
-        let esc_events: Vec<&Value> = ev_lines
-            .iter()
-            .filter(|e| e["kind"] == "effort_escalated")
-            .collect();
-        assert_eq!(
-            esc_events.len(),
-            1,
-            "expected one-shot effort_escalated, got {esc_events:?}"
-        );
-        assert_eq!(esc_events[0]["turn"], 12);
-        assert_eq!(esc_events[0]["from"], "medium");
-        assert_eq!(esc_events[0]["to"], "high");
-        assert_eq!(esc_events[0]["threshold_turn"], 12);
-
-        let asst_events: Vec<&Value> = ev_lines
-            .iter()
-            .filter(|e| e["kind"] == "assistant")
-            .collect();
-        assert_eq!(
-            asst_events.len(),
-            3,
-            "expected 3 assistant events, got {asst_events:?}"
-        );
-        assert_eq!(asst_events[0]["turn"], 11);
-        assert_eq!(asst_events[0]["effort"], "medium");
-        assert_eq!(asst_events[1]["turn"], 12);
-        assert_eq!(asst_events[1]["effort"], "high");
-        assert_eq!(asst_events[2]["turn"], 13);
-        assert_eq!(asst_events[2]["effort"], "high");
-        assert!(ev_lines.iter().all(|e| e["kind"] != "codex_ws_fallback"));
-    }
-
-    #[test]
     fn opencode_go_allowance_accounting_1_2x_and_4x() {
         let cfg = defaults();
         // 1.2x burn multiplier (e.g. deepseek-v4.1-flash): list $0.05 -> allowance $0.06
@@ -24170,7 +23204,34 @@ Keep builds green.
         assert_eq!(agent.tok_cached, 1000);
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("\"sail_response\""), "events: {ev}");
-        assert_eq!(read_meta(&dir)["status"], "stopped");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "stopped");
+        // Timing split: every field present, parts never exceed the whole.
+        let t = |k: &str| {
+            meta[k]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{k} missing: {meta}"))
+        };
+        assert_eq!(t("turns_n"), 2);
+        assert!(t("time_queue_ms") <= t("time_model_ms"));
+        assert!(t("time_model_ms") + t("time_tool_ms") <= t("time_active_ms"));
+        assert_eq!(Timing::from_meta(&meta).model_ms, t("time_model_ms"));
+    }
+
+    #[test]
+    fn timing_carries_across_runs_from_meta() {
+        let meta = json!({"time_active_ms": 50, "time_model_ms": 30, "time_queue_ms": 7, "time_tool_ms": 9});
+        let t = Timing::from_meta(&meta);
+        assert_eq!(
+            t,
+            Timing {
+                active_prev_ms: 50,
+                model_ms: 30,
+                queue_ms: 7,
+                tool_ms: 9
+            }
+        );
+        assert_eq!(Timing::from_meta(&json!({})), Timing::default());
     }
 
     #[test]

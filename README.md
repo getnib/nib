@@ -94,6 +94,8 @@ In an interactive session `nib` streams the reply, prints each command before it
 
 ## Primitives
 
+Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations, prune queue) and [docs/CONCEPTS.md](docs/CONCEPTS.md) (every concept mapped to primitives).
+
 | # | Primitive | What it does |
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
