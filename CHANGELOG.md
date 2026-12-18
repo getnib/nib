@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.2.15
+
+- **Prune: Codex WebSocket transport removed** (`src/ws.rs`, `codex_ws` / `NIB_CODEX_WS`). `codex/*` uses the HTTP SSE path it already fell back to. Extra-CA support (`NIB_CA_FILE` / `SSL_CERT_FILE`) moved to `src/tls.rs`. Harness code (non-test lines) goes from 16,616 to 15,330 (all source incl. tests: 26,721 to 24,810).
+- **Registry: a peer ping no longer reparents a stopped agent.** A reloaded agent keeps the `parent` recorded in its `meta.json`; edit that field to reparent it.
+- **Docs:** `docs/PRIMITIVES.md` (the minimal primitives, status, code location, prune queue, meter timing gap), `docs/CONCEPTS.md` (every concept mapped to primitives, including autoresearch, knowledge base, nightly dream, floors, lanes), `docs/README.md` index and a root `AGENTS.md` that links them.
 - **`advisor` tool:** a driver asks a configured advisor seat (Claude/Codex/Antigravity/GLM/OpenCode Go bridge) about a decision after writing its own proposal. It runs within a per-chat budget, is metered at the API-equivalent price, and logs through `advisor_learn.py ask` with adaptive audit sampling.
 
 ## v0.2.14
