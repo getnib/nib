@@ -34,6 +34,10 @@ Notes:
    (`uncached input + cache reads + cache writes + output`), so cache behaviour is visible in the
    dollar figure instead of being assumed. Cache hit %, wall time and median latency sit beside
    every pass rate.
+   The meter's own arithmetic is shown in [usage-meter.md](usage-meter.md): two same-prefix Sail
+   flex calls went from `$0.00056500` cold to `$0.00000225` warm (11,264 of 11,285 prompt tokens
+   cached, 99.6% cheaper, recompute diff `$0.0`), and a real agent's lifetime meter (20,181,063 in /
+   19,741,440 cached / 77,743 out) matched live `/v1/models` prices to `$0.03364260`, diff `$0.0`.
 3. **Five-stage bug hunting, evidence at every stage.** When the harness itself is the target, a
    hunt runs `target → detect → validate → reproduce → patch`. Each stage writes structured
    evidence: the component and the invariant it must hold, the finding (file:line at a pinned
@@ -69,4 +73,5 @@ Notes:
   `bench/footprint.sh`, `bench/compaction.py`.
 - `nib`'s own transcript, meter and edit history are plain files under `.nib/agents/<name>/`, so a
   run's cost, cache hits and compaction steps can be audited after the fact
-  ([docs/pricing-and-caching.md](pricing-and-caching.md), [docs/context-and-swarms.md](context-and-swarms.md)).
+  ([docs/pricing-and-caching.md](pricing-and-caching.md), [docs/usage-meter.md](usage-meter.md),
+  [docs/context-and-swarms.md](context-and-swarms.md)).
