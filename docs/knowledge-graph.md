@@ -60,6 +60,13 @@ python3 examples/kg/kg.py --store .nib/kg append --target demo --type component 
   --edge depends_on:comp:lexer
 python3 examples/kg/kg.py --store .nib/kg list --target demo
 python3 examples/kg/kg.py --store .nib/kg snapshot --target demo
+
+# Watch a local clone: first pass records the baseline, then one run event per new commit
+cat > watch.json <<'JSON'
+{"repo": ".", "branch": "main", "target": "demo", "scope": ["src/**"], "agent": "watcher", "model": "git"}
+JSON
+python3 examples/kg/watch.py --config watch.json --store .nib/kg
+python3 -m unittest discover -s examples/kg -p 'test_watch.py'
 ```
 
 The store is a directory: commit it, sync it to a bucket, or leave it in `.nib/`. `kg.py` has no
