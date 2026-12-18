@@ -439,7 +439,7 @@ jq -c . .nib/agents.jsonl
           <tr><td>8</td><td><strong>MCP</strong></td><td><code>nib</code> connects to the servers in your MCP settings and offers their tools next to <code>bash</code>. <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>.</td></tr>
           <tr><td>9</td><td><strong>Bash tool and model config</strong></td><td><code>bash(command, timeout_s?, background?)</code> is the only built-in tool. <code>-m</code> and the provider settings choose the model.</td></tr>
           <tr><td>10</td><td><strong>ACP</strong></td><td><code>nib --acp</code> speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal. <a href="https://agentclientprotocol.com">agentclientprotocol.com</a>.</td></tr>
-          <tr><td>11</td><td><strong>Goal</strong></td><td><code>.nib/agents/&lt;name&gt;/goal.md</code>, <code>nib goal</code> CLI, <code>goal</code> &amp; <code>goal_status</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>session/get_goal</code>, <code>session/set_goal</code>, <code>goal_update</code>). Never sends automated reminder messages or checks completion — updates arrive once as a user message.</td></tr>
+          <tr><td>11</td><td><strong>Goal</strong></td><td><code>.nib/agents/&lt;name&gt;/goal.md</code>, <code>nib goal</code> CLI, <code>goal</code> &amp; <code>goal_status</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>session/get_goal</code>, <code>session/set_goal</code>, <code>goal_update</code>). Never sends automated reminder messages or polls for completion — updates arrive once as a user message. A final reply with <code>&lt;!-- GOAL_COMPLETE --&gt;</code> on its own line marks an active goal <code>done</code> (<code>&lt;!-- GOAL_CANCELLED --&gt;</code> clears it); a goal containing <code>&lt;!-- nib:ongoing --&gt;</code> is never closed.</td></tr>
           <tr><td>12</td><td><strong>Self-Wake</strong></td><td>One-shot only (repeatable crons are intentionally disabled). <code>.nib/agents/&lt;name&gt;/wake.json</code>, <code>nib wake</code> CLI (plus final-line <code>next wake:</code> footer), <code>next_wake_*</code> in <code>agents.jsonl</code> and <code>meta.json</code>, plus ACP (<code>nib/wake_get</code>, <code>nib/wake_set</code>, <code>wake_update</code>). Detached one-shot timer in standalone mode; external messages cancel pending wakes automatically.</td></tr>
         </tbody>
       </table>
@@ -717,7 +717,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "- **Ping**: `nib -n <existing-name> \"msg\"`. A stopped agent wakes and continues from its transcript.",
         "- **Registry**: `.nib/agents.jsonl` (incl. `goal`, `goal_status`). Status is `running`, `stopped` or `errored`.",
         "- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one message per line.",
-        "- **Goal**: `.nib/agents/<name>/goal.md`, `nib goal`, and ACP (`session/get_goal`, `session/set_goal`); never sends reminder cages.",
+        "- **Goal**: `.nib/agents/<name>/goal.md`, `nib goal`, and ACP (`session/get_goal`, `session/set_goal`); never sends reminders. `<!-- GOAL_COMPLETE -->` on its own line marks an active goal done.",
         "- **Self-Wake**: one-shot only (no repeatable crons). `.nib/agents/<name>/wake.json`, `nib wake` (or `next wake:` footer), and ACP (`nib/wake_get`, `nib/wake_set`); external messages auto-cancel.",
         "",
         "## Concepts",
