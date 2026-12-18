@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="250" viewBox="0 0 820 250" role="img" aria-label="Two same-prefix Sail flex calls: call 1 costs $0.000565 with 0 cached tokens, call 2 costs $0.00000225 with 11,264 of 11,285 prompt tokens cached, 99.6% cheaper">
+  <rect width="820" height="250" rx="12" fill="#0B0E14"/>
+  <text x="28" y="38" fill="#F8FAFC" font-family="Inter,Arial,sans-serif" font-size="19" font-weight="700">One prompt prefix, two Sail flex calls</text>
+  <text x="28" y="60" fill="#94A3B8" font-family="Inter,Arial,sans-serif" font-size="12.5">deepseek-ai/DeepSeek-V4.1-Flash-1214 · service_tier=flex · 2026-12-18</text>
+
+  <text x="28" y="104" fill="#E2E8F0" font-family="Inter,Arial,sans-serif" font-size="13" font-weight="600">Call 1 · cold prefix</text>
+  <text x="28" y="121" fill="#94A3B8" font-family="Inter,Arial,sans-serif" font-size="11.5">11,276 prompt tokens · 0 cached · 8 out</text>
+  <rect x="330" y="92" width="360" height="22" rx="4" fill="#334155"/>
+  <text x="702" y="108" fill="#F8FAFC" font-family="Inter,Arial,sans-serif" font-size="13" font-weight="700">$0.00056500</text>
+
+  <text x="28" y="164" fill="#E2E8F0" font-family="Inter,Arial,sans-serif" font-size="13" font-weight="600">Call 2 · same prefix + 9 tokens</text>
+  <text x="28" y="181" fill="#94A3B8" font-family="Inter,Arial,sans-serif" font-size="11.5">11,285 prompt tokens · 11,264 cached (99.8%) · 8 out</text>
+  <rect x="330" y="152" width="3" height="22" rx="1.5" fill="#FF8A2A"/>
+  <text x="702" y="168" fill="#FF8A2A" font-family="Inter,Arial,sans-serif" font-size="13" font-weight="700">$0.00000225</text>
+  <text x="343" y="168" fill="#94A3B8" font-family="Inter,Arial,sans-serif" font-size="11.5">99.6% cheaper · $0.00056320 saved</text>
+
+  <line x1="28" y1="204" x2="792" y2="204" stroke="#1E293B"/>
+  <text x="28" y="226" fill="#CBD5E1" font-family="Inter,Arial,sans-serif" font-size="12">Live flex price from GET /v1/models: $0.05 in · $0.00 cached in · $0.15 out per 1M. Recompute matches reported cost_usd with diff $0.0.</text>
+</svg>
