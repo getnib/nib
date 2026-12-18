@@ -524,6 +524,7 @@ jq -c . .nib/agents.jsonl
         <tbody>
           <tr><td><strong>Session status &amp; age</strong></td><td>Ephemeral UI widgets or hidden memory</td><td>Atomic <code>meta.json</code> per step (<code>age_s</code>, <code>turn</code>, <code>status</code>, <code>pid</code>, per-model breakdown)</td></tr>
           <tr><td><strong>Context &amp; cache</strong></td><td>Summary at exit only</td><td>Per-step <code>ctx</code>, <code>ctx_pct</code>, <code>tok_cached</code>, <code>cache_hit_pct</code> in <code>meta.json</code> and status bar</td></tr>
+          <tr><td><strong>Cost meter &amp; cache savings</strong></td><td>Opaque totals or cache savings assumed</td><td>Per-step <code>tok_in</code>/<code>tok_cached</code>/<code>tok_out</code>/<code>cost_usd</code> recomputed from live <code>/v1/models</code> prices; <a href="https://github.com/getnib/nib/blob/main/examples/usage-meter/verify.py"><code>verify.py</code></a> rechecks any <code>meta.json</code> (diff <code>$0.0</code>); <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">receipts</a></td></tr>
           <tr><td><strong>Editing history</strong></td><td>Silent auto-compaction</td><td><code>events.jsonl</code> + <code>meta.json</code> <code>edit_count</code> / <code>edit_history</code> (counts, bytes, hashes) under <code>transcript.lock</code></td></tr>
         </tbody>
       </table>
