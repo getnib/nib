@@ -69,6 +69,10 @@ python3 examples/kg/watch.py --config watch.json --store .nib/kg
 python3 -m unittest discover -s examples/kg -p 'test_watch.py'
 ```
 
+An example skill that drives all five stages with these commands lives at
+[`examples/skills/bug-hunting/SKILL.md`](../examples/skills/bug-hunting/SKILL.md); copy its
+folder into `.agents/skills/` or `.nib/skills/` to load it.
+
 The store is a directory: commit it, sync it to a bucket, or leave it in `.nib/`. `kg.py` has no
 update or delete path — files are created with `O_EXCL` and a repeat write fails.
 
