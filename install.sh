@@ -110,7 +110,18 @@ tar -xzf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "$tmp/nib" "$INSTALL_DIR/nib"
 
-echo "Installed nib to $INSTALL_DIR/nib ($("$INSTALL_DIR/nib" --version))"
+version_out="$("$INSTALL_DIR/nib" --version 2>&1)" || version_ok=0
+case "$version_out" in
+  *"GLIBC_"*|*"not found"*|*"version \`"*) version_ok=0 ;;
+esac
+if [ "${version_ok:-1}" = 0 ]; then
+  echo "nib installer: downloaded binary could not run cleanly on this system:" >&2
+  echo "  $version_out" >&2
+  echo "This prebuilt Linux binary needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+)." >&2
+  echo "Build from source instead: cargo install --git https://github.com/$REPO --locked" >&2
+  exit 1
+fi
+echo "Installed nib to $INSTALL_DIR/nib ($version_out)"
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;
   *)
