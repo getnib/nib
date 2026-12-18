@@ -245,7 +245,7 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
     } else { ... }</pre>
         <p>
           Rewriting <code>.nib/bin/run</code> adds git worktree isolation, Docker wrappers, or spawn logging at runtime
-          without rebuilding Rust (the v0.2.8 <a class="ext" href="https://github.com/getnib/nib/tree/v0.2.1/recipes">recipes/</a> live in the v0.2.1 tag; main keeps only core primitives).
+          without rebuilding Rust (the early <a class="ext" href="https://github.com/getnib/nib/tree/v0.2.1/recipes">recipes/</a> live in the v0.2.1 tag; main keeps only core primitives).
           Detached spawns (<code>nib run -d</code>) call <code>libc::setsid()</code> on Unix or spawn with
           <code>DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP</code> on Windows, and <code>nib msg</code> drops
           <code>&lt;stem&gt;.tmp</code> files renamed to <code>.msg</code> into the peer's <code>inbox/</code>
