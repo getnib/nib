@@ -54,14 +54,22 @@ jobs:
           path: dist/*.tar.gz
 
   build-windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - name: Determine tag
         id: tag
         shell: pwsh
@@ -69,16 +77,16 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           "name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Build release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/nib.exe" "nib.exe"
-          Compress-Archive -Path "nib.exe" -DestinationPath "dist/nib-${{ steps.tag.outputs.name }}-x86_64-pc-windows-msvc.zip" -Force
+          Copy-Item "target/${{ matrix.target }}/release/nib.exe" "nib.exe"
+          Compress-Archive -Path "nib.exe" -DestinationPath "dist/nib-${{ steps.tag.outputs.name }}-${{ matrix.target }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-x86_64-pc-windows-msvc
+          name: dist-${{ matrix.target }}
           path: dist/*.zip
 
   publish-linux:

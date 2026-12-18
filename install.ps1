@@ -3,7 +3,8 @@ $ErrorActionPreference = "Stop"
 $repo = "getnib/nib"
 $installDir = if ($env:NIB_INSTALL_DIR) { $env:NIB_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\nib\bin" }
 $version = if ($env:NIB_VERSION) { $env:NIB_VERSION } else { "latest" }
-$target = "x86_64-pc-windows-msvc"
+$arch = if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE.ToUpperInvariant() } else { "AMD64" }
+$target = if ($arch -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 
 if ($version -eq "latest") {
   $baseUrl = "https://github.com/$repo/releases/latest/download"
