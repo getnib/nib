@@ -14472,8 +14472,15 @@ fn advisor_cfg_with(cfg: &Value, get_env: &dyn Fn(&str) -> Option<String>) -> Op
     if bridge.is_empty() || model.is_empty() {
         return None;
     }
+    // Model editions: `editions.advisors` lists the advisor models this agent may pick, each with the
+    // subscription seat its usage counts against. When the list is present, any other model is refused.
+    let edition = edition_seat(cfg, &model);
+    if edition == Some(None) {
+        return None;
+    }
     let seat = Some(pick("seat", "NIB_ADVISOR_SEAT"))
         .filter(|s| !s.is_empty())
+        .or(edition.flatten())
         .unwrap_or_else(|| model.split('/').next().unwrap_or("advisor").to_string());
     let budget_usd = get_env("NIB_ADVISOR_BUDGET_USD")
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -14504,6 +14511,17 @@ fn advisor_cfg_with(cfg: &Value, get_env: &dyn Fn(&str) -> Option<String>) -> Op
         learn,
         timeout_s: a["timeout_s"].as_u64().unwrap_or(600).max(1),
     })
+}
+
+/// None: no editions configured. Some(None): editions exist but this model is not one of them.
+/// Some(Some(seat)): an allowed edition and its subscription seat.
+fn edition_seat(cfg: &Value, model: &str) -> Option<Option<String>> {
+    let list = cfg["editions"]["advisors"].as_array()?;
+    Some(
+        list.iter()
+            .find(|e| e["model"].as_str() == Some(model))
+            .map(|e| e["seat"].as_str().unwrap_or("advisor").to_string()),
+    )
 }
 
 fn sh_quote(s: &str) -> String {
@@ -24213,6 +24231,27 @@ Keep builds green.
             .to_lowercase()
             .contains("pong"));
         assert!(u["cost_usd"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn advisor_cfg_respects_model_editions() {
+        let mut cfg = defaults();
+        cfg["advisor"] = json!({"bridge": "http://127.0.0.1:18796", "model": "agy/gemini-4-neon"});
+        cfg["editions"] = json!({"driver": "api/deepseek-v4.1-flash-1214", "advisors": [
+            {"model": "agy/gemini-4-neon", "seat": "agy", "subscription": "Antigravity"},
+            {"model": "claude/claude-mythos-5-2", "seat": "claude-ultra", "subscription": "Claude Ultra"}]});
+        let a = advisor_cfg_with(&cfg, &|_| None).unwrap();
+        assert_eq!(a.seat, "agy");
+        let env = |k: &str| match k {
+            "NIB_ADVISOR_MODEL" => Some("claude/claude-mythos-5-2".to_string()),
+            _ => None,
+        };
+        assert_eq!(advisor_cfg_with(&cfg, &env).unwrap().seat, "claude-ultra");
+        let codex = |k: &str| match k {
+            "NIB_ADVISOR_MODEL" => Some("codex/gpt-6.3-astra".to_string()),
+            _ => None,
+        };
+        assert_eq!(advisor_cfg_with(&cfg, &codex), None);
     }
 
     #[test]
