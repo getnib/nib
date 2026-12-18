@@ -1,0 +1,109 @@
+# Troubleshooting first runs
+
+The messages `nib` prints for the common first-run problems, and what to do about each.
+
+## `nib: no model set`
+
+```
+nib: no model set. Pass -m MODEL, set NIB_MODEL, or set an API key: ...
+```
+
+`nib` found no `-m`/`NIB_MODEL`, no `model` in `.nib/config.json`, and no provider key in the environment. Pick one:
+
+```sh
+nib -m claude/claude-opus-5-5 "fix tests"            # signed-in Claude Code CLI
+nib -m codex/gpt-6.2-astra "fix tests"               # signed-in Codex CLI
+nib -m agy/gemini-4-carbon "fix tests"               # signed-in Antigravity CLI
+nib -m opencode-go/deepseek-v4.1-flash "fix tests"   # OpenCode Go
+ANTHROPIC_API_KEY=... NIB_MODEL=claude-sonnet-5-5 nib "fix tests"
+NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3:8b nib "fix tests"
+```
+
+Or save it once in `.nib/config.json`:
+
+```json
+{ "model": "claude/claude-opus-5-5" }
+```
+
+## A subscription CLI is not signed in
+
+Subscription routes run through the CLI you already use, so sign in there first:
+
+```sh
+claude          # Claude Code (claude/*)
+codex           # OpenAI Codex (codex/*)
+agy             # Antigravity (agy/*)
+opencode auth login opencode --method device   # OpenCode Go (opencode-go/*)
+```
+
+`nib` strips the matching API key variables for the subscription you picked (`ANTHROPIC_API_KEY` for `claude/*`, `OPENAI_API_KEY` for `codex/*`, and so on) so an exported key does not silently switch you to paid API billing. If you *want* API billing, use the bare model ID (`claude-sonnet-5-5`, `gpt-6.2-astra`) instead of the `claude/*` / `codex/*` prefix.
+
+## An API key is set but not used
+
+Keys are read from the environment by the name in `api_key_env` (default `NIB_API_KEY`). With no `NIB_API_BASE`/`NIB_MODEL` set, `nib` auto-detects `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY` and `SAIL_API_KEY`. Check the order of precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
+
+If you use a gateway, set the endpoint and key (the default key variable is `NIB_API_KEY`):
+
+```sh
+NIB_API_BASE=https://your-gateway/v1 NIB_API_KEY=... nib -m my-model "task"
+```
+
+To read the key from a differently named variable, set `api_key_env` as a `key=value` override or in `.nib/config.json`:
+
+```sh
+MY_GATEWAY_KEY=... nib -m my-model api_key_env=MY_GATEWAY_KEY "task"
+```
+
+## `command not found: nib` after installing
+
+The shell installer puts `nib` in `~/.local/bin` (override with `NIB_INSTALL_DIR`). Add it to `PATH`:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+nib --version
+```
+
+## `[nib] Stop blocked: ... decide ... when to wake up next`
+
+By default (`require_wake_decision: true`) `nib` does not let an agent stop without saying whether it is done or should be woken later. End the final reply with one visible line:
+
+```text
+next wake: none (reason: task complete)
+next wake: in 15m (reason: re-run tests after the edit)
+next wake: 2026-12-18T09:00Z (reason: check CI)
+```
+
+The same state is managed with `nib wake --in 15m --reason "..."`, `nib wake --clear`, or `/wake` in the interactive session. A `next wake:` timestamp that is already in the past is rejected and the stop is blocked again. For one-off scripted runs where you do not want this check, pass `require_wake_decision=false` as a setting or set `NIB_REQUIRE_WAKE_DECISION=0`.
+
+## Context warnings and `context_overflow`
+
+`nib` checks usage against `context_window` (default `200000`). At `context_warn_pct` (default `80%`) it appends a `[nib WARNING]` to tool output; at `92%` a `[nib CRITICAL]`. If a model call still overflows, the agent stops with status `errored` and reason `context_overflow`.
+
+Fixes:
+
+- Let the agent compact: edit `.nib/agents/<name>/transcript.jsonl` under its lock (`flock .nib/agents/<name>/transcript.lock <command>`), write atomically, then ping it (`nib -n <name> "continue"`).
+- Or copy a shorter transcript over the current one while the agent is stopped.
+- Set `context_window` to the real limit of your model (small local models are much lower than 200,000), or set `context_warn_pct` (`0` disables the warning).
+- Set `max_output_tokens` lower if a single reply is filling the window.
+
+## The registry says `running` but nothing is happening
+
+A `running` entry whose pid is dead is a crashed agent. Treat it as `errored`, check `.nib/agents/<name>/meta.json` and `events.jsonl`, fix the cause, and ping the agent to resume from its transcript. Stop a live agent with `kill <pid>` from `.nib/agents.jsonl`.
+
+## Skills are not in the system message
+
+Skills are folders containing `SKILL.md` with `name` and `description` in the front matter. `nib` looks in `~/.agents/skills/`, `{root}/.agents/skills/`, `.nib/skills`, `.claude/skills` and `~/.nib/skills` (plus any folders in the `skills` setting). `skills=off` disables them all. Only the name and description are injected; the agent reads the file body when the work matches. `AGENTS_DEPTH` (default `3`) limits how many rule tiers load.
+
+## MCP tools are missing
+
+`nib` merges `~/.agents/mcp-settings.json`, `{root}/.agents/mcp-settings.json` and `{root}/.mcp.json`; `mcpServers` entries use `stdio` or `http`, and `${ENV_VAR}` is expanded. If a server is misconfigured or fails to start, its tools will not appear in a session; run its command by hand with the same environment to see the error. The only built-in tools are `bash` and `view_image`; MCP tools are added on top.
+
+## A local model replies in prose and never runs a command
+
+Small local models often lack reliable tool calling. Either pick a tool-capable model or run with `--no-tools`, which removes the `bash` schema and asks for a single plain-text answer.
+
+## Editing the transcript while a turn is running
+
+`nib` takes `transcript.lock` only to append a finished reply, never while a model call is in flight. Edit under the lock and write atomically (temp file + rename): your edit lands first and the reply in flight is appended after it. `nib` records every external edit in `events.jsonl` (`transcript_edited`) and `meta.json` (`edit_count`, `edit_history`).
+
+See also: [CLI reference](CLI.md) · [Context Editing & Swarms](context-and-swarms.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).

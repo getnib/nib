@@ -1,5 +1,6 @@
 # nib docs
 
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the messages nib prints for common first-run problems and how to fix each.
 - [CLI.md](CLI.md): every command, flag, REPL input, environment variable and state file.
 - [PRIMITIVES.md](PRIMITIVES.md): the minimal harness primitives, their interface, status and code location, plus the prune queue.
 - [CONCEPTS.md](CONCEPTS.md): every concept (swarms, lanes, floors, knowledge base, nightly dream, autoresearch, ...) and the primitives it is built from.
