@@ -310,6 +310,16 @@ static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 const DEFAULT_OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
+// Sail Research: flex tier runs only as background /v1/responses jobs that we poll.
+const DEFAULT_SAIL_API_BASE: &str = "https://api.sailresearch.com/v1";
+const SAIL_API_KEY_ENV: &str = "SAIL_API_KEY";
+const SAIL_DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+/// Fallback flex prices ($ per 1M: input, cache read, output) used only when
+/// Sail's /v1/models price table cannot be read. Live prices come from
+/// `pricing_usd_per_million_tokens` and are cached for an hour.
+const SAIL_FLEX_PRICES: (f64, f64, f64) = (0.05, 0.0, 0.15);
+const SAIL_PRICE_TTL: Duration = Duration::from_secs(3600);
+static SAIL_MODELS_CACHE: std::sync::Mutex<BTreeMap<String, (Instant, Value)>> = std::sync::Mutex::new(BTreeMap::new());
 
 const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - read_file\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay for external tool execution. Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". To visually inspect an image file from the workspace, call finish with tool_calls: [{\"name\":\"view_image\",\"path\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
 
@@ -593,6 +603,203 @@ fn parse_opencode_go_model(model: &str) -> Option<String> {
         return Some(if rest.is_empty() { DEFAULT_OPENCODE_GO_MODEL } else { rest }.to_string());
     }
     None
+}
+
+/// The Sail model id for `model`: `sail/<id>` forces Sail for any id, and
+/// `deepseek-ai/DeepSeek-V4.1-Flash-1214` goes to Sail by default.
+fn sail_model_name(model: &str) -> Option<String> {
+    let m = model.trim();
+    if m.len() > 5 && m[..5].eq_ignore_ascii_case("sail/") {
+        let rest = m[5..].trim();
+        return Some(if rest.is_empty() { SAIL_DEFAULT_MODEL } else { rest }.to_string());
+    }
+    if m.eq_ignore_ascii_case(SAIL_DEFAULT_MODEL) {
+        return Some(SAIL_DEFAULT_MODEL.to_string());
+    }
+    None
+}
+
+/// Chat-format messages (system first) to Responses input items. The order is
+/// the transcript order, so every turn's input is a byte prefix of the next
+/// one and Sail's prefix cache hits on all but the newest items.
+fn sail_input_from_chat(msgs: &[Value], send_reasoning: bool) -> Vec<Value> {
+    let text_msg = |role: &str, text: String| {
+        json!({"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]})
+    };
+    let mut input = Vec::with_capacity(msgs.len() + 4);
+    for m in msgs {
+        match m["role"].as_str().unwrap_or("") {
+            "system" | "developer" => {
+                let text = value_content_to_string(&m["content"]);
+                if !text.is_empty() {
+                    input.push(text_msg("system", text));
+                }
+            }
+            "user" => {
+                let parts = match &m["content"] {
+                    Value::Array(arr) => {
+                        let mut parts = Vec::with_capacity(arr.len());
+                        for part in arr {
+                            if part["type"].as_str() == Some("image_url") {
+                                if let Some(url) = part["image_url"]["url"]
+                                    .as_str()
+                                    .or_else(|| part["image_url"].as_str())
+                                    .filter(|u| !u.is_empty())
+                                {
+                                    parts.push(json!({"type": "input_image", "image_url": url}));
+                                }
+                            } else {
+                                let t = part.as_str().or_else(|| part["text"].as_str()).unwrap_or("");
+                                if !t.is_empty() {
+                                    parts.push(json!({"type": "input_text", "text": t}));
+                                }
+                            }
+                        }
+                        if parts.is_empty() {
+                            parts.push(json!({"type": "input_text", "text": ""}));
+                        }
+                        parts
+                    }
+                    v => vec![json!({"type": "input_text", "text": value_content_to_string(v)})],
+                };
+                input.push(json!({"type": "message", "role": "user", "content": parts}));
+            }
+            "assistant" => {
+                if send_reasoning {
+                    if let Some(r) = m["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                        input.push(json!({
+                            "type": "reasoning",
+                            "summary": [],
+                            "content": [{"type": "reasoning_text", "text": r}]
+                        }));
+                    }
+                }
+                let text = value_content_to_string(&m["content"]);
+                if !text.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}]
+                    }));
+                }
+                for tc in m["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                    let f = if tc["function"].is_object() { &tc["function"] } else { tc };
+                    let name = f["name"].as_str().unwrap_or("");
+                    let cid = tc["id"].as_str().unwrap_or("");
+                    if name.is_empty() || cid.is_empty() {
+                        continue;
+                    }
+                    let args = match &f["arguments"] {
+                        Value::String(s) => s.clone(),
+                        Value::Null => "{}".into(),
+                        v => v.to_string(),
+                    };
+                    input.push(json!({"type": "function_call", "call_id": cid, "name": name, "arguments": args}));
+                }
+            }
+            "tool" => {
+                if let Some(cid) = m["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": value_content_to_string(&m["content"])
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    input
+}
+
+/// `(input, cached_input, output)` $/1M for `model` on `tier` from a /v1/models listing.
+fn sail_prices_from_models(models: &Value, model: &str, tier: &str) -> Option<(f64, f64, f64)> {
+    let entry = models["data"]
+        .as_array()?
+        .iter()
+        .find(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(model)))?;
+    let p = &entry["pricing_usd_per_million_tokens"][tier];
+    let input = p["input"].as_f64()?;
+    let output = p["output"].as_f64()?;
+    let cached = p["cached_input"].as_f64().unwrap_or(input);
+    Some((input, cached, output))
+}
+
+/// Sail's /v1/models listing for `base`, fetched at most once an hour per process.
+fn sail_models_cached(base: &str, key: &str) -> Option<Value> {
+    let mut guard = SAIL_MODELS_CACHE.lock().ok()?;
+    if let Some((at, v)) = guard.get(base) {
+        if at.elapsed() < SAIL_PRICE_TTL {
+            return Some(v.clone());
+        }
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    let mut req = agent.get(&format!("{}/models", base.trim_end_matches('/')));
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let v: Value = req.call().ok()?.into_json().ok()?;
+    if !v["data"].is_array() {
+        return None;
+    }
+    guard.insert(base.to_string(), (Instant::now(), v.clone()));
+    Some(v)
+}
+
+/// Exact turn cost: uncached input, cache reads and output at their own rates.
+fn sail_turn_cost(prices: (f64, f64, f64), pi: u64, pc: u64, po: u64) -> f64 {
+    let cached = pc.min(pi);
+    let uncached = pi - cached;
+    (uncached as f64) * prices.0 / 1e6 + (cached as f64) * prices.1 / 1e6 + (po as f64) * prices.2 / 1e6
+}
+
+/// Status codes worth another try: capacity, rate limits, in-progress replays and server errors.
+fn sail_retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 409 | 425 | 429) || code >= 500
+}
+
+/// A terminal Sail response object (completed or incomplete) to the chat
+/// completion shape the loop reads, with exact cost in `usage.cost_usd` and
+/// Sail details in `usage.sail`.
+fn sail_response_to_chat(resp: &Value, prices: (f64, f64, f64), latency_ms: u64) -> Result<Value, String> {
+    let mut acc = ResponsesStreamAcc::default();
+    let ev = json!({"type": "response.completed", "response": resp});
+    acc.feed(&ev, &mut |_| {}, &mut |_| {});
+    let mut v = acc.finish()?.value;
+    let mut reasoning = String::new();
+    for item in resp["output"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if item["type"].as_str() != Some("reasoning") {
+            continue;
+        }
+        for key in ["content", "summary"] {
+            for p in item[key].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                    reasoning.push_str(t);
+                }
+            }
+            if !reasoning.is_empty() {
+                break;
+            }
+        }
+    }
+    if !reasoning.is_empty() {
+        v["choices"][0]["message"]["reasoning_content"] = json!(reasoning);
+    }
+    let u = &v["usage"];
+    let pi = u["prompt_tokens"].as_u64().unwrap_or(0);
+    let pc = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let po = u["completion_tokens"].as_u64().unwrap_or(0);
+    let cost = sail_turn_cost(prices, pi, pc, po);
+    v["usage"]["cost_usd"] = json!(cost);
+    v["usage"]["sail"] = json!({
+        "response_id": resp["id"],
+        "status": resp["status"],
+        "service_tier": resp["service_tier"],
+        "latency_ms": latency_ms,
+        "reasoning_tokens": resp["usage"]["output_tokens_details"]["reasoning_tokens"],
+        "incomplete_reason": resp["incomplete_details"]["reason"],
+    });
+    Ok(v)
 }
 
 const DEFAULT_OPENCODE_OAUTH_TOKEN_URL: &str = "https://opencode.ai/console/auth/device/token";
@@ -2497,6 +2704,30 @@ fn resolve_provider_with(cfg: &mut Value, has_env: &dyn Fn(&str) -> bool, custom
         }
         return;
     }
+    let is_sail_model = sail_model_name(&model).is_some();
+    // Leaving the Sail model (e.g. `/model`) drops the Sail endpoint so the new model resolves normally.
+    if !is_sail_model && cfg["api_format"].as_str() == Some("sail") && base == DEFAULT_SAIL_API_BASE {
+        cfg["api_base"] = json!(DEFAULT_API_BASE);
+        cfg["api_key_env"] = json!(DEFAULT_API_KEY_ENV);
+        cfg["api_format"] = json!("");
+        return resolve_provider_with(cfg, has_env, custom);
+    }
+    // The Sail model goes straight to Sail flex unless an API base was set explicitly.
+    let forced_sail = model.trim().len() > 5 && model.trim()[..5].eq_ignore_ascii_case("sail/");
+    let explicit_base = !matches!(base, DEFAULT_API_BASE | DEFAULT_SAIL_API_BASE)
+        || cfg["_explicit_api_base"].as_bool() == Some(true)
+        || has_env("NIB_API_BASE");
+    if is_sail_model && (forced_sail || !explicit_base) {
+        let keep_key_env = !matches!(key_env, "" | DEFAULT_API_KEY_ENV) && has_env(key_env);
+        if !explicit_base {
+            cfg["api_base"] = json!(DEFAULT_SAIL_API_BASE);
+        }
+        if !keep_key_env {
+            cfg["api_key_env"] = json!(SAIL_API_KEY_ENV);
+        }
+        cfg["api_format"] = json!("sail");
+        return;
+    }
     if base == DEFAULT_API_BASE
         && key_env == DEFAULT_API_KEY_ENV
         && !has_env("NIB_API_BASE")
@@ -2969,6 +3200,11 @@ fn compute_turn_cost_full(
         .as_f64()
         .filter(|v| v.is_finite() && *v >= 0.0);
     let opencode_allowance = extract_opencode_allowance(usage, header_allowance);
+    if usage["sail"].is_object() {
+        if let Some(c) = usage["cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+            return (c, c, 0.0, "sail_flex");
+        }
+    }
     let api_list = opencode_list.or_else(|| compute_api_list_cost_detailed(model, pi, pc, cw, cw5, cw1h, po));
     if let Some(c) = usage["cost_usd"].as_f64().or_else(|| usage["cost"].as_f64()) {
         if c.is_finite() && c >= 0.0 {
@@ -7804,6 +8040,231 @@ impl Agent {
         Err(CodexDirectErr::Fallback(last))
     }
 
+    /// The Sail /v1/responses body. Item order is system prompt, then the
+    /// transcript, then tools, so the input of each turn is a prefix of the next.
+    fn sail_req_body(&self, model: &str, tier: &str) -> Value {
+        let msgs = self.request_messages();
+        let (send_reasoning, _) = reasoning_history_policy(&self.cfg);
+        let mut body = json!({
+            "model": model,
+            "input": sail_input_from_chat(&msgs, send_reasoning),
+            "background": true,
+            "service_tier": tier,
+            "max_output_tokens": self.cfg["max_output_tokens"],
+            "prompt_cache_key": self.sail_cache_key(),
+        });
+        let tools = self.build_responses_tools();
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
+        let (eff, _) = self.effective_reasoning_effort("");
+        if !eff.is_empty() {
+            body["reasoning"] = json!({"effort": eff});
+        }
+        body
+    }
+
+    /// One routing key per chat so its turns land where its prefix is cached.
+    fn sail_cache_key(&self) -> String {
+        let seed = format!("{}\n{}", self.root.display(), self.name);
+        format!("nib-{}", &sha256_hex(seed.as_bytes())[..24])
+    }
+
+    fn sail_prices(&self, base: &str, key: &str, model: &str, tier: &str) -> ((f64, f64, f64), &'static str) {
+        if let Some(t) = model_price_triple(&self.cfg, model) {
+            return (t, "config");
+        }
+        if let Some(t) = sail_models_cached(base, key).and_then(|m| sail_prices_from_models(&m, model, tier)) {
+            return (t, "sail_models");
+        }
+        (SAIL_FLEX_PRICES, "builtin")
+    }
+
+    fn sail_sleep(&self, ms: u64) -> bool {
+        let cancel_flag = self.cancel.clone();
+        let use_global = self.use_global_cancel;
+        sleep_interruptible(Duration::from_millis(ms), &|| {
+            cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
+        })
+    }
+
+    /// Sail flex: create a background response, poll it to a terminal state,
+    /// meter its exact cost. Errors retry with backoff on Sail only; there is
+    /// no fallback provider.
+    fn call_sail_responses(&mut self, indicator: &mut ThinkingIndicator) -> Result<(Value, bool), String> {
+        let raw_model = self.cfg["model"].as_str().unwrap_or("").to_string();
+        let model = sail_model_name(&raw_model).unwrap_or(raw_model);
+        let base = self.cfg["api_base"].as_str().unwrap_or(DEFAULT_SAIL_API_BASE).trim_end_matches('/').to_string();
+        let key_env = self.cfg["api_key_env"].as_str().filter(|s| !s.is_empty()).unwrap_or(SAIL_API_KEY_ENV).to_string();
+        let key = runtime_env_var(&key_env).unwrap_or_default();
+        if key.is_empty() && base == DEFAULT_SAIL_API_BASE {
+            return Err(format!("{key_env} is not set; Sail flex needs an API key"));
+        }
+        let tier = self.cfg["sail_service_tier"].as_str().filter(|s| !s.is_empty()).unwrap_or("flex").to_string();
+        let max_attempts = self.cfg["sail_max_attempts"].as_u64().unwrap_or(8).max(1);
+        let poll_initial_ms = self.cfg["sail_poll_initial_ms"].as_u64().unwrap_or(500).max(1);
+        let poll_max_ms = self.cfg["sail_poll_max_ms"].as_u64().unwrap_or(5000).max(poll_initial_ms);
+        // Flex guarantees the first turn of a run starts within an hour.
+        let queue_timeout = Duration::from_secs(self.cfg["sail_queue_timeout_s"].as_u64().unwrap_or(4200));
+        let body = self.sail_req_body(&model, &tier);
+        let started = Instant::now();
+        let new_idem = |seed: &Path, n: u64| format!("nib-{}-{n}", new_uuid_v4(seed));
+        let mut idem = new_idem(&self.dir, 0);
+        let mut last = String::new();
+        let mut retry_after_s: Option<u64> = None;
+        let mut attempt = 0u64;
+        while attempt < max_attempts {
+            if self.cancelled() {
+                return Err("interrupted by user".into());
+            }
+            if attempt > 0 {
+                let s = retry_after_s.take().unwrap_or_else(|| 2u64.pow(attempt.min(6) as u32).min(60));
+                self.event("model_retry", json!({"provider": "sail", "attempt": attempt, "wait_s": s, "error": truncate(&last, 300)}));
+                if self.interactive {
+                    indicator.clear();
+                    println!("[sail retry {attempt}/{max_attempts} in {s}s: {}]", truncate(&last, 120));
+                }
+                if !self.sail_sleep(s * self.retry_base_ms) {
+                    return Err("interrupted by user".into());
+                }
+            }
+            attempt += 1;
+            let Some(req_timeout) = self.request_timeout_for_budget() else {
+                return Err("max_minutes budget exhausted during model request".into());
+            };
+            let http = ureq::AgentBuilder::new().timeout(req_timeout.min(Duration::from_secs(120))).build();
+            let mut req = http
+                .post(&format!("{base}/responses"))
+                .set("Idempotency-Key", &idem)
+                .set("User-Agent", concat!("nib/", env!("CARGO_PKG_VERSION")));
+            if !key.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {key}"));
+            }
+            let mut obj: Value = match req.send_json(&body) {
+                Ok(r) => match r.into_json::<Value>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last = format!("bad response body: {e}");
+                        continue;
+                    }
+                },
+                Err(ureq::Error::Status(code, r)) => {
+                    retry_after_s = parse_retry_after(r.header("retry-after"));
+                    let t = r.into_string().unwrap_or_default();
+                    last = format!("HTTP {code}: {}", truncate(&t, 600));
+                    self.event("model_error", json!({"provider": "sail", "attempt": attempt, "error": last}));
+                    if sail_retryable_status(code) {
+                        continue;
+                    }
+                    return Err(last);
+                }
+                Err(e) => {
+                    // Keyed create: a lost reply replays the same generation, never a second bill.
+                    last = format!("{e}");
+                    self.event("model_error", json!({"provider": "sail", "attempt": attempt, "error": last}));
+                    continue;
+                }
+            };
+            let Some(id) = obj["id"].as_str().filter(|s| !s.is_empty()).map(String::from) else {
+                last = format!("Sail create returned no response id: {}", truncate(&obj.to_string(), 300));
+                continue;
+            };
+            let mut delay = poll_initial_ms;
+            let mut poll_errors = 0u32;
+            let mut seen_status = String::new();
+            let poll_start = Instant::now();
+            loop {
+                let status = obj["status"].as_str().unwrap_or("").to_string();
+                if status != seen_status {
+                    self.event(
+                        "sail_status",
+                        json!({"id": id, "status": status, "elapsed_ms": started.elapsed().as_millis() as u64}),
+                    );
+                    seen_status = status.clone();
+                }
+                if matches!(status.as_str(), "completed" | "incomplete" | "failed" | "cancelled" | "canceled" | "expired") {
+                    break;
+                }
+                if poll_start.elapsed() > queue_timeout {
+                    return Err(format!(
+                        "Sail response {id} still {status} after {}s; it keeps running server-side",
+                        queue_timeout.as_secs()
+                    ));
+                }
+                if !self.sail_sleep(delay) {
+                    return Err("interrupted by user".into());
+                }
+                delay = (delay * 3 / 2).min(poll_max_ms);
+                let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
+                let mut get = http.get(&format!("{base}/responses/{id}"));
+                if !key.is_empty() {
+                    get = get.set("Authorization", &format!("Bearer {key}"));
+                }
+                match get.call() {
+                    Ok(r) => match r.into_json::<Value>() {
+                        Ok(v) => {
+                            obj = v;
+                            poll_errors = 0;
+                        }
+                        Err(e) => {
+                            poll_errors += 1;
+                            if poll_errors > 20 {
+                                return Err(format!("polling Sail response {id}: bad body: {e}"));
+                            }
+                        }
+                    },
+                    Err(ureq::Error::Status(code, r)) if !sail_retryable_status(code) => {
+                        let t = r.into_string().unwrap_or_default();
+                        return Err(format!("HTTP {code}: polling Sail response {id}: {}", truncate(&t, 400)));
+                    }
+                    Err(e) => {
+                        poll_errors += 1;
+                        if poll_errors > 20 {
+                            return Err(format!("polling Sail response {id} failed 20 times: {e}"));
+                        }
+                    }
+                }
+            }
+            let status = obj["status"].as_str().unwrap_or("").to_string();
+            if !matches!(status.as_str(), "completed" | "incomplete") {
+                let msg = obj["error"]["message"].as_str().map(String::from).unwrap_or_else(|| obj["error"].to_string());
+                last = format!("Sail response {id} {status}: {}", truncate(&msg, 400));
+                self.event("model_error", json!({"provider": "sail", "attempt": attempt, "error": last}));
+                // A failed generation is over; the next try is a new submission.
+                idem = new_idem(&self.dir, attempt);
+                continue;
+            }
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let (prices, price_source) = self.sail_prices(&base, &key, &model, &tier);
+            let mut v = sail_response_to_chat(&obj, prices, latency_ms)?;
+            v["usage"]["sail"]["price_source"] = json!(price_source);
+            v["usage"]["sail"]["attempts"] = json!(attempt);
+            let served_tier = obj["service_tier"].as_str().unwrap_or("");
+            let u = &v["usage"];
+            self.event(
+                "sail_response",
+                json!({
+                    "id": id, "status": status, "service_tier": served_tier, "latency_ms": latency_ms,
+                    "attempts": attempt, "input_tokens": u["prompt_tokens"],
+                    "cached_tokens": u["prompt_tokens_details"]["cached_tokens"],
+                    "output_tokens": u["completion_tokens"], "cost_usd": u["cost_usd"], "price_source": price_source
+                }),
+            );
+            if served_tier != tier && !served_tier.is_empty() {
+                self.event("sail_tier_mismatch", json!({"requested": tier, "served": served_tier, "id": id}));
+            }
+            let mut streamed = false;
+            if let Some(r) = v["choices"][0]["message"]["reasoning_content"].as_str() {
+                indicator.pulse_thinking(r);
+            }
+            if let Some(t) = v["choices"][0]["message"]["content"].as_str().filter(|s| !s.is_empty()) {
+                stream_text_delta(self.acp_sink.as_ref(), self.interactive, indicator, &mut streamed, t);
+            }
+            return Ok((v, streamed));
+        }
+        Err(last)
+    }
+
     fn call_model(&mut self) -> Result<(Value, bool), String> {
         self.last_opencode_meta = None;
         let mut indicator = ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
@@ -7831,6 +8292,11 @@ impl Agent {
                 }
             }
             let res = self.call_subscription_cli(backend, &sub_model);
+            indicator.clear();
+            return res;
+        }
+        if self.cfg["api_format"].as_str() == Some("sail") {
+            let res = self.call_sail_responses(&mut indicator);
             indicator.clear();
             return res;
         }
@@ -19010,5 +19476,246 @@ Keep builds green.
         assert_eq!(resumed.opencode_account.as_deref(), Some("acct-beta"));
         assert_eq!(resumed.opencode_5h_pct, Some(15.75));
         assert!((resumed.opencode_allowance_usd - 0.0036).abs() < 1e-12);
+    }
+
+    fn sail_models_listing() -> Value {
+        json!({"object": "list", "data": [
+            {"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing_usd_per_million_tokens": {"flex": {"input": 9.0, "cached_input": 9.0, "output": 9.0}}},
+            {"id": SAIL_DEFAULT_MODEL, "pricing_usd_per_million_tokens": {
+                "asap": {"input": 0.09, "cached_input": 0.006, "output": 0.3},
+                "flex": {"input": 0.05, "cached_input": 0, "output": 0.15}
+            }}
+        ]})
+    }
+
+    #[test]
+    fn sail_model_routing_defaults_to_sail_flex() {
+        let none: Vec<CustomProvider> = vec![];
+        let env_with = |keys: &'static [&'static str]| move |k: &str| keys.contains(&k);
+        // Default model goes to Sail even when OpenRouter or NIB_API_KEY are present.
+        let mut cfg = defaults_with(&|_| None);
+        cfg["model"] = json!(SAIL_DEFAULT_MODEL);
+        resolve_provider_with(&mut cfg, &env_with(&["OPENROUTER_API_KEY", "NIB_API_KEY", "SAIL_API_KEY"]), &none);
+        assert_eq!(cfg["api_base"], DEFAULT_SAIL_API_BASE);
+        assert_eq!(cfg["api_key_env"], SAIL_API_KEY_ENV);
+        assert_eq!(cfg["api_format"], "sail");
+        // Case-insensitive id and the sail/ prefix.
+        assert_eq!(sail_model_name("deepseek-ai/deepseek-v4.1-flash-1214").as_deref(), Some(SAIL_DEFAULT_MODEL));
+        assert_eq!(sail_model_name("sail/zai-org/GLM-5").as_deref(), Some("zai-org/GLM-5"));
+        assert_eq!(sail_model_name("deepseek/deepseek-v4.1-flash"), None);
+        // An explicit API base (a router) still wins for the bare model id.
+        let mut cfg = defaults_with(&|_| None);
+        cfg["model"] = json!(SAIL_DEFAULT_MODEL);
+        cfg["api_base"] = json!("http://127.0.0.1:9/v1");
+        cfg["_explicit_api_base"] = json!(true);
+        resolve_provider_with(&mut cfg, &env_with(&["SAIL_API_KEY"]), &none);
+        assert_eq!(cfg["api_format"], "openai");
+        // Switching away from the Sail model drops the Sail endpoint.
+        let mut cfg = defaults_with(&|_| None);
+        cfg["model"] = json!(SAIL_DEFAULT_MODEL);
+        resolve_provider_with(&mut cfg, &env_with(&["SAIL_API_KEY", "ANTHROPIC_API_KEY"]), &none);
+        cfg["model"] = json!("claude-sonnet-5");
+        resolve_provider_with(&mut cfg, &env_with(&["SAIL_API_KEY", "ANTHROPIC_API_KEY"]), &none);
+        assert_eq!(cfg["api_format"], "anthropic");
+        assert_eq!(cfg["api_base"], "https://api.anthropic.com/v1");
+    }
+
+    #[test]
+    fn sail_input_keeps_transcript_order_reasoning_and_tool_pairs() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "think",
+                   "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a.txt"}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        let items = sail_input_from_chat(&msgs, true);
+        let kinds: Vec<String> = items
+            .iter()
+            .map(|i| format!("{}:{}", i["type"].as_str().unwrap(), i["role"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["message:system", "message:user", "reasoning:", "function_call:", "function_call_output:", "message:assistant"]
+        );
+        assert_eq!(items[2]["content"][0]["text"], "think");
+        assert_eq!(items[3]["call_id"], "c1");
+        assert_eq!(items[4]["output"], "a.txt");
+        // A longer transcript only appends items: the earlier input is an exact prefix.
+        let mut more = msgs.clone();
+        more.push(json!({"role": "user", "content": "next"}));
+        let items2 = sail_input_from_chat(&more, true);
+        assert_eq!(&items2[..items.len()], &items[..]);
+        assert!(sail_input_from_chat(&msgs, false).iter().all(|i| i["type"] != "reasoning"));
+    }
+
+    #[test]
+    fn sail_cost_and_price_table() {
+        let p = sail_prices_from_models(&sail_models_listing(), SAIL_DEFAULT_MODEL, "flex").unwrap();
+        assert_eq!(p, (0.05, 0.0, 0.15));
+        assert_eq!(sail_prices_from_models(&sail_models_listing(), "nope", "flex"), None);
+        // 1M uncached in + 2M cached + 1M out.
+        let c = sail_turn_cost((0.034, 0.009, 0.46), 3_000_000, 2_000_000, 1_000_000);
+        assert!((c - (0.034 + 0.018 + 0.46)).abs() < 1e-12);
+        let resp = json!({
+            "id": "resp_1", "status": "completed", "service_tier": "flex", "model": SAIL_DEFAULT_MODEL,
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": ""}], "content": [{"type": "reasoning_text", "text": "hmm"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{\"command\":\"echo hi\"}"}
+            ],
+            "usage": {"input_tokens": 5558, "input_tokens_details": {"cached_tokens": 5376}, "output_tokens": 12,
+                      "output_tokens_details": {"reasoning_tokens": 6}, "total_tokens": 5570}
+        });
+        let v = sail_response_to_chat(&resp, (0.05, 0.0, 0.15), 1234).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "hmm");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 5376);
+        let want = 182.0 * 0.05 / 1e6 + 12.0 * 0.15 / 1e6;
+        assert!((v["usage"]["cost_usd"].as_f64().unwrap() - want).abs() < 1e-15);
+        assert_eq!(v["usage"]["sail"]["service_tier"], "flex");
+        let (cost, api, _, basis) = compute_turn_cost_full(&defaults(), SAIL_DEFAULT_MODEL, &v["usage"], 5558, 5376, 12, None);
+        assert_eq!(basis, "sail_flex");
+        assert!((cost - want).abs() < 1e-15 && (api - want).abs() < 1e-15);
+        assert!(sail_retryable_status(503) && sail_retryable_status(429) && sail_retryable_status(409));
+        assert!(!sail_retryable_status(400) && !sail_retryable_status(401) && !sail_retryable_status(404));
+    }
+
+    fn sail_test_agent(tag: &str, base: &str, task: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!(SAIL_DEFAULT_MODEL);
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("sail");
+        cfg["api_key_env"] = json!("NIB_TEST_SAIL_KEY_UNSET");
+        cfg["sail_poll_initial_ms"] = json!(1);
+        cfg["sail_poll_max_ms"] = json!(2);
+        let agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": task})]);
+        (tmp, dir, agent)
+    }
+
+    #[test]
+    fn sail_flex_background_poll_tool_loop_retry_and_meter() {
+        let usage = |i: u64, c: u64, o: u64| json!({"input_tokens": i, "input_tokens_details": {"cached_tokens": c}, "output_tokens": o, "total_tokens": i + o});
+        let (base, rx, handle) = spawn_mock_http_with_headers(vec![
+            // Turn 1: capacity miss, then queued -> in_progress -> completed with a tool call.
+            (503, vec![("Retry-After", "1")], json!({"error": {"type": "server_error", "code": "model_capacity_unavailable", "message": "busy"}})),
+            (202, vec![], json!({"id": "resp_a", "status": "queued", "service_tier": "flex"})),
+            (200, vec![], json!({"id": "resp_a", "status": "in_progress"})),
+            (200, vec![], json!({"id": "resp_a", "status": "completed", "service_tier": "flex", "model": SAIL_DEFAULT_MODEL,
+                "output": [
+                    {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "run it"}]},
+                    {"type": "function_call", "call_id": "call_a", "name": "bash", "arguments": "{\"command\":\"echo sail_ok\"}"}
+                ],
+                "usage": usage(1000, 0, 20)})),
+            (200, vec![], sail_models_listing()),
+            // Turn 2: a failed generation is resubmitted, then completes from cache.
+            (202, vec![], json!({"id": "resp_b", "status": "queued"})),
+            (200, vec![], json!({"id": "resp_b", "status": "failed", "error": {"message": "worker lost"}})),
+            (202, vec![], json!({"id": "resp_c", "status": "completed", "service_tier": "flex",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "finished"}]}],
+                "usage": usage(1100, 1000, 5)})),
+        ]);
+        let (_tmp, dir, mut agent) = sail_test_agent("sail-run", &base, "run echo");
+        assert_eq!(agent.run(), 0);
+        handle.join().unwrap();
+        let mut reqs = vec![];
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        let lines: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "POST /v1/responses HTTP/1.1", "POST /v1/responses HTTP/1.1", "GET /v1/responses/resp_a HTTP/1.1",
+                "GET /v1/responses/resp_a HTTP/1.1", "GET /v1/models HTTP/1.1", "POST /v1/responses HTTP/1.1",
+                "GET /v1/responses/resp_b HTTP/1.1", "POST /v1/responses HTTP/1.1",
+            ]
+        );
+        let idem = |h: &str| {
+            h.lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("idempotency-key")).map(|(_, v)| v.trim().to_string()))
+                .unwrap()
+        };
+        // Same key across a create retry; a fresh key after a failed generation.
+        assert_eq!(idem(&reqs[0].2), idem(&reqs[1].2));
+        assert_ne!(idem(&reqs[5].2), idem(&reqs[7].2));
+        let b1 = &reqs[1].1;
+        assert_eq!(b1["background"], true);
+        assert_eq!(b1["service_tier"], "flex");
+        assert_eq!(b1["model"], SAIL_DEFAULT_MODEL);
+        assert_eq!(b1["input"][0]["role"], "system");
+        assert!(b1["tools"].as_array().unwrap().iter().any(|t| t["name"] == "bash"));
+        assert!(b1.get("stream").is_none());
+        let b2 = &reqs[7].1;
+        assert_eq!(b1["prompt_cache_key"], b2["prompt_cache_key"]);
+        // Turn 2 input starts with turn 1 input (stable prefix), then reasoning, call and result.
+        let in1 = b1["input"].as_array().unwrap();
+        let in2 = b2["input"].as_array().unwrap();
+        assert_eq!(&in2[..in1.len()], &in1[..]);
+        assert_eq!(in2[in1.len()]["type"], "reasoning");
+        assert_eq!(in2[in1.len() + 1]["call_id"], "call_a");
+        assert!(in2[in1.len() + 2]["output"].as_str().unwrap().contains("sail_ok"));
+        // Meter: live flex prices from /v1/models, cached tokens at the cache-read rate.
+        let want = 1000.0 * 0.05 / 1e6 + 20.0 * 0.15 / 1e6 + 100.0 * 0.05 / 1e6 + 5.0 * 0.15 / 1e6;
+        assert!((agent.cost - want).abs() < 1e-15, "cost {}", agent.cost);
+        assert_eq!(agent.cost_basis, "sail_flex");
+        assert_eq!(agent.tok_cached, 1000);
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(ev.contains("\"sail_response\""), "events: {ev}");
+        assert_eq!(read_meta(&dir)["status"], "stopped");
+    }
+
+    #[test]
+    fn sail_bad_request_fails_once_without_fallback() {
+        let (base, rx, handle) = spawn_mock_http(vec![(400, json!({"error": {"message": "flex requires background"}}))]);
+        let (_tmp, _dir, mut agent) = sail_test_agent("sail-400", &base, "hi");
+        let err = agent.call_model().unwrap_err();
+        handle.join().unwrap();
+        assert!(err.starts_with("HTTP 400:"), "{err}");
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    /// Live: one short prompt on Sail flex. Run with
+    /// `SAIL_API_KEY=... cargo test sail_live_smoke -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sail_live_smoke() {
+        if env::var(SAIL_API_KEY_ENV).map_or(true, |k| k.is_empty()) {
+            panic!("set SAIL_API_KEY");
+        }
+        let tmp = TempDir::new("sail-live");
+        let dir = tmp.0.join("main");
+        let mut cfg = defaults();
+        cfg["model"] = json!(SAIL_DEFAULT_MODEL);
+        cfg["api_base"] = json!(DEFAULT_SAIL_API_BASE);
+        cfg["api_key_env"] = json!(SAIL_API_KEY_ENV);
+        cfg["api_format"] = json!("sail");
+        cfg["no_tools"] = json!(true);
+        cfg["max_output_tokens"] = json!(64);
+        cfg["reasoning_effort"] = json!("none");
+        let mut agent = test_agent(dir, cfg, vec![json!({"role": "user", "content": "Reply with just the word: pong"})]);
+        agent.retry_base_ms = 1000;
+        let t0 = Instant::now();
+        let (v, _) = agent.call_model().expect("sail call");
+        let u = &v["usage"];
+        println!(
+            "SAIL_SMOKE latency_ms={} tier={} in={} cached={} out={} cost_usd={:.9} price_source={} text={:?}",
+            t0.elapsed().as_millis(),
+            u["sail"]["service_tier"],
+            u["prompt_tokens"],
+            u["prompt_tokens_details"]["cached_tokens"],
+            u["completion_tokens"],
+            u["cost_usd"].as_f64().unwrap_or(-1.0),
+            u["sail"]["price_source"],
+            v["choices"][0]["message"]["content"]
+        );
+        assert_eq!(u["sail"]["service_tier"], "flex");
+        assert!(v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_lowercase().contains("pong"));
+        assert!(u["cost_usd"].as_f64().unwrap() > 0.0);
     }
 }
