@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Goal-met detection:** when a chat has an active goal and its final reply contains `<!-- GOAL_COMPLETE -->`, nib marks the goal `done`; `<!-- GOAL_CANCELLED -->` clears it. Paused or done goals are left alone. The system prompt tells the agent about both markers, and each change is logged as a `goal_marker` event.
 - **`advisor` tool:** a driver asks a configured advisor seat (Claude/Codex/Antigravity/GLM/OpenCode Go bridge) about a decision after writing its own proposal. It runs within a per-chat budget, is metered at the API-equivalent price, and logs through `advisor_learn.py ask` with adaptive audit sampling.
 
 ## v0.2.14
