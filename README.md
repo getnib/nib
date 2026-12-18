@@ -11,25 +11,11 @@
 **The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and all agent state in plain files.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="nib in a terminal: streaming reply, live status bar with context and cost, and one bash tool" width="820">
+  <img src="docs/demo.gif" alt="nib in a terminal: an interactive session that streams the reply, prints each bash command before running it, shows tokens and cost, and stops the turn with Ctrl+C" width="820">
 </p>
 <p align="center">
-  <a href="https://getnib.github.io/nib/"><b>Landing page &amp; walkthrough</b></a> ·
-  <a href="docs/PROOF.md">Verified results</a> ·
-  <a href="BENCHMARKS.md">Benchmarks</a> ·
-  <a href="docs/PRIMITIVES.md">Primitives reference</a>
-</p>
-
-## Thesis
-
-A smart agent can figure out everything from the goal alone, so the harness must not limit it. Every rule, skill and workflow a harness hardcodes is one more place where it can tell a capable model no.
-
-<p align="center">
-  <img src="docs/demo.gif" alt="nib in a terminal: an interactive session that streams the reply, prints each bash command before running it, shows tokens and cost, and stops the turn with Ctrl+C" width="760">
-</p>
-
-<p align="center">
-  <a href="https://getnib.github.io/nib/">Website</a> ·
+  <a href="https://getnib.github.io/nib/"><b>Website</b></a> ·
+  <a href="https://getnib.github.io/nib/walkthrough.html">Walkthrough</a> ·
   <a href="docs/README.md">Docs</a> ·
   <a href="docs/CLI.md">CLI reference</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
@@ -37,6 +23,10 @@ A smart agent can figure out everything from the goal alone, so the harness must
   <a href="docs/knowledge-graph.md">Knowledge graph</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
+
+## Thesis
+
+A smart agent can figure out everything from the goal alone, so the harness must not limit it. Every rule, skill and workflow a harness hardcodes is one more place where it can tell a capable model no.
 
 `nib` ships only what an agent cannot supply for itself: a process that runs the model loop, a way to reach another agent, and a record of who is running. The rest, such as inboxes, roles, swarms, compaction and history, is a convention over files that any agent can read and change. The model manages its own context, so the conversation itself is a file it can edit.
 
