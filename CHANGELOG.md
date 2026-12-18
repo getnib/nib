@@ -4,7 +4,7 @@
 
 ## v0.2.14
 
-- **Sail:** tool-call arguments in old transcripts that are not valid JSON are wrapped as `{"raw_arguments": ...}`, so Sail stops rejecting them with HTTP 400. This was found resuming the migrated CEO chats.
+- **Sail:** tool-call arguments in old transcripts that are not valid JSON are wrapped as `{"raw_arguments": ...}`, so Sail stops rejecting them with HTTP 400. Requests also keep only the newest 6 images (`sail_max_images`); older ones become a short text note. Both were found resuming the migrated CEO chats.
 
 ## v0.2.13
 

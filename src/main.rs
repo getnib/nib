@@ -750,6 +750,21 @@ fn sail_models_cached(base: &str, key: &str) -> Option<Value> {
     Some(v)
 }
 
+/// Keep only the newest `max` images; older ones become a short text note (Sail allows 6 per request).
+fn sail_limit_images(input: &mut [Value], max: usize) {
+    let mut seen = 0usize;
+    for item in input.iter_mut().rev() {
+        for part in item["content"].as_array_mut().map(Vec::as_mut_slice).unwrap_or(&mut []).iter_mut().rev() {
+            if part["type"].as_str() == Some("input_image") {
+                seen += 1;
+                if seen > max {
+                    *part = json!({"type": "input_text", "text": "[earlier image omitted: request image limit]"});
+                }
+            }
+        }
+    }
+}
+
 /// Exact turn cost: uncached input, cache reads and output at their own rates.
 fn sail_turn_cost(prices: (f64, f64, f64), pi: u64, pc: u64, po: u64) -> f64 {
     let cached = pc.min(pi);
@@ -8049,9 +8064,11 @@ impl Agent {
     fn sail_req_body(&self, model: &str, tier: &str) -> Value {
         let msgs = self.request_messages();
         let (send_reasoning, _) = reasoning_history_policy(&self.cfg);
+        let mut input = sail_input_from_chat(&msgs, send_reasoning);
+        sail_limit_images(&mut input, self.cfg["sail_max_images"].as_u64().unwrap_or(6) as usize);
         let mut body = json!({
             "model": model,
-            "input": sail_input_from_chat(&msgs, send_reasoning),
+            "input": input,
             "background": true,
             "service_tier": tier,
             "max_output_tokens": self.cfg["max_output_tokens"],
@@ -19568,6 +19585,14 @@ Keep builds green.
         let items = sail_input_from_chat(&bad, true);
         assert_eq!(serde_json::from_str::<Value>(items[0]["arguments"].as_str().unwrap()).unwrap()["raw_arguments"], "{\"command\": \"ls");
         assert_eq!(items[1]["arguments"], "{}");
+        let img = |u: &str| json!({"type": "image_url", "image_url": {"url": u}});
+        let many: Vec<Value> = (0..8).map(|i| json!({"role": "user", "content": [img(&format!("data:image/png;base64,{i}"))]})).collect();
+        let mut items = sail_input_from_chat(&many, true);
+        sail_limit_images(&mut items, 6);
+        let kept: Vec<&Value> = items.iter().map(|i| &i["content"][0]).filter(|p| p["type"] == "input_image").collect();
+        assert_eq!(kept.len(), 6);
+        assert_eq!(items[0]["content"][0]["type"], "input_text");
+        assert_eq!(items[7]["content"][0]["image_url"], "data:image/png;base64,7");
     }
 
     #[test]
