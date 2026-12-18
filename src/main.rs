@@ -247,7 +247,8 @@ After each turn nib appends one line: turn, context size, tokens, cost, elapsed 
 Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. Whenever you stop, you MUST decide when to wake up next and end your final reply with a single visible line so the user can see it in chat:
 - `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
 - `next wake: none (reason: <short reason>)` if you intentionally decide not to schedule a follow-up wake (e.g. task complete or waiting on human input).
-Say what was produced and where before that final line.";
+Say what was produced and where before that final line.
+If you have a goal (`nib goal` prints it) and it is fully achieved, put `<!-- GOAL_COMPLETE -->` on its own line in that final reply and nib marks the goal done; `<!-- GOAL_CANCELLED -->` on its own line clears a goal that no longer applies. Goals marked `<!-- nib:ongoing -->` stay open.";
 
 const SINGLE_SHOT_PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
 
@@ -1540,6 +1541,31 @@ fn read_goal_text(dir: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GoalMarker {
+    Complete,
+    Cancelled,
+}
+
+/// A goal file with this line is an ongoing north star: completion markers never close it.
+const GOAL_ONGOING_LINE: &str = "<!-- nib:ongoing -->";
+
+fn has_marker_line(text: &str, marker: &str) -> bool {
+    text.lines().any(|l| l.trim() == marker)
+}
+
+/// The goal marker in an agent's final reply, if any. A marker counts only on a line of its
+/// own (so quoting it mid-sentence does nothing). Cancel wins over complete.
+fn goal_marker_update(text: &str) -> Option<GoalMarker> {
+    if has_marker_line(text, "<!-- GOAL_CANCELLED -->") {
+        Some(GoalMarker::Cancelled)
+    } else if has_marker_line(text, "<!-- GOAL_COMPLETE -->") {
+        Some(GoalMarker::Complete)
+    } else {
+        None
+    }
 }
 
 fn read_goal_state(dir: &Path, name: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -6254,6 +6280,62 @@ impl Agent {
         }
     }
 
+    /// Goal-met detection: a final reply carrying `<!-- GOAL_COMPLETE -->` marks an active
+    /// goal done; `<!-- GOAL_CANCELLED -->` clears it. Other goal states are left alone.
+    fn apply_goal_marker(&mut self, final_content: &str) {
+        let Some(update) = goal_marker_update(final_content) else {
+            return;
+        };
+        let (goal, status, _) = read_goal_state(&self.dir, &self.name);
+        let Some(goal) = goal else {
+            return;
+        };
+        if status.as_deref() != Some("active") {
+            return;
+        }
+        if has_marker_line(&goal, GOAL_ONGOING_LINE) {
+            self.event("goal_marker", json!({"ignored": "ongoing goal"}));
+            return;
+        }
+        let name = self.name.clone();
+        let res = match update {
+            GoalMarker::Complete => update_goal_state_in(
+                &self.root,
+                &self.state_dir,
+                &name,
+                None,
+                Some("done"),
+                Some(&name),
+                false,
+            ),
+            GoalMarker::Cancelled => update_goal_state_in(
+                &self.root,
+                &self.state_dir,
+                &name,
+                Some(None),
+                None,
+                Some(&name),
+                false,
+            ),
+        };
+        let marker = match update {
+            GoalMarker::Complete => "complete",
+            GoalMarker::Cancelled => "cancelled",
+        };
+        match res {
+            Ok(_) => {
+                self.goal_status = if matches!(update, GoalMarker::Complete) {
+                    Some("done".into())
+                } else {
+                    self.goal = None;
+                    None
+                };
+                self.event("goal_marker", json!({"marker": marker}));
+            }
+            Err(e) => self.event("goal_marker", json!({"marker": marker, "error": e})),
+        }
+    }
+
     fn event(&self, kind: &str, mut data: Value) {
         if self.ephemeral {
             return;
@@ -10083,6 +10165,7 @@ impl Agent {
                     }
                 }
 
+                self.apply_goal_marker(&final_content);
                 emit_assistant_ev(self, &final_content);
                 let mut stop_ev = json!({"reason": "done"});
                 if content_enriched {
@@ -19757,6 +19840,147 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         // Last user message (index 18) and an earlier stride boundary user message must be cached.
         assert_eq!(*marked_msg_indices.last().unwrap(), 18);
         assert!(marked_msg_indices[0] < 18);
+    }
+
+    #[test]
+    fn goal_marker_survives_stop_block_and_respects_ongoing() {
+        let reply = |text: &str| {
+            (
+                200,
+                json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                }),
+            )
+        };
+        // 1. The marker is in a reply that gets stop-blocked (no wake line); the bare-footer retry still closes the goal.
+        let tmp = TempDir::new("goal-marker-wake");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("gw");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        update_goal_state_in(
+            root,
+            &root.join(".nib"),
+            "gw",
+            Some(Some("Ship v3")),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let (base, _rx, handle) = spawn_mock_http(vec![
+            reply("Shipped v3.\n<!-- GOAL_COMPLETE -->"),
+            reply("next wake: none (reason: goal met)"),
+        ]);
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+        let mut ag = test_agent(
+            dir.clone(),
+            cfg.clone(),
+            vec![json!({"role": "user", "content": "go"})],
+        );
+        ag.cfg["require_wake_decision"] = json!(true);
+        assert_eq!(ag.run(), 0);
+        handle.join().unwrap();
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("wake_decision_required"), "evs={evs}");
+        assert_eq!(read_meta(&dir)["goal_status"], "done");
+
+        // 2. An ongoing north star ignores the marker.
+        let dir2 = agents_dir(root).join("ns");
+        fs::create_dir_all(dir2.join("inbox")).unwrap();
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        update_goal_state_in(
+            root,
+            &root.join(".nib"),
+            "ns",
+            Some(Some("Reach 1M\n<!-- nib:ongoing -->")),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let (base2, _rx2, handle2) =
+            spawn_mock_http(vec![reply("Hit a milestone.\n<!-- GOAL_COMPLETE -->")]);
+        cfg["api_base"] = json!(base2);
+        let mut ag2 = test_agent(
+            dir2.clone(),
+            cfg,
+            vec![json!({"role": "user", "content": "go"})],
+        );
+        assert_eq!(ag2.run(), 0);
+        handle2.join().unwrap();
+        assert_eq!(read_meta(&dir2)["goal_status"], "active");
+    }
+
+    #[test]
+    fn goal_complete_marker_marks_active_goal_done() {
+        assert_eq!(
+            goal_marker_update("all set\n<!-- GOAL_COMPLETE -->"),
+            Some(GoalMarker::Complete)
+        );
+        assert_eq!(
+            goal_marker_update("drop it\n  <!-- GOAL_CANCELLED -->  "),
+            Some(GoalMarker::Cancelled)
+        );
+        assert_eq!(goal_marker_update("still working"), None);
+        assert_eq!(
+            goal_marker_update("quoting `<!-- GOAL_COMPLETE -->` mid-line"),
+            None
+        );
+
+        let tmp = TempDir::new("goal-marker");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("gm");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        update_goal_state_in(
+            root,
+            &root.join(".nib"),
+            "gm",
+            Some(Some("Ship v2")),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let reply = |text: &str| {
+            (
+                200,
+                json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                }),
+            )
+        };
+        let (base, _rx, handle) = spawn_mock_http(vec![
+            reply("not yet"),
+            reply("Shipped v2.\n<!-- GOAL_COMPLETE -->"),
+        ]);
+        let mut cfg = defaults();
+        cfg["api_base"] = json!(base);
+        cfg["api_format"] = json!("openai");
+
+        let mut ag = test_agent(
+            dir.clone(),
+            cfg.clone(),
+            vec![json!({"role": "user", "content": "go"})],
+        );
+        assert_eq!(ag.run(), 0);
+        assert_eq!(read_meta(&dir)["goal_status"], "active");
+
+        let mut ag2 = open_agent(root, dir.clone(), false, cfg, None, false, false).unwrap();
+        ag2.push_msg(json!({"role": "user", "content": "finish"}));
+        assert_eq!(ag2.run(), 0);
+        handle.join().unwrap();
+        let meta = read_meta(&dir);
+        assert_eq!(meta["goal_status"], "done");
+        assert_eq!(meta["goal"], "Ship v2");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(evs.contains("\"goal_marker\""), "evs={evs}");
     }
 
     #[test]
