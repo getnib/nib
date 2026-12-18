@@ -125,7 +125,9 @@ pub fn load_mcp_servers(
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
 
-            if (!cmd.is_empty() && kind != "http" && kind != "streamable-http" && kind != "sse") || kind == "stdio" {
+            if (!cmd.is_empty() && kind != "http" && kind != "streamable-http" && kind != "sse")
+                || kind == "stdio"
+            {
                 if cmd.is_empty() {
                     continue;
                 }
@@ -188,9 +190,19 @@ pub fn load_mcp_servers(
 fn sanitize_ident(raw: &str) -> String {
     let clean: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if clean.is_empty() { "tool".into() } else { clean }
+    if clean.is_empty() {
+        "tool".into()
+    } else {
+        clean
+    }
 }
 
 fn unique_exposed_name(server: &str, tool: &str, existing: &[McpToolSpec]) -> String {
@@ -216,7 +228,10 @@ fn unique_exposed_name(server: &str, tool: &str, existing: &[McpToolSpec]) -> St
 
 fn format_rpc_error(err: &Value) -> String {
     let code = err.get("code").and_then(Value::as_i64);
-    let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown MCP error");
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown MCP error");
     match code {
         Some(c) => format!("MCP error {c}: {msg}"),
         None => format!("MCP error: {msg}"),
@@ -255,9 +270,17 @@ impl StdioClient {
         #[cfg(windows)]
         cmd.creation_flags(0x0000_0200);
 
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {command}: {e}"))?;
-        let stdin = child.stdin.take().ok_or_else(|| "missing child stdin".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "missing child stdout".to_string())?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start {command}: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "missing child stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing child stdout".to_string())?;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -369,7 +392,12 @@ impl StdioClient {
         Ok(all)
     }
 
-    fn call_tool(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+    fn call_tool(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.request(
             "tools/call",
             json!({"name": tool, "arguments": arguments}),
@@ -469,7 +497,7 @@ impl HttpClient {
             payload["params"] = p;
         }
 
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let agent = crate::http_agent().timeout(timeout).build();
         let mut req = agent
             .post(&self.url)
             .set("Content-Type", "application/json")
@@ -486,11 +514,19 @@ impl HttpClient {
             Err(ureq::Error::Status(code, r)) => {
                 let mut err_body = String::new();
                 let _ = r.into_reader().take(4096).read_to_string(&mut err_body);
-                return Err(format!("HTTP {code} from {}: {}", self.url, err_body.trim()));
+                return Err(format!(
+                    "HTTP {code} from {}: {}",
+                    self.url,
+                    err_body.trim()
+                ));
             }
             Err(e) => return Err(format!("HTTP error calling {}: {e}", self.url)),
         };
-        if let Some(sid) = resp.header("mcp-session-id").map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sid) = resp
+            .header("mcp-session-id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.session_id = Some(sid.to_string());
         }
         let ct = resp.content_type().to_ascii_lowercase();
@@ -527,7 +563,9 @@ impl HttpClient {
     fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        Ok(self.post_rpc(Some(id), method, Some(params), timeout)?.unwrap_or(Value::Null))
+        Ok(self
+            .post_rpc(Some(id), method, Some(params), timeout)?
+            .unwrap_or(Value::Null))
     }
 
     fn initialize(&mut self, timeout: Duration) -> Result<(), String> {
@@ -569,7 +607,12 @@ impl HttpClient {
         Ok(all)
     }
 
-    fn call_tool(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+    fn call_tool(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.request(
             "tools/call",
             json!({"name": tool, "arguments": arguments}),
@@ -594,12 +637,17 @@ pub fn resolve_sse_endpoint_url(base_sse_url: &str, endpoint: &str) -> Result<St
         return Ok(format!("{scheme}:{ep}"));
     }
     let after_scheme = &base_sse_url[scheme_end + 3..];
-    let auth_len = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let auth_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
     let origin = &base_sse_url[..scheme_end + 3 + auth_len];
     if ep.starts_with('/') {
         return Ok(format!("{origin}{ep}"));
     }
-    let base_no_query = base_sse_url.split(['?', '#']).next().unwrap_or(base_sse_url);
+    let base_no_query = base_sse_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base_sse_url);
     if ep.starts_with('?') {
         return Ok(format!("{base_no_query}{ep}"));
     }
@@ -613,7 +661,11 @@ pub fn resolve_sse_endpoint_url(base_sse_url: &str, endpoint: &str) -> Result<St
 
 fn should_fallback_to_sse(url: &str, err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    let path = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
     path.ends_with("/sse")
         || low.starts_with("http 405 ")
         || low.starts_with("http 404 ")
@@ -640,7 +692,7 @@ impl SseClient {
 
         thread::spawn(move || {
             let mut ep_tx = Some(endpoint_tx);
-            let agent = ureq::AgentBuilder::new().timeout_connect(timeout).build();
+            let agent = crate::http_agent().timeout_connect(timeout).build();
             let mut req = agent
                 .get(&bg_url)
                 .set("Accept", "text/event-stream")
@@ -742,7 +794,9 @@ impl SseClient {
             Ok(Ok(ep)) => ep,
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(format!("timed out waiting for MCP SSE endpoint from {sse_url}"));
+                return Err(format!(
+                    "timed out waiting for MCP SSE endpoint from {sse_url}"
+                ));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(format!(
@@ -777,7 +831,7 @@ impl SseClient {
             payload["params"] = p;
         }
 
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let agent = crate::http_agent().timeout(timeout).build();
         let mut req = agent
             .post(&self.post_url)
             .set("Content-Type", "application/json")
@@ -903,7 +957,12 @@ impl SseClient {
         Ok(all)
     }
 
-    fn call_tool(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+    fn call_tool(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.request(
             "tools/call",
             json!({"name": tool, "arguments": arguments}),
@@ -927,7 +986,12 @@ impl McpClient {
         }
     }
 
-    fn call_tool(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+    fn call_tool(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         match self {
             McpClient::Stdio(c) => c.call_tool(tool, arguments, timeout),
             McpClient::Http(c) => c.call_tool(tool, arguments, timeout),
@@ -954,7 +1018,10 @@ fn format_tool_call_result(res: &Value) -> String {
                     }
                 }
                 Some("image") => {
-                    let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("image");
+                    let mime = block
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image");
                     parts.push(format!("[image {mime}]"));
                 }
                 _ => {
@@ -1047,7 +1114,11 @@ impl McpManager {
                 }
             };
             for t in raw_tools {
-                let Some(tool_name) = t.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                let Some(tool_name) = t
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let exposed_name = unique_exposed_name(&name, tool_name, &mgr.tools);
@@ -1108,7 +1179,12 @@ impl McpManager {
             .collect()
     }
 
-    pub fn call_tool(&mut self, exposed_name: &str, args: &Value, timeout: Duration) -> Result<String, String> {
+    pub fn call_tool(
+        &mut self,
+        exposed_name: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let Some(&idx) = self.tool_index.get(exposed_name) else {
             return Err(format!("unknown MCP tool {exposed_name}"));
         };
@@ -1116,7 +1192,11 @@ impl McpManager {
         let Some(client) = self.clients.get_mut(&spec.server) else {
             return Err(format!("MCP server {} not connected", spec.server));
         };
-        let call_args = if args.is_object() { args.clone() } else { json!({}) };
+        let call_args = if args.is_object() {
+            args.clone()
+        } else {
+            json!({})
+        };
         let res = client.call_tool(&spec.tool_name, call_args, timeout)?;
         Ok(format_tool_call_result(&res))
     }
@@ -1232,7 +1312,10 @@ mod tests {
             "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok_sse\"}]}}\n\n"
         );
         let msg = parse_mcp_sse_payload(sse, Some(7)).unwrap();
-        assert_eq!(extract_rpc_result(msg).unwrap()["content"][0]["text"], "ok_sse");
+        assert_eq!(
+            extract_rpc_result(msg).unwrap()["content"][0]["text"],
+            "ok_sse"
+        );
 
         let existing = vec![McpToolSpec {
             exposed_name: "mcp__srv__ping".into(),
@@ -1241,7 +1324,10 @@ mod tests {
             description: String::new(),
             input_schema: json!({"type": "object"}),
         }];
-        assert_eq!(unique_exposed_name("srv", "ping", &existing), "mcp__srv__ping_2");
+        assert_eq!(
+            unique_exposed_name("srv", "ping", &existing),
+            "mcp__srv__ping_2"
+        );
         assert!(unique_exposed_name(&"a".repeat(50), &"b".repeat(50), &[]).len() <= 64);
     }
 
@@ -1281,15 +1367,18 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
 
         assert_eq!(
-            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "/sse?sessionId=abc-123").unwrap(),
+            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "/sse?sessionId=abc-123")
+                .unwrap(),
             "http://playwright-mcp:3080/sse?sessionId=abc-123"
         );
         assert_eq!(
-            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "/messages?sessionId=42").unwrap(),
+            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "/messages?sessionId=42")
+                .unwrap(),
             "http://127.0.0.1:8080/messages?sessionId=42"
         );
         assert_eq!(
-            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "messages?sessionId=42").unwrap(),
+            resolve_sse_endpoint_url("http://127.0.0.1:8080/v1/sse", "messages?sessionId=42")
+                .unwrap(),
             "http://127.0.0.1:8080/v1/messages?sessionId=42"
         );
         assert_eq!(
@@ -1297,11 +1386,13 @@ mod tests {
             "http://127.0.0.1:8080/sse?sessionId=42"
         );
         assert_eq!(
-            resolve_sse_endpoint_url("https://mcp.example.com/sse", "//mcp.example.com:8443/msg").unwrap(),
+            resolve_sse_endpoint_url("https://mcp.example.com/sse", "//mcp.example.com:8443/msg")
+                .unwrap(),
             "https://mcp.example.com:8443/msg"
         );
         assert_eq!(
-            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "http://other:9000/rpc").unwrap(),
+            resolve_sse_endpoint_url("http://playwright-mcp:3080/sse", "http://other:9000/rpc")
+                .unwrap(),
             "http://other:9000/rpc"
         );
         assert!(should_fallback_to_sse(

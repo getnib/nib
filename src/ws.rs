@@ -110,7 +110,12 @@ pub fn proxy_blocks_ws(ws_url: &str) -> bool {
         if entry == "*" {
             return false;
         }
-        let pat = entry.split(':').next().unwrap_or(entry).trim_start_matches('.').to_ascii_lowercase();
+        let pat = entry
+            .split(':')
+            .next()
+            .unwrap_or(entry)
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
         if !pat.is_empty() && (host_lc == pat || host_lc.ends_with(&format!(".{pat}"))) {
             return false;
         }
@@ -118,10 +123,61 @@ pub fn proxy_blocks_ws(ws_url: &str) -> bool {
     true
 }
 
+/// Path of an extra PEM CA bundle to trust beside the built-in roots: `NIB_CA_FILE`, else
+/// `SSL_CERT_FILE`. Egress proxies that re-sign TLS (e.g. Sailbox credential injection) publish
+/// their CA this way; without it nib cannot reach the API through them.
+pub fn extra_ca_file() -> Option<std::path::PathBuf> {
+    ["NIB_CA_FILE", "SSL_CERT_FILE"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k))
+        .find(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Built-in webpki roots plus every certificate in `extra_ca_file()`; unreadable or invalid
+/// entries are skipped so a bad bundle never removes the default roots.
+pub fn tls_roots() -> RootCertStore {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = extra_ca_file() {
+        add_pem_roots(&mut roots, &path);
+    }
+    roots
+}
+
+pub fn add_pem_roots(roots: &mut RootCertStore, path: &std::path::Path) -> usize {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let Ok(iter) = CertificateDer::pem_file_iter(path) else {
+        return 0;
+    };
+    let mut added = 0;
+    for cert in iter.flatten() {
+        if roots.add(cert).is_ok() {
+            added += 1;
+        }
+    }
+    added
+}
+
+/// rustls client config for HTTP (ureq): same roots as the WebSocket client, no ALPN override.
+pub fn http_tls_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
+            .with_root_certificates(tls_roots())
+            .with_no_client_auth();
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
 fn tls_client_config() -> Arc<ClientConfig> {
     static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = tls_roots();
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut cfg = ClientConfig::builder_with_provider(provider)
@@ -323,7 +379,9 @@ impl WsConn {
             .map_err(|e| WsError::Io(format!("dns resolve {host}:{port}: {e}")))?
             .collect();
         if addrs.is_empty() {
-            return Err(WsError::Io(format!("dns resolve returned no addresses for {host}:{port}")));
+            return Err(WsError::Io(format!(
+                "dns resolve returned no addresses for {host}:{port}"
+            )));
         }
         let mut tcp = None;
         let mut last_err = None;
@@ -339,7 +397,9 @@ impl WsConn {
         let tcp = tcp.ok_or_else(|| {
             WsError::Io(format!(
                 "tcp connect {host}:{port}: {}",
-                last_err.map(|e| e.to_string()).unwrap_or_else(|| "failed".into())
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "failed".into())
             ))
         })?;
         let _ = tcp.set_nodelay(true);
@@ -398,7 +458,9 @@ impl WsConn {
                 .read(&mut tmp)
                 .map_err(|e| WsError::Io(format!("ws handshake read: {e}")))?;
             if n == 0 {
-                return Err(WsError::Io("ws handshake closed before response headers".into()));
+                return Err(WsError::Io(
+                    "ws handshake closed before response headers".into(),
+                ));
             }
             rx_buf.extend_from_slice(&tmp[..n]);
         }
@@ -494,11 +556,14 @@ impl WsConn {
             match opcode {
                 0x1 => {
                     if in_fragment || ignore_fragment {
-                        return Err(WsError::Io("unexpected text frame during fragmented ws message".into()));
+                        return Err(WsError::Io(
+                            "unexpected text frame during fragmented ws message".into(),
+                        ));
                     }
                     if fin {
-                        return String::from_utf8(payload)
-                            .map_err(|e| WsError::Io(format!("invalid utf-8 in ws text frame: {e}")));
+                        return String::from_utf8(payload).map_err(|e| {
+                            WsError::Io(format!("invalid utf-8 in ws text frame: {e}"))
+                        });
                     }
                     msg = payload;
                     in_fragment = true;
@@ -518,8 +583,9 @@ impl WsConn {
                     }
                     msg.extend_from_slice(&payload);
                     if fin {
-                        return String::from_utf8(msg)
-                            .map_err(|e| WsError::Io(format!("invalid utf-8 in ws text message: {e}")));
+                        return String::from_utf8(msg).map_err(|e| {
+                            WsError::Io(format!("invalid utf-8 in ws text message: {e}"))
+                        });
                     }
                 }
                 0x2 => {
@@ -530,7 +596,11 @@ impl WsConn {
                 }
                 0x9 => {
                     // Ping -> reply with Pong echoing payload.
-                    let pong_payload = if payload.len() > 125 { &payload[..125] } else { &payload };
+                    let pong_payload = if payload.len() > 125 {
+                        &payload[..125]
+                    } else {
+                        &payload
+                    };
                     let _ = self.send_frame(0xA, pong_payload);
                 }
                 0xA => {
@@ -578,7 +648,11 @@ impl WsConn {
         for (i, b) in frame[start..].iter_mut().enumerate() {
             *b ^= mask[i & 3];
         }
-        if let Err(e) = self.stream.write_all(&frame).and_then(|_| self.stream.flush()) {
+        if let Err(e) = self
+            .stream
+            .write_all(&frame)
+            .and_then(|_| self.stream.flush())
+        {
             self.closed = true;
             return Err(WsError::Io(format!("ws write: {e}")));
         }
@@ -680,7 +754,9 @@ impl WsConn {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) =>
                 {
                     continue;
@@ -853,5 +929,18 @@ mod tests {
         let closed = conn.read_text(Instant::now() + Duration::from_secs(5), &|| false);
         assert!(matches!(closed, Err(WsError::Closed(Some(1000), _))));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn extra_ca_bundle_adds_roots_and_bad_bundle_keeps_defaults() {
+        let base = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()).len();
+        let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let pem =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extra-ca.pem");
+        assert_eq!(add_pem_roots(&mut roots, &pem), 1);
+        assert_eq!(roots.len(), base + 1);
+        let missing = std::path::Path::new("/nonexistent/nib-ca.pem");
+        assert_eq!(add_pem_roots(&mut roots, missing), 0);
+        assert_eq!(roots.len(), base + 1);
     }
 }
