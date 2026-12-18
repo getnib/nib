@@ -20,6 +20,7 @@
   <a href="docs/CLI.md">CLI reference</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
   <a href="docs/PROOF.md">Verified results</a> ·
+  <a href="docs/SECRETS.md">Security</a> ·
   <a href="docs/knowledge-graph.md">Knowledge graph</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
