@@ -203,6 +203,16 @@
       .install-box { flex-wrap: wrap; }
       .install-cmd { white-space: normal; overflow-wrap: anywhere; overflow-x: visible; flex: 1 1 100%; order: 2; }
       .copy-btn { order: 1; margin-left: auto; }
+      .table-wrap { overflow-x: visible; }
+      .table-wrap table { min-width: 0; width: 100%; }
+      .table-wrap thead { display: none; }
+      .table-wrap tbody, .table-wrap tr, .table-wrap td { display: block; }
+      .table-wrap tr { padding: 8px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+      .table-wrap tr:last-child { border-bottom: 0; }
+      .table-wrap td { border: 0; padding: 4px 14px; }
+      .table-wrap td::before { content: attr(data-label); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--nib-info); margin-bottom: 3px; }
+      .table-wrap td[data-label="#"] { display: inline-block; padding-right: 4px; }
+      .table-wrap td[data-label="#"]::before { display: none; }
     }
 
     .stats {
@@ -734,6 +744,12 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
       document.querySelectorAll('.tree-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
     }
+    document.querySelectorAll('.table-wrap table').forEach(table => {
+      const heads = [...table.querySelectorAll('thead th')].map(th => th.textContent.trim());
+      table.querySelectorAll('tbody tr').forEach(tr => [...tr.children].forEach((cell, i) => {
+        if (heads[i]) cell.setAttribute('data-label', heads[i]);
+      }));
+    });
     function copyInstall(btn, id) {
       navigator.clipboard.writeText(document.getElementById(id).textContent);
       const orig = id === 'installPs' ? 'Copy Win' : 'Copy';
