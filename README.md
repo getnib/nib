@@ -9,6 +9,16 @@
 
 **The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and all agent state in plain files.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="nib in a terminal: streaming reply, live status bar with context and cost, and one bash tool" width="820">
+</p>
+<p align="center">
+  <a href="https://getnib.github.io/nib/"><b>Landing page &amp; walkthrough</b></a> ·
+  <a href="docs/PROOF.md">Verified results</a> ·
+  <a href="BENCHMARKS.md">Benchmarks</a> ·
+  <a href="docs/PRIMITIVES.md">Primitives reference</a>
+</p>
+
 ## Thesis
 
 A smart agent can figure out everything from the goal alone, so the harness must not limit it. Every rule, skill and workflow a harness hardcodes is one more place where it can tell a capable model no.
@@ -25,7 +35,13 @@ Keep skills and MCP servers minimal. Every one you add narrows what the agent wi
 curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 ```
 
-Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`).
+Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). Then check it runs:
+
+```sh
+nib --version   # expected: nib 0.2.x
+```
+
+Prebuilt Linux binaries are built on Ubuntu 22.04 (glibc 2.35+) and verified on Debian 12. On an older distro use `cargo install --git https://github.com/getnib/nib --locked` (Rust 1.80+).
 
 ### Windows (PowerShell, x86_64)
 
