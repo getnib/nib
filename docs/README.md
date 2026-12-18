@@ -10,5 +10,5 @@
 - [usage-meter.md](usage-meter.md): verified meter numbers: live Sail flex prices, a same-prefix cache-hit proof (99.6% cheaper), a real agent's lifetime meter (96.7% saved) and invoice vs estimate.
 - [SECRETS.md](SECRETS.md): secret handling, on-disk state, egress/sandbox boundaries and the per-lane age key quickstart.
 - [knowledge-graph.md](knowledge-graph.md): append-only knowledge graph for agent work: event shape, five-stage evidence, fold/snapshot, and a stdlib reference writer in examples/kg.
-- [LAUNCH.md](LAUNCH.md): short launch note (HN title + 6 bullets, X post) for approval before posting.
+- [LAUNCH.md](LAUNCH.md): short launch note (HN title + 7 bullets, X post) for approval before posting.
 - [PROOF.md](PROOF.md): the verified results, how each one is checked (paired runs, five-stage evidence, append-only knowledge graph, fail-closed regression gate) and what is not claimed yet.
