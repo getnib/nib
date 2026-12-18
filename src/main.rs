@@ -8097,9 +8097,12 @@ impl Agent {
         let base = self.cfg["api_base"].as_str().unwrap_or(DEFAULT_SAIL_API_BASE).trim_end_matches('/').to_string();
         let key_env = self.cfg["api_key_env"].as_str().filter(|s| !s.is_empty()).unwrap_or(SAIL_API_KEY_ENV).to_string();
         let key = runtime_env_var(&key_env).unwrap_or_default();
-        if key.is_empty() && base == DEFAULT_SAIL_API_BASE {
-            return Err(format!("{key_env} is not set; Sail flex needs an API key"));
-        }
+        // No key is fine when a Sailbox egress policy adds the bearer token on the way out.
+        let no_key_hint = if key.is_empty() {
+            format!(" ({key_env} is unset and no egress policy added credentials)")
+        } else {
+            String::new()
+        };
         let tier = self.cfg["sail_service_tier"].as_str().filter(|s| !s.is_empty()).unwrap_or("flex").to_string();
         let max_attempts = self.cfg["sail_max_attempts"].as_u64().unwrap_or(8).max(1);
         let poll_initial_ms = self.cfg["sail_poll_initial_ms"].as_u64().unwrap_or(500).max(1);
@@ -8152,6 +8155,9 @@ impl Agent {
                     retry_after_s = parse_retry_after(r.header("retry-after"));
                     let t = r.into_string().unwrap_or_default();
                     last = format!("HTTP {code}: {}", truncate(&t, 600));
+                    if code == 401 {
+                        last.push_str(&no_key_hint);
+                    }
                     self.event("model_error", json!({"provider": "sail", "attempt": attempt, "error": last}));
                     if sail_retryable_status(code) {
                         continue;
