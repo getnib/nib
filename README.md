@@ -136,7 +136,7 @@ Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations
 | 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Includes nib's built-in intro ([`docs/default-agents.md`](docs/default-agents.md)). Follows [agentsstandard.com](https://agentsstandard.com). |
 | 7 | **Skills** | Every `SKILL.md` under the skill folders adds its name and description to the system message. The agent reads the body when a task needs it. [agentskills.io](https://agentskills.io) format. |
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
-| 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the only built-in tool. Every call has a timeout, and `background=true` returns a PID and log file. `-m` and the provider settings choose the model. |
+| 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the main built-in tool (with `view_image(path)` to look at an image file). Every call has a timeout, and `background=true` returns a PID and log file. `-m` and the provider settings choose the model. |
 | 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal or scheduled wake. [agentclientprotocol.com](https://agentclientprotocol.com). |
 | 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or polls completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. A final reply with `<!-- GOAL_COMPLETE -->` on its own line marks an active goal `done` (`<!-- GOAL_CANCELLED -->` clears it); a goal whose file contains `<!-- nib:ongoing -->` is never closed by a marker. |
 | 12 | **Self-Wake** | One-shot only (repeatable crons are intentionally disabled). `.nib/agents/<name>/wake.json`, `nib wake` CLI / `/wake` REPL (plus implicit final-line `next wake: <ISO-8601> (reason: ...)` parsing), `next_wake_at` / `next_wake_at_ms` / `next_wake_reason` in `.nib/agents.jsonl` and `meta.json`, and ACP (`nib/wake_get`, `nib/wake_set`, `wake_update`). Spawns a lightweight detached one-shot timer in standalone mode (disabled with `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1`). Any incoming external message automatically cancels a pending wake. |
@@ -270,7 +270,7 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
 
 ## Editor and ACP
 
-`nib --acp` speaks the Agent Client Protocol (JSON-RPC 2.0 over stdio), so an editor or orchestrator can run `nib` with its single `bash` tool and `.nib/` state.
+`nib --acp` speaks the Agent Client Protocol (JSON-RPC 2.0 over stdio), so an editor or orchestrator can run `nib` with its `bash` tool (`view_image` included) and `.nib/` state.
 
 - **bb (`getbb.app`):** register `nib` with `provider-acp`, merging into any existing `customAgents`, so every bb thread can pick `nib` and inherit your skill folders:
 
