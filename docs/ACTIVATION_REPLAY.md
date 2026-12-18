@@ -1,7 +1,7 @@
-# Activation replay (checklist 56b / 57)
+# Activation replay of stored trajectories
 
 Goal: get DeepSeek V4.1 Flash activations for stored nib trajectories, cheaply, so we can find
-steering directions from paired swarm runs and bake them into LoRA iterations (item 55).
+steering directions from paired swarm runs and bake them into LoRA iterations.
 Prototype: `ops/replay/replay_activations.py` (runs on a small HF model; `selftest` passes).
 
 ## 1. The key trick: one forward pass per segment
@@ -24,9 +24,7 @@ forward pass over the full segment yields the exact activations every turn saw.
 ## 2. Data format
 
 Input stays what boxes already write: `transcript.jsonl`, one OpenAI-style message per line
-(`role, content, tool_calls, tool_call_id, reasoning_content`). The 4 non-migrated GCS
-transcripts I checked have reasoning and tool arguments intact. Boxes must add three things, all
-async to GCS like events:
+(`role, content, tool_calls, tool_call_id, reasoning_content`). The stored transcripts we checked have reasoning and tool arguments intact. Agents should add three things, written asynchronously to storage:
 
 1. `replay.json` per chat: `model` (exact id + HF revision), `thinking_mode`, `reasoning_effort`,
    `tools` (the JSON schemas: they render into the prompt), sampler settings, `task_id`,
@@ -44,12 +42,12 @@ Output per segment, `ACTS/<id>.seg<k>.safetensors`, fp16, for each captured laye
 model decides) and `L<L>.span_mean` = [turns, d] (mean over the turn's own tokens), plus
 `index.jsonl` (tokens, turn indices, `append_only`, prompt-token checks, model, layers).
 Storage: 2 vectors x 4 layers x 5120 x 2 B = 82 KB per turn; ~100 turns gives ~8 MB per
-trajectory, so ~8 GB per 1k trajectories in `gs://cindersec-durable/replay/`. Keeping every token
+trajectory, so ~8 GB per 1k trajectories in object storage. Keeping every token
 of even one layer would be 163k x 5120 x 2 B = 1.7 GB per trajectory, so we pool on the GPU and
 never ship full sequences.
 
 Provenance matters. Only trajectories sampled from V4.1-Flash-1214 through Sail are on-policy.
-Migrated BB/claude-code threads (e.g. `thr_5scqsquq8v`, 7.2 MB, over 1M tokens) only tell us how
+Migrated chats from another harness (for example a 7.2 MB transcript with over 1M tokens) only tell us how
 the model reads that text, and should not feed steering.
 
 ## 3. Which checkpoint
@@ -73,20 +71,12 @@ Hook points in `inference/model.py` `Block.forward`:
   160k-token segment cheap. Batching: sort segments by length and pack by tokens (as in the
   prototype). Forked swarms share a prefix: prefill it once and copy the KV per branch.
 
-## 4. Compute: what the org has today
+## 4. Compute requirements
 
-Checked 2026-12-17 on GCP project `controlsignal-qwen-lab`:
-- It is billed to **01B9DF** (Rapturt9 AI Ultra), not 01F570 as the task says. Ram to confirm
-  which account should pay.
-- `GPUS_ALL_REGIONS` = 1. On-demand A100, A100-80GB, H100, H200 and B200 quota is 0. One L4 (24 GB)
-  per region. The only big-GPU quota is preemptible (4x A100-40GB, 2x A100-80GB in us-central1),
-  which the no-spot rule rules out.
-- Hugging Face: the CLI is not logged in on the Mac, and we have no HF compute. The weights are
-  public, so no token is needed to download them.
-- **Blocked:** a 510 GB model needs 8x H200 (1128 GB) or, tightly, 8x H100 (640 GB). That means a
-  quota request for `a3-ultragpu-8g` (8x H200) or `a3-highgpu-8g` on-demand, plus
-  `GPUS_ALL_REGIONS` >= 8. The DWS calendar-mode reservation (non-spot) is the cheaper path if
-  policy allows it. Until then the L4 can run the prototype on small models.
+- A 510 GB model needs 8x H200 (1128 GB) or, tightly, 8x H100 (640 GB). On-demand quota for
+  that shape is the main prerequisite; preemptible capacity is not suitable for long replays.
+- A single 24 GB L4 can run the prototype on small models while quota is arranged.
+- The model weights are public, so no Hugging Face token is needed to download them.
 
 ## 5. Cost per 1k trajectories
 
@@ -107,12 +97,12 @@ cost = tokens per trajectory x 1000 / prefill tok/s / 3600 x $/hr
 | 30k tok/s (central) | 1.5 h | **~$128** |
 | 15k tok/s | 3.0 h | ~$256 |
 
-Add ~$10 per job start for loading 510 GB from GCS, and ~$0.16/month to store the activations.
-For scale: the same tokens as Sail input cost $0.034/M x 163M = $5.5, so owning the activations
-costs ~25x the API price of reading them. Naive per-turn replay would be ~$7k per 1k. The first
-real run measures tok/s and replaces this table.
+Add ~$10 per job start for loading 510 GB from storage, and ~$0.16/month to store the activations.
+For scale, reading the same tokens through a model API costs a small fraction of this, so owning
+the activations is only worth it if the steering experiments need them. Naive per-turn replay
+would cost far more. The first real run measures tok/s and replaces this table.
 
-## 6. Paired swarms to contrast pairs (item 57)
+## 6. Paired swarms to contrast pairs
 
 1. Run N agents (N=4) on the same `task_id` and the same benchmark item, all with the same model
    and settings. Prefer forked swarms: share messages 0..k, then branch.
@@ -131,7 +121,7 @@ real run measures tok/s and replaces this table.
    held-out benchmark items, and sweep alpha. Sail cannot add activations, so this needs the same
    GPU box.
 
-## 7. Feeding LoRA (item 55)
+## 7. Feeding LoRA
 
 A constant steering vector is not a LoRA. Plan:
 - Steering distillation: train a LoRA so the unsteered model matches the steered model
@@ -143,8 +133,8 @@ A constant steering vector is not a LoRA. Plan:
 - Each LoRA is one iteration: fixed compute and time budget, scored on the benchmarks with speed,
   $ and quality, and the best is promoted. Activations from each new iteration are replayed again,
   because directions drift as the weights change.
-- Open item: Sail LoRA serving for V4.1 Flash is not confirmed anywhere in this repo. Ask Sail
-  about supported target modules and rank before training.
+- Open item: LoRA serving for this model is not confirmed anywhere in this repo. Confirm supported
+  target modules and rank before training.
 
 Prototype usage: `replay_activations.py selftest | replay --manifest m.jsonl --out acts --layers 8,16
 | contrast --acts acts --out steer.safetensors`. Tested with torch 2.16, transformers 5.27, CPU.
