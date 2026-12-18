@@ -2,12 +2,12 @@
 name = "nibsh"
 version = "0.2.15"
 edition = "2021"
-description = "nib: a minimal agent loop. One shell tool, an editable transcript, a cost meter."
+description = "The Bitter Lesson for AI agents: a minimal coding-agent harness with one bash tool, editable transcripts, a cost meter and swarms."
 license = "MIT"
 repository = "https://github.com/getnib/nib"
 homepage = "https://getnib.github.io/nib/"
 readme = "README.md"
-keywords = ["ai", "agent", "llm", "cli", "rust"]
+keywords = ["coding-agent", "agent-harness", "ai-agents", "llm", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
