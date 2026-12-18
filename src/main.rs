@@ -8191,6 +8191,9 @@ impl Agent {
                 if matches!(status.as_str(), "completed" | "incomplete" | "failed" | "cancelled" | "canceled" | "expired") {
                     break;
                 }
+                if self.request_timeout_for_budget().is_none() {
+                    return Err(format!("max_minutes budget exhausted while Sail response {id} was {status}"));
+                }
                 if poll_start.elapsed() > queue_timeout {
                     return Err(format!(
                         "Sail response {id} still {status} after {}s; it keeps running server-side",
