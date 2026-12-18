@@ -4,6 +4,7 @@
 
 - **Public face & release packaging:** README leads with the demo GIF and one link row (website, walkthrough, docs, CLI reference, benchmarks, verified results, knowledge graph, changelog); landing page fixes stale "ten primitives" copy and links the walkthrough and trace pages; trace/walkthrough links to removed examples point to the `v0.2.1` tag. Linux release binaries are built on Ubuntu 22.04 (glibc 2.35+, runs on Debian 12) instead of Ubuntu 24.04; Windows arm64 (`aarch64-pc-windows-msvc`) binaries are published and `install.ps1` picks x86_64 or arm64 from `PROCESSOR_ARCHITECTURE`; `install.sh` fails clearly when a downloaded binary cannot run on the host.
 - **Examples:** `examples/kg/watch.py` maps new git commits to components (plus transitive `depends_on` dependents) and writes idempotent `run` events; `examples/skills/bug-hunting/SKILL.md` drives the five-stage target → detect → validate → reproduce → patch loop with `examples/kg/kg.py`.
+- **Goal-met detection:** when a chat has an active goal and its final reply has `<!-- GOAL_COMPLETE -->` on a line of its own, nib marks the goal `done`; `<!-- GOAL_CANCELLED -->` clears it. A goal file with the line `<!-- nib:ongoing -->` (an ongoing north star) is never closed by a marker. Paused or done goals are left alone. The system prompt tells the agent about both markers, and each change is logged as a `goal_marker` event.
 
 ## v0.2.15
 
