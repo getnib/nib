@@ -6079,6 +6079,28 @@ enum CodexDirectErr {
     Fatal(String),
 }
 
+/// Cumulative wall-clock split for the meter, carried across runs in meta.json.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Timing {
+    /// Active time of earlier runs; the current run adds `start.elapsed()`.
+    active_prev_ms: u64,
+    model_ms: u64,
+    queue_ms: u64,
+    tool_ms: u64,
+}
+
+impl Timing {
+    fn from_meta(meta: &Value) -> Self {
+        let f = |k: &str| meta[k].as_u64().unwrap_or(0);
+        Timing {
+            active_prev_ms: f("time_active_ms"),
+            model_ms: f("time_model_ms"),
+            queue_ms: f("time_queue_ms"),
+            tool_ms: f("time_tool_ms"),
+        }
+    }
+}
+
 struct TurnUsage {
     pi: u64,
     pc: u64,
@@ -6138,6 +6160,7 @@ struct Agent {
     /// The tail of `msgs` that is not on disk yet.
     pending: Vec<Value>,
     turn: u64,
+    timing: Timing,
     tok_in: u64,
     tok_out: u64,
     tok_cached: u64,
@@ -6600,6 +6623,8 @@ impl Agent {
             "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
             "cost_usd": self.cost, "api_cost_usd": self.api_cost, "opencode_allowance_usd": self.opencode_allowance_usd, "cost_basis": cost_basis,
             "elapsed_s": self.start.elapsed().as_secs(), "age_s": self.age_s(),
+            "time_active_ms": self.timing.active_prev_ms + self.start.elapsed().as_millis() as u64,
+            "time_model_ms": self.timing.model_ms, "time_queue_ms": self.timing.queue_ms, "time_tool_ms": self.timing.tool_ms, "turns_n": self.turn,
             "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
             "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
@@ -8973,9 +8998,17 @@ impl Agent {
             let mut poll_errors = 0u32;
             let mut seen_status = String::new();
             let poll_start = Instant::now();
+            let mut queued_since: Option<Instant> = None;
             loop {
                 let status = obj["status"].as_str().unwrap_or("").to_string();
                 if status != seen_status {
+                    // Time a flex job spends in `queued`, as seen by polling.
+                    if let Some(q) = queued_since.take() {
+                        self.timing.queue_ms += q.elapsed().as_millis() as u64;
+                    }
+                    if status == "queued" {
+                        queued_since = Some(Instant::now());
+                    }
                     self.event(
                         "sail_status",
                         json!({"id": id, "status": status, "elapsed_ms": started.elapsed().as_millis() as u64}),
@@ -9592,7 +9625,10 @@ impl Agent {
                     }),
                 );
             }
-            let (resp, streamed) = match self.call_model() {
+            let model_t0 = Instant::now();
+            let model_res = self.call_model();
+            self.timing.model_ms += model_t0.elapsed().as_millis() as u64;
+            let (resp, streamed) = match model_res {
                 Ok(v) => {
                     reverted_edit = false;
                     self.sync_last_good_transcript();
@@ -10201,6 +10237,7 @@ impl Agent {
                 } else {
                     format!("error: unknown tool {}; tools are bash and view_image (plus configured MCP tools)", f["name"])
                 };
+                self.timing.tool_ms += t0.elapsed().as_millis() as u64;
                 if self.acp_sink.is_some() {
                     let status = if out.contains("[exit ") || out.starts_with("error:") {
                         "failed"
@@ -10872,6 +10909,7 @@ fn open_agent_with_state(
         last_good_len: None,
         pending: vec![],
         turn: prev_meta["turn"].as_u64().unwrap_or(0),
+        timing: Timing::from_meta(&prev_meta),
         tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
         tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
         tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
@@ -11000,6 +11038,7 @@ fn open_ephemeral_agent_with_state(
         last_good_len: None,
         pending: vec![],
         turn: 0,
+        timing: Timing::default(),
         tok_in: 0,
         tok_out: 0,
         tok_cached: 0,
@@ -14140,6 +14179,7 @@ mod tests {
             last_good_len: None,
             pending: vec![],
             turn: 0,
+            timing: Timing::default(),
             tok_in: 0,
             tok_out: 0,
             tok_cached: 0,
@@ -23146,7 +23186,34 @@ Keep builds green.
         assert_eq!(agent.tok_cached, 1000);
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("\"sail_response\""), "events: {ev}");
-        assert_eq!(read_meta(&dir)["status"], "stopped");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "stopped");
+        // Timing split: every field present, parts never exceed the whole.
+        let t = |k: &str| {
+            meta[k]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{k} missing: {meta}"))
+        };
+        assert_eq!(t("turns_n"), 2);
+        assert!(t("time_queue_ms") <= t("time_model_ms"));
+        assert!(t("time_model_ms") + t("time_tool_ms") <= t("time_active_ms"));
+        assert_eq!(Timing::from_meta(&meta).model_ms, t("time_model_ms"));
+    }
+
+    #[test]
+    fn timing_carries_across_runs_from_meta() {
+        let meta = json!({"time_active_ms": 50, "time_model_ms": 30, "time_queue_ms": 7, "time_tool_ms": 9});
+        let t = Timing::from_meta(&meta);
+        assert_eq!(
+            t,
+            Timing {
+                active_prev_ms: 50,
+                model_ms: 30,
+                queue_ms: 7,
+                tool_ms: 9
+            }
+        );
+        assert_eq!(Timing::from_meta(&json!({})), Timing::default());
     }
 
     #[test]

@@ -18,7 +18,7 @@ gap; **drop candidate** = another primitive already covers it.
 | 1 | **nib** (spawn) | `nib -n <name> [-m MODEL] "task" &` | Start a sub-agent under itself with any configured model. The child records the spawner as `parent` (from `NIB_AGENT`). | `main`, `cmd_task`, `open_agent_with_state` in `src/main.rs` | live |
 | 2 | **Ping** | `nib -n <existing> "msg"` | Message any agent: parent, child or peer. A running agent gets it before its next step; a stopped one resumes with it. | `send_ping`, `cmd_task` | live |
 | 3 | **Registry** (org tree) | `.nib/agents.jsonl`: name, pid, `parent`, task, status, goal, next wake | See every agent and the parent/child tree. Reparent a stopped agent by editing `parent` in its `meta.json`; the next run keeps it, and a ping from a peer never reparents it. | `registry_set`, `registry_entry` | live (reparent of a *running* agent: partial, the agent rewrites its own `parent` every step) |
-| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten every step | Read its own and any other agent's tokens, cached tokens, `cost_usd`, `api_cost_usd`, `cache_hit_pct`, `ctx_pct`, `elapsed_s`, `age_s`, per-model totals. Sum a subtree with `jq` over the registry. | `Agent::save` | live (timing is coarse, see below) |
+| 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten every step | Read its own and any other agent's tokens, cached tokens, `cost_usd`, `api_cost_usd`, `cache_hit_pct`, `ctx_pct`, `elapsed_s`, `age_s`, per-model totals. Sum a subtree with `jq` over the registry. | `Agent::save` | live (timing split below) |
 | 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl` under `transcript.lock` | Edit its own chat (or another agent's): compact, drop, rewrite turns. Re-read before every model step; edits are logged to `events.jsonl` and `meta.json`. | `sync_transcript`, `read_transcript` | live |
 | 6 | **AGENTS.md** | project and `.nib/agents/<name>/AGENTS.md` | Edit its own prompt and rules; reloaded every step. A spawner can write a child's rules before starting it. | `agents_md_block_in_mode` | live |
 | 7 | **Skills** | `SKILL.md` folders | Name and description go in the system message; the body is read on demand. | `find_skills_in`, `skills_block` | live (drop candidate: an AGENTS.md list of paths does the same) |
@@ -49,21 +49,19 @@ gap; **drop candidate** = another primitive already covers it.
 | Advisor call | advisor tool, or #1 as a one-shot `--no-tools` run |
 | Knowledge graph, dream, lanes, floors | concepts, not primitives ([CONCEPTS.md](CONCEPTS.md)) |
 
-## Meter timing: what is recorded and the minimal gap
+## Meter timing
 
-Recorded today: `elapsed_s` (this run), `age_s` (since first start),
-`started`, `updated_ms`, and for Sail flex turns a `latency_ms` and queue
-status in `events.jsonl`. Not recorded: time split between model and tools,
-time to first token, and flex queue wait in `meta.json`. Minimal proposed
-fields, all cumulative except the `last_*` pair:
+`meta.json` records, cumulative across runs of the agent:
 
-- `model_ms`: wall time inside model calls
-- `tool_ms`: wall time inside `bash` (and advisor) calls
-- `queue_ms`: time a flex job waited before running
-- `last_turn_ms`, `last_ttft_ms`: wall time and time to first token of the last model call (`null` when the provider does not stream)
+- `time_active_ms`: wall time the agent was running
+- `time_model_ms`: wall time inside model calls (includes flex queue wait)
+- `time_queue_ms`: time a Sail flex job sat in `queued`, as seen by polling
+- `time_tool_ms`: wall time inside tool calls (bash, view_image, advisor, MCP)
+- `turns_n`: model turns
 
-These five let autoresearch optimize latency beside cost and quality without
-parsing event logs.
+Plus `elapsed_s` (this run), `age_s`, `started`, `updated_ms`. Not recorded:
+time to first token (Sail flex does not stream). Readers no longer need to
+parse `events.jsonl` for time.
 
 ## Removed in 0.2.15
 
