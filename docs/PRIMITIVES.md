@@ -23,12 +23,12 @@ gap; **drop candidate** = another primitive already covers it.
 | 6 | **AGENTS.md** | project and `.nib/agents/<name>/AGENTS.md` | Edit its own prompt and rules; reloaded every step. A spawner can write a child's rules before starting it. | `agents_md_block_in_mode` | live |
 | 7 | **Skills** | `SKILL.md` folders | Name and description go in the system message; the body is read on demand. | `find_skills_in`, `skills_block` | live (drop candidate: an AGENTS.md list of paths does the same) |
 | 8 | **MCP** | MCP settings file | Extra tools beside `bash`. | `src/mcp.rs` | live (drop candidate: `bash` can call the same servers' CLIs) |
-| 9 | **Bash tool + model config** | `bash(command, timeout_s?, background?)`; `-m`, `.nib/config.json`, `providers.txt`, `model_cmd` | The only built-in tool. Model APIs are pluggable config: OpenAI-compatible chat, Anthropic messages, Responses API (Sail flex), or any `model_cmd`. | `Agent::bash`, `call_model`, `resolve_provider_with` | live |
+| 9 | **Bash tool + model config** | `bash(command, timeout_s?, background?)`; `-m`, `.nib/config.json`, `providers.txt`, `model_cmd` | `bash` is the main built-in tool; `view_image(path)` lets the model look at an image file. Model APIs are pluggable config: OpenAI-compatible chat, Anthropic messages, Responses API (Sail flex), or any `model_cmd`. | `Agent::bash`, `call_model`, `resolve_provider_with` | live |
 | 10 | **ACP** | `nib --acp` (JSON-RPC over stdio) | Lets an editor or orchestrator drive the agent and read or set its goal and wake. | `run_acp_loop` | live |
 | 11 | **Goal** | `.nib/agents/<name>/goal.md`; `nib goal`; ACP `session/set_goal` | Edit its own goal and status (`active`/`done`/`paused`). No reminders: an update arrives once as a user message. | `cmd_goal`, `update_goal_state_in` | live (CLI is a thin wrapper over the file plus a ping) |
 | 12 | **Self-Wake** | `.nib/agents/<name>/wake.json`; `nib wake --at/--in` | Schedule one future turn. One-shot only; any incoming message cancels it. In a Sailbox the wake is backed by Sail's native scheduled wake, so the box can sleep; standalone `nib` uses a detached one-shot timer (`NIB_EXTERNAL_WAKE_SCHEDULER=1` hands timing to a host). | `cmd_wake`, `set_wake_state_in`, `run_wake_wait` | live (Sail backend in progress) |
 
-## Built-in tool beside bash
+## Other built-in tool
 
 | Tool | Interface | Status |
 |---|---|---|
@@ -39,7 +39,8 @@ gap; **drop candidate** = another primitive already covers it.
 | What an agent needs | Primitive(s) |
 |---|---|
 | Edit its own chat: transcript, goal, prompt | #5, #11, #6 |
-| Edit its title or notes | files in its agent folder (`notes.md`, any file); a display title is the orchestrator's field, not a harness primitive |
+| Edit its notes | any file in its agent folder (e.g. `notes.md`) |
+| Edit its title | **missing**: the title is set once at spawn by the orchestrator and has no rename. Proposed: the orchestrator shows `.nib/agents/<name>/title` when present, so it stays a file and not a primitive |
 | Spawn child nibs with a model choice | #1 with `-m` |
 | Org structure, reparent | #3 (`parent`), edit `meta.json` while stopped |
 | Read its own meter and its subtree's | #4 + #3 |
