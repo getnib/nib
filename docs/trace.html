@@ -119,8 +119,8 @@
       </a>
       <nav class="nav">
         <a href="./">Overview</a>
-        <a href="https://github.com/getnib/nib/tree/main/recipes">Recipes</a>
-        <a href="https://github.com/getnib/nib/tree/main/examples/recorded-trace">Reproduce</a>
+        <a href="https://github.com/getnib/nib/tree/main/docs">Docs</a>
+        <a href="https://github.com/getnib/nib/tree/v0.2.1/examples/recorded-trace">Reproduce (v0.2.1)</a>
         <a class="btn" href="https://github.com/getnib/nib">★ Star on GitHub</a>
       </nav>
     </header>
@@ -133,7 +133,7 @@
     </p>
     <p class="lead">
       Captured by running the real <code>nib 0.2.1</code> binary against a local mock OpenAI server
-      (<code>examples/recorded-trace/reproduce.py</code>). In Turn 3, the agent prunes a noisy 25 KB build log
+      (<code>examples/recorded-trace/reproduce.py</code>, from the v0.2.1 tree). In Turn 3, the agent prunes a noisy 25 KB build log
       directly from <code>.nib/agents/main/transcript.json</code> via <code>bash</code>, shrinking Turn 4's
       outbound HTTP request by <strong>91.0%</strong> before fixing the bug.
     </p>
@@ -141,7 +141,7 @@
     <div class="notice">
       <strong>Scope note:</strong> All bash executions, files, events, and HTTP payload byte counts below are real outputs from
       <code>nib 0.2.1</code> executed inside <code>reproduce.py</code> against a deterministic <code>127.0.0.1</code> harness
-      (zero live LLM API key required). Run <code>python3 examples/recorded-trace/reproduce.py</code> in the repo to verify every byte locally.
+      (zero live LLM API key required). The example lived in the v0.2.1 tree (main keeps only core primitives); check out <code>v0.2.1</code> and run <code>python3 examples/recorded-trace/reproduce.py</code> to verify every byte locally.
     </div>
 
     <div class="stats">
@@ -168,7 +168,7 @@
 
     <footer>
       <span>Deterministic harness trace on nib 0.2.1 · MIT License</span>
-      <span><a href="https://github.com/getnib/nib/blob/main/examples/recorded-trace/reproduce.py">examples/recorded-trace/reproduce.py</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
+      <span><a href="https://github.com/getnib/nib/blob/v0.2.1/examples/recorded-trace/reproduce.py">examples/recorded-trace/reproduce.py</a> · <a href="https://x.com/0xcindersec">@0xcindersec</a></span>
     </footer>
   </div>
 
@@ -335,8 +335,9 @@
           <h2 style="margin-top:20px;">Reproduce Locally (Zero API Key)</h2>
           <pre class="code mono">git clone https://github.com/getnib/nib
 cd nib
+git checkout v0.2.1
 cargo build --release --locked
-NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py --out examples/recorded-trace/trace</pre>
+NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py --out /tmp/nib-trace</pre>
         </div>`;
     }
 
