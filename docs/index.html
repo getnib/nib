@@ -199,6 +199,11 @@
       flex-shrink: 0;
     }
     .copy-btn:hover { border-color: var(--nib-amber); color: var(--nib-amber); }
+    @media (max-width: 640px) {
+      .install-box { flex-wrap: wrap; }
+      .install-cmd { white-space: normal; overflow-wrap: anywhere; overflow-x: visible; flex: 1 1 100%; order: 2; }
+      .copy-btn { order: 1; margin-left: auto; }
+    }
 
     .stats {
       display: grid;
