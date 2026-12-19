@@ -2872,8 +2872,8 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "model_cmd": env_model_cmd(get_env("NIB_MODEL_CMD")),
         "prompt_cache": true,
         "no_tools": false,
-        "context_window": 200000,
-        "context_warn_pct": 80,
+        "context_window": 150000,
+        "context_warn_pct": 67,
         "require_wake_decision": get_env("NIB_REQUIRE_WAKE_DECISION")
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => Some(false),
@@ -2887,7 +2887,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "max_minutes": 0.0,
         "timeout_s": 120,
         "max_timeout_s": 3600,
-        "output_max_chars": 40000,
+        "output_max_chars": 32000,
         "price_in_per_m": 0.0,
         "price_out_per_m": 0.0,
         "request_timeout_s": 600
@@ -6447,7 +6447,7 @@ impl Agent {
         self.cfg["context_warn_pct"]
             .as_f64()
             .or_else(|| self.cfg["context_warn_pct"].as_u64().map(|n| n as f64))
-            .unwrap_or(80.0)
+            .unwrap_or(67.0)
     }
 
     fn context_warning_active(&self) -> bool {
@@ -7018,7 +7018,7 @@ impl Agent {
             let _ = env::set_current_dir(&self.root);
         }
         let raw = fs::read(&out_path).unwrap_or_default();
-        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(40000) as usize;
+        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(32000) as usize;
         let mut res = format_truncated_tool_output(&raw, max, &out_path);
         if raw.len() <= max {
             let _ = fs::remove_file(&out_path);
@@ -9209,7 +9209,75 @@ impl Agent {
         Err(last)
     }
 
+
+    /// Ram 12:3x AM PT cost plan: compact at ~100k, hard-cap at 150k. When the context reaches the
+    /// window, hand off to a fresh context automatically instead of sending a huge prompt (or dying
+    /// with context_overflow): keep the system messages and the most recent turns that fit in half
+    /// the window, write handoff.md (goal + last assistant summary), and record an event.
+    fn auto_handoff_if_over_cap(&mut self) -> bool {
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0) as usize;
+        if win == 0 || self.ctx == 0 || (self.ctx as usize) < win {
+            return false;
+        }
+        let old_pct = self.ctx_pct();
+        let keep_chars = (win / 2).saturating_mul(4);
+        let last_assistant = self
+            .msgs
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .map(|m| {
+                m["content"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| m["content"].to_string())
+            })
+            .unwrap_or_default();
+        let goal = fs::read_to_string(self.dir.join("goal.md")).unwrap_or_default();
+        let wake_reason = self.cfg["next_wake_reason"].as_str().unwrap_or("").to_string();
+        let handoff = format!(
+            "# Handoff (auto, context {:.0}% full)\n\nGoal:\n{}\n\nNext wake reason: {}\n\nLast assistant message (tail):\n{}\n",
+            old_pct,
+            truncate(&goal, 2000),
+            wake_reason,
+            truncate(&last_assistant, 4000)
+        );
+        write_atomic(&self.dir.join("handoff.md"), &handoff);
+        let mut start = 0usize;
+        let mut new_msgs: Vec<Value> = Vec::new();
+        while start < self.msgs.len() && self.msgs[start]["role"] == "system" {
+            new_msgs.push(self.msgs[start].clone());
+            start += 1;
+        }
+        let mut tail: Vec<Value> = Vec::new();
+        let mut size = 0usize;
+        for m in self.msgs[start..].iter().rev() {
+            let s = m.to_string().len();
+            if !tail.is_empty() && size + s > keep_chars {
+                break;
+            }
+            tail.push(m.clone());
+            size += s;
+        }
+        tail.reverse();
+        new_msgs.push(json!({"role": "user", "content": format!(
+            "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
+            old_pct, win, self.ctx, size / 4, self.dir.join("handoff.md").display(), self.dir.display())}));
+        new_msgs.extend(tail);
+        self.msgs = new_msgs;
+        self.disk = transcript_to_jsonl(&self.msgs);
+        write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
+        self.ctx = size / 4;
+        self.compacted_since_usage = true;
+        self.event(
+            "auto_handoff",
+            json!({"from_pct": old_pct, "kept_tokens": size / 4, "window": win}),
+        );
+        true
+    }
+
     fn call_model(&mut self) -> Result<(Value, bool), String> {
+        self.auto_handoff_if_over_cap();
         self.last_opencode_meta = None;
         let mut indicator =
             ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
@@ -10304,7 +10372,7 @@ impl Agent {
                             Ok(s) => s,
                             Err(e) => format!("error: {e}"),
                         };
-                        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(40000) as usize;
+                        let max = self.cfg["output_max_chars"].as_u64().unwrap_or(32000) as usize;
                         if raw_out.len() > max {
                             self.bg += 1;
                             let out_path = self
@@ -19504,7 +19572,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
     #[test]
     fn test_inferred_context_window_and_output_cap() {
         let defs = defaults_with(&|_| None);
-        assert_eq!(defs["output_max_chars"], 40000);
+        assert_eq!(defs["output_max_chars"], 32000);
 
         let tmp = TempDir::new("ctx-infer");
         let root = &tmp.0;
@@ -21382,8 +21450,9 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         let dir = agents_dir(root).join("cw");
         fs::create_dir_all(dir.join("inbox")).unwrap();
         let mut cfg = defaults();
+        assert_eq!(cfg["context_warn_pct"], 67);
         cfg["context_window"] = json!(100_000);
-        assert_eq!(cfg["context_warn_pct"], 80);
+        cfg["context_warn_pct"] = json!(80);
 
         let mut ag = test_agent(
             dir.clone(),
