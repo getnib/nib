@@ -191,6 +191,8 @@ jobs:
       - name: Publish the draft release now that all assets are uploaded
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so tell gh which repo to edit.
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           gh release edit "$TAG" --draft=false --latest
