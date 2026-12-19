@@ -53,3 +53,12 @@ Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` margi
 - **Practical rule for transcript edits & self-wake:** Never mutate static prefix turns unnecessarily — editing turn `k` invalidates only suffix `>= k`. Wakes within TTL (`<5m`) reuse warm cache; longer self-wakes (`15m–2h`) cold-rebuild the prefix once, so compact noisy completed turns *before* a long sleep when context is large.
 
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
+
+## One box per agent · the owner, December 18, 2026 (10:5x PM PT)
+
+Every agent (CEO, platform lead, hunter, swarm worker) runs in its own Sailbox. Never pack many agents onto one box again. Idle boxes sleep between turns (under 1c/h when idle); spawn creates a box for the agent, and agents never share a box. One agent = one box = one wake.
+
+## Always use history · the owner, December 18, 2026 (10:5x PM PT)
+
+Before validating or picking ideas, search past work: the knowledge graph (`kg/<org>/`), post-mortems, past verdicts and refutations, dashboard iterations and previous reports and payouts. Ask "was this refuted before? fixed upstream? what worked and paid?" Cite the history you checked in every packet and iteration.
+
