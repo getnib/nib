@@ -13547,6 +13547,19 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     a.run()
 }
 
+/// Print a line to stdout, ignoring a closed pipe (`nib goal | head`).
+/// `println!` panics on EPIPE, which is fatal for a CLI piped into `head`.
+macro_rules! outln {
+    () => {{
+        use std::io::Write;
+        let _ = writeln!(io::stdout().lock());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(io::stdout().lock(), $($arg)*);
+    }};
+}
+
 fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut name = parent.clone().unwrap_or_else(|| "main".to_string());
     let mut status: Option<String> = None;
@@ -13559,7 +13572,7 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         let a = &args[i];
         match a.as_str() {
             "-h" | "--help" => {
-                println!("usage: nib goal [-n NAME] [--status active|done|paused | --clear] [--no-ping] [--json] [text|@file|-]");
+                outln!("usage: nib goal [-n NAME] [--status active|done|paused | --clear] [--no-ping] [--json] [text|@file|-]");
                 return 0;
             }
             "-n" | "--name" => {
@@ -13609,7 +13622,7 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         let (goal, goal_status, goal_file) = read_goal_state(&dir, &name);
         let wake = read_wake_state(&dir);
         if json_out {
-            println!(
+            outln!(
                 "{}",
                 json!({
                     "name": name,
@@ -13622,13 +13635,13 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 })
             );
         } else if let Some(g) = goal {
-            println!(
+            outln!(
                 "{} ({}):\n{g}",
                 goal_file.unwrap_or_else(|| GOAL_FILE.into()),
                 goal_status.unwrap_or_else(|| "active".into())
             );
         } else {
-            println!("(no goal set for {name})");
+            outln!("(no goal set for {name})");
         }
         return 0;
     }
@@ -13652,11 +13665,11 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     )
     .unwrap_or_else(|e| die(&e));
     if json_out {
-        println!("{res}");
+        outln!("{res}");
     } else if res["goal"].is_null() {
-        println!("nib: cleared goal for {name}");
+        outln!("nib: cleared goal for {name}");
     } else {
-        println!(
+        outln!(
             "nib: goal saved for {name} (status={}) -> {}",
             res["goalStatus"].as_str().unwrap_or("active"),
             res["goalFile"].as_str().unwrap_or(GOAL_FILE)
@@ -13706,10 +13719,10 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
         match a.as_str() {
             "-h" | "--help" => {
-                println!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
-                println!();
-                println!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
-                println!("Any incoming external message cancels a pending wake automatically.");
+                outln!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
+                outln!();
+                outln!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
+                outln!("Any incoming external message cancels a pending wake automatically.");
                 return 0;
             }
             "-n" | "--name" => {
@@ -13795,11 +13808,11 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
         let wake = read_wake_state(&dir);
         if json_out {
-            println!("{}", wake_rpc_payload(&name, wake.as_ref()));
+            outln!("{}", wake_rpc_payload(&name, wake.as_ref()));
         } else if let Some(w) = wake {
-            println!("{}", format_wake_line(&w, now_ms() as u64));
+            outln!("{}", format_wake_line(&w, now_ms() as u64));
         } else {
-            println!("(no wake scheduled for {name})");
+            outln!("(no wake scheduled for {name})");
         }
         return 0;
     }
@@ -13809,9 +13822,9 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             return fail(&e);
         }
         if json_out {
-            println!("{}", wake_rpc_payload(&name, None));
+            outln!("{}", wake_rpc_payload(&name, None));
         } else {
-            println!("nib: cleared wake for {name}");
+            outln!("nib: cleared wake for {name}");
         }
         return 0;
     }
@@ -14190,6 +14203,10 @@ fn cmd_advisor_relay(args: &[String]) -> i32 {
     }
 }
 
+fn stdout_line(s: &str) {
+    outln!("{s}");
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
@@ -14204,7 +14221,7 @@ fn main() {
             }
         }
         Some("-h") | Some("--help") => {
-            println!("{HELP}");
+            stdout_line(HELP);
             0
         }
         Some("-i") | Some("--interactive") => cmd_interactive(&root, &args[1..], parent),
@@ -14215,7 +14232,7 @@ fn main() {
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
         Some("-V") | Some("--version") => {
-            println!("nib {}", env!("CARGO_PKG_VERSION"));
+            stdout_line(&format!("nib {}", env!("CARGO_PKG_VERSION")));
             0
         }
         // Interactive when there is no task and a person is at the terminal; otherwise a task run.
