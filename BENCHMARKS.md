@@ -50,6 +50,18 @@ removed by the prefix-preserving fixes that shipped in `40661e1`. A paired **SWE
 run (`n=500`, `nib@d2fc6ce`) is listed as a cost note only in [docs/PROOF.md](docs/PROOF.md): same
 raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
 
+### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs official OpenCode (2026-12-19)
+
+Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier; directional only — not a pre-registered Harbor cohort). Passes and cost were recomputed by an independent QC pass from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`).
+
+| Harness | Cap | Solved | Score | API cost / task | Delta |
+| --- | --- | ---: | ---: | ---: | --- |
+| official `opencode` 1.17.12 | 300s | 4/8 | 0.5 | $0.0272 | — |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 300s | **8/8** | **1.0** | $0.0183 | **+0.5, −33% cost** |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 480s | **8/8** | **1.0** | **$0.0173** | **+0.5, −36% cost** |
+
+Prior `nib 0.2.14`: 8/8 at $0.0201 (480s). Sources: `kg/nib/bench/events/20261219T130553Z-nib-bench-v0.3.0-devsplit8.jsonl`, `…140553Z-nib-bench-v0.3.0-b300.jsonl`, `…181258Z-nib-bench-opencode-b300.jsonl`.
+
 ### 1. Terminal-Bench 4.1 — 5-Task Smoke Baseline (Pre-Fix vs Official CLIs)
 
 Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pass rate, actual API cost (`$`), cache hit rate, and latency prior to applying our session-resumption (`01cb947`) and Codex/multimodal (`fbdc0d8`) fixes to TB 4.1:

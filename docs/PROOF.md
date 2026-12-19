@@ -9,6 +9,7 @@ honest gaps still are.
 
 | Benchmark | Model / pair | n | `nib` | incumbent | Delta | API cost / task | Cache hit |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
+| Dev split `nib-dev-split-8` (`nib@0.3.0`; QC-recomputed) | DeepSeek V4.1 Flash (Sail flex) | 8 | **8/8 (1.0)** | opencode 1.17.12: 4/8 (0.5) | **+0.5** | $0.0183 vs $0.0272 (**−33%**; 480s cap $0.0173) | n/a |
 | Terminal-Bench 4.1 CPU (full cohort, `nib@64f9266`) | Codex `GPT-6.3 Astra` | 59 | **38/59 (64.41%)** | 35/59 (59.32%) | **+5.08 pp** | $1.1625 vs $1.1336 (+2.6%) | see BENCHMARKS.md |
 | CWE-Bench Public `collinear-ai/cwe-bench@2.0` (full, `nib@40661e1`) | Codex `GPT-6.3 Astra` | 100 | **61/100 (61.0%)** | 55/100 (55.0%) | **+6.0 pp** | $0.98 vs $0.95 (+2.6%) | 94.6% vs 96.4% |
 | CWE-Bench Public (full, `nib@f70bac1`) | Antigravity `Gemini 4 Neon` | 100 | 61/100 (61.0%) | 61/100 (61.0%) | 0 | $1.48 vs $1.62 (**−8.5%**) | 93.1% vs 93.3% |

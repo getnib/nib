@@ -200,6 +200,16 @@ Same frontier model, swap only the harness in [Harbor](https://github.com/harbor
 
 **Why we track actual usage cost, cache hit %, and latency:** Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` (as shown in our pre-fix vs post-fix TB 4.1 smoke and by the `94.6%` vs `96.4%` Codex cache gap).
 
+- **Dev split, same model (`nib-dev-split-8`, `n=8`, `DeepSeek-V4.1-Flash-1214` via Sail flex; paired, verified from per-task results):**
+
+  | Harness | Cap | Solved | Score | API cost / task |
+  | --- | --- | --- | --- | --- |
+  | official `opencode` 1.17.12 | 300s | 4/8 | 0.5 | $0.0272 |
+  | `nib 0.3.0` | 300s | **8/8** | **1.0** | $0.0183 (**−33%**) |
+  | `nib 0.3.0` | 480s | **8/8** | **1.0** | **$0.0173** (**−36%**) |
+
+  Small dev split (`n=8`) — directional, not a headline cohort; full Harbor cohorts below.
+
 - **CWE-Bench Public — Codex (`GPT-6.3 Astra`, Full `100/100` Paired):** **`61/100` (`61.0%`)** vs `55/100` (`55.0%`, **`+6.0 pp`**, `61/89` vs `55/89` evaluable, `56/83` vs `50/83` clean, `9-3`, `0` refusals vs `6`); API cost **`$97.68` vs `$95.20` (`+2.6%`)** at `94.6%` vs `96.4%` cache hit (`83.30M` vs `100.19M` `tok_in`, `-16.9%`); wall `24,399s` vs `23,401s` (`+4.3%`).
 - **CWE-Bench Public — Antigravity (`Gemini 4 Neon`, Full `100/100` Paired):** **`61/100`** vs `61/100` (`61/91` clean each); API cost **`$148.23` vs `$162.06` (`-8.5%`)** at `93.1%` vs `93.3%` cache hit; wall `50,651s` vs `46,192s` (`+9.7%`).
 - **CWE-Bench Public — Claude Code (`Opus 5.5`, `10/100` Paired, `90` Remaining):** `6/10` (`6/9` clean, `1` err) vs `7/10`; API cost `$11.25` 5m / `$13.16` rep vs `$13.04` at `96.5%` vs `97.0%` cache hit; wall `4,064s` vs `3,877s`.
