@@ -1,6 +1,6 @@
 [package]
 name = "nibsh"
-version = "0.2.15"
+version = "0.3.0"
 edition = "2021"
 description = "The Bitter Lesson for AI agents: a minimal coding-agent harness with bash and view_image tools, editable transcripts, a cost meter and swarms."
 license = "MIT"
@@ -22,9 +22,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 url = "2"
 webpki-roots = "0.26"
+ctrlc = "3.4"
+command-group = "2.1"
+fs4 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { version = "0.38", features = ["fs", "process", "stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+process_alive = "0.2"
 
 [profile.release]
 opt-level = 3

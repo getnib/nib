@@ -7,7 +7,7 @@
 1. **Primitives earn their place.** Add code only where bash cannot do it cheaply: run a model loop, reach an agent that has exited, and know who is running. Inboxes, roles, swarms, compaction and history are files and conventions.
 2. **State is a plain file.** Anything `nib` writes must be readable and editable with `cat`, `jq` and a text editor. `nib` owns `.nib/agents/` and `.nib/agents.jsonl`; the rest of `.nib/` belongs to the project.
 3. **The model manages itself.** No hooks, no goal loops and no built-in compaction. The agent reads and edits its own transcript.
-4. **Minimal dependencies.** Keep `Cargo.toml` lean: `serde_json`, `ureq`, `base64`, `rustls`, `rustls-pki-types`, `url`, `webpki-roots` (and `libc` on Unix). Do not pull in async runtimes, TUI frameworks or provider SDKs.
+4. **Minimal dependencies.** Keep `Cargo.toml` lean: `serde_json`, `ureq`, `base64`, `rustls`, `rustls-pki-types`, `url`, `webpki-roots`, plus the safe platform crates `ctrlc`, `command-group`, `fs4`, `rustix` (Unix) and `process_alive` (Windows). `src/` is safe Rust only (`#![forbid(unsafe_code)]`). Do not pull in async runtimes, TUI frameworks or provider SDKs.
 
 ## Local Development
 
