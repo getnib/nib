@@ -77,13 +77,13 @@ The same state is managed with `nib wake --in 15m --reason "..."`, `nib wake --c
 
 ## Context warnings and `context_overflow`
 
-`nib` checks usage against `context_window` (default `200000`). At `context_warn_pct` (default `80%`) it appends a `[nib WARNING]` to tool output; at `92%` a `[nib CRITICAL]`. If a model call still overflows, the agent stops with status `errored` and reason `context_overflow`.
+`nib` checks usage against `context_window` (default `150000`). At `context_warn_pct` (default `67%`) it appends a `[nib WARNING]` to tool output; at `92%` a `[nib CRITICAL]`. When the estimated context reaches `context_window`, `nib` hands off automatically before calling the model: it compacts the transcript to the system messages plus the newest turns that fit in half the window, writes `.nib/agents/<name>/handoff.md` (goal, next-wake reason, tail of the last assistant message), logs an `auto_handoff` event in `events.jsonl`, and inserts a `[nib] context auto-handoff` note at the top of the kept turns telling the agent where the handoff note is. If a model call still overflows (for example with `context_window: 0`), the agent stops with status `errored` and reason `context_overflow`.
 
 Fixes:
 
 - Let the agent compact: edit `.nib/agents/<name>/transcript.jsonl` under its lock (`flock .nib/agents/<name>/transcript.lock <command>`), write atomically, then ping it (`nib -n <name> "continue"`).
 - Or copy a shorter transcript over the current one while the agent is stopped.
-- Set `context_window` to the real limit of your model (small local models are much lower than 200,000), or set `context_warn_pct` (`0` disables the warning).
+- Set `context_window` to the real limit of your model (small local models are much lower than 150,000; `0` disables auto-handoff), or set `context_warn_pct` (`0` disables the warning).
 - Set `max_output_tokens` lower if a single reply is filling the window.
 
 ## The registry says `running` but nothing is happening

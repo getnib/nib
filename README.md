@@ -167,7 +167,7 @@ Concepts are files and conventions. None of them is a command.
 - **Inbox.** `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.
 - **Idle is stopped.** An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.
 - **Stop.** Kill the pid from the registry.
-- **Compaction & Context-Limit Warning (80%).** When `ctx_pct >= context_warn_pct` (default `80%`, `0` to disable), `nib` automatically appends a `[nib WARNING]` (and `[nib CRITICAL]` at `>=92%`) with exact `transcript.lock` / `transcript.jsonl` paths to tool outputs and wake prompts, and sets `context_warning: true` in `meta.json` and `.nib/agents.jsonl`. The agent takes the lock and edits its own transcript to summarise or drop old turns; shrinking the transcript immediately clears the warning until the next usage report. If a call overflows the context, `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
+- **Compaction & Context-Limit Warning (67%) + auto-handoff.** When `ctx_pct >= context_warn_pct` (default `67%`, `0` to disable), `nib` automatically appends a `[nib WARNING]` (and `[nib CRITICAL]` at `>=92%`) with exact `transcript.lock` / `transcript.jsonl` paths to tool outputs and wake prompts, and sets `context_warning: true` in `meta.json` and `.nib/agents.jsonl`. The agent takes the lock and edits its own transcript to summarise or drop old turns; shrinking the transcript immediately clears the warning until the next usage report. When the estimated context reaches `context_window` (default `150000`), `nib` first hands off automatically instead of sending a giant prompt: it keeps the system messages plus the newest turns that fit in half the window, writes `.nib/agents/<name>/handoff.md` (goal, next-wake reason, tail of the last assistant message), logs an `auto_handoff` event in `events.jsonl`, and inserts a `[nib] context auto-handoff` note into the transcript. If a call still overflows the context (e.g. with `context_window: 0`), `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
@@ -321,14 +321,14 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `reasoning_effort` | `$NIB_REASONING_EFFORT` | Reasoning effort (`low`, `medium`, `high`) sent on OpenAI payloads and `claude`/`agy`/`codex` CLIs |
 | `model_cmd` | `$NIB_MODEL_CMD` (`null`) | Command argv (or string) receiving OpenAI request JSON on `stdin` and writing response JSON on `stdout` |
 | `prompt_cache` | `true` | Attach Anthropic `cache_control` breakpoints to system prompt, tool schema, and latest user turn |
-| `context_window` | `200000` | Context limit in tokens. The meter shows tokens used against it, and a call that overflows it stops the agent with `context_overflow` |
-| `context_warn_pct` | `80` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
+| `context_window` | `150000` | Context limit in tokens. The meter shows tokens used against it; at the cap `nib` auto-hands off (compacts to half the window and writes `handoff.md`), and a call that still overflows it stops the agent with `context_overflow` (`0` disables auto-handoff) |
+| `context_warn_pct` | `67` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
 | `max_output_tokens` | `16384` | Max output tokens per completion |
 | `max_turns` | `200` | Stop after N turns (`0` off) |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
 | `max_minutes` | `0.0` | Wall-clock limit (`0` off) |
 | `timeout_s`, `max_timeout_s` | `120`, `3600` | Default and max `bash` timeout |
-| `output_max_chars` | `40000` | Larger output is middle-truncated and saved to `out/` |
+| `output_max_chars` | `32000` | Larger output is middle-truncated and saved to `out/` |
 | `shell` | `["bash", "-c"]` | Argv prefix wrapping every `bash` command (e.g. `docker exec`) |
 | `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
