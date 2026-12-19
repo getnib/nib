@@ -107,6 +107,8 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
   agents/<name>/
     transcript.jsonl        the conversation, one message per line (editable under the lock)
     transcript.lock         lock for transcript edits
+    transcript.last_good.jsonl  last-known-good snapshot, updated after each successful model call
+    transcript.corrupt-<ms>.jsonl  a broken transcript.jsonl kept aside when nib auto-recovered
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
     handoff.md              auto-handoff note written when context reaches context_window
