@@ -19,6 +19,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Forbid unsafe code in src/
+        shell: bash
+        run: |
+          if grep -rnw unsafe src/; then
+            echo "::error::unsafe code is not allowed in src/ (#![forbid(unsafe_code)])"
+            exit 1
+          fi
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --release --locked

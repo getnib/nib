@@ -1,13 +1,16 @@
+#![forbid(unsafe_code)]
 // nib: a minimal agent loop. One tool (bash), a transcript the model can edit,
 // a meter line after every turn. State lives in ./.nib/.
+use command_group::CommandGroup;
+#[cfg(windows)]
+use command_group::GroupChild;
+use fs4::fs_std::FileExt;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
-use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(windows)]
@@ -38,7 +41,6 @@ pub(crate) fn http_agent() -> ureq::AgentBuilder {
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
-static INTERACTIVE_CTRL_C: AtomicBool = AtomicBool::new(false);
 
 fn is_global_cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
@@ -48,151 +50,93 @@ fn clear_cancelled() {
     CANCELLED.store(false, Ordering::SeqCst);
 }
 
+fn install_sigint_handler() {
+    // ctrlc registers SIGINT on Unix and a console CTRL_C_EVENT handler on
+    // Windows, setting the global cancel flag for the active turn.
+    let _ = ctrlc::set_handler(|| {
+        CANCELLED.store(true, Ordering::SeqCst);
+    });
+}
+
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[cfg(unix)]
-extern "C" fn on_sigint(_: libc::c_int) {
-    CANCELLED.store(true, Ordering::SeqCst);
+type SpawnedChild = process::Child;
+#[cfg(windows)]
+type SpawnedChild = GroupChild;
+
+#[cfg(unix)]
+fn spawn_grouped(c: &mut Command) -> io::Result<SpawnedChild> {
+    c.process_group(0);
+    c.spawn()
+}
+
+#[cfg(windows)]
+fn spawn_grouped(c: &mut Command) -> io::Result<SpawnedChild> {
+    c.group().creation_flags(CREATE_NEW_PROCESS_GROUP).spawn()
 }
 
 #[cfg(unix)]
-fn install_sigint_handler() {
-    INTERACTIVE_CTRL_C.store(true, Ordering::SeqCst);
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_sigint as *const () as libc::sighandler_t;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+fn child_try_wait(c: &mut SpawnedChild) -> io::Result<Option<process::ExitStatus>> {
+    c.try_wait()
+}
+
+#[cfg(windows)]
+fn child_try_wait(c: &mut SpawnedChild) -> io::Result<Option<process::ExitStatus>> {
+    c.inner().try_wait()
+}
+
+#[cfg(unix)]
+fn child_wait(c: &mut SpawnedChild) -> io::Result<process::ExitStatus> {
+    c.wait()
+}
+
+#[cfg(windows)]
+fn child_wait(c: &mut SpawnedChild) -> io::Result<process::ExitStatus> {
+    c.inner().wait()
+}
+
+#[cfg(unix)]
+fn child_kill_group(c: &mut SpawnedChild) {
+    if let Some(p) = rustix::process::Pid::from_raw(c.id() as i32) {
+        let _ = rustix::process::kill_process_group(p, rustix::process::Signal::Kill);
     }
 }
 
 #[cfg(windows)]
-fn install_sigint_handler() {
-    INTERACTIVE_CTRL_C.store(true, Ordering::SeqCst);
-    win::install_ctrl_c();
+fn child_kill_group(c: &mut SpawnedChild) {
+    let _ = c.kill();
+}
+
+#[cfg(unix)]
+fn child_take_stdio(
+    c: &mut SpawnedChild,
+) -> (
+    Option<process::ChildStdin>,
+    Option<process::ChildStdout>,
+    Option<process::ChildStderr>,
+) {
+    (c.stdin.take(), c.stdout.take(), c.stderr.take())
 }
 
 #[cfg(windows)]
-mod win {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    pub type Handle = *mut c_void;
-    pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    pub const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: Handle,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
-        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
-        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
-            -> Handle;
-        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
-        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
-        fn CloseHandle(h_object: Handle) -> i32;
-        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
-        fn LockFileEx(
-            h_file: Handle,
-            dw_flags: u32,
-            dw_reserved: u32,
-            n_bytes_low: u32,
-            n_bytes_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-        fn UnlockFileEx(
-            h_file: Handle,
-            dw_reserved: u32,
-            n_bytes_low: u32,
-            n_bytes_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-
-    extern "system" fn on_ctrl_c(ctrl_type: u32) -> i32 {
-        if ctrl_type == 0 && super::INTERACTIVE_CTRL_C.load(super::Ordering::SeqCst) {
-            super::CANCELLED.store(true, super::Ordering::SeqCst);
-            return 1;
-        }
-        0
-    }
-
-    pub fn install_ctrl_c() {
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_ctrl_c), 1);
-        }
-    }
-
-    pub struct JobGuard(Handle);
-
-    impl Drop for JobGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-    }
-
-    pub fn assign_job(process_handle: Handle) -> Option<JobGuard> {
-        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        if unsafe { AssignProcessToJobObject(job, process_handle) } == 0 {
-            unsafe { CloseHandle(job) };
-            return None;
-        }
-        Some(JobGuard(job))
-    }
-
-    pub fn kill_job(job: &JobGuard) {
-        if !job.0.is_null() {
-            unsafe { TerminateJobObject(job.0, 1) };
-        }
-    }
-
-    pub fn is_alive(pid: u32) -> bool {
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if h.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
-        unsafe { CloseHandle(h) };
-        ok && code == STILL_ACTIVE
-    }
-
-    pub fn terminate_pid(pid: u32) {
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !h.is_null() {
-            unsafe {
-                TerminateProcess(h, 1);
-                CloseHandle(h);
-            }
-        }
-    }
-
-    pub fn lock_file(h: Handle) {
-        let mut ov: Overlapped = unsafe { std::mem::zeroed() };
-        unsafe { LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, u32::MAX, u32::MAX, &mut ov) };
-    }
-
-    pub fn unlock_file(h: Handle) {
-        let mut ov: Overlapped = unsafe { std::mem::zeroed() };
-        unsafe { UnlockFileEx(h, 0, u32::MAX, u32::MAX, &mut ov) };
-    }
+fn child_take_stdio(
+    c: &mut SpawnedChild,
+) -> (
+    Option<process::ChildStdin>,
+    Option<process::ChildStdout>,
+    Option<process::ChildStderr>,
+) {
+    (
+        c.inner().stdin.take(),
+        c.inner().stdout.take(),
+        c.inner().stderr.take(),
+    )
 }
 
 fn prepend_path(bindir: &Path) -> String {
@@ -1496,24 +1440,14 @@ impl Flock {
             .write(true)
             .truncate(false)
             .open(path)?;
-        #[cfg(unix)]
-        unsafe {
-            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
-        }
-        #[cfg(windows)]
-        win::lock_file(f.as_raw_handle());
+        let _ = f.lock_exclusive();
         Ok(Self(f))
     }
 }
 
 impl Drop for Flock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-        #[cfg(windows)]
-        win::unlock_file(self.0.as_raw_handle());
+        let _ = self.0.unlock();
     }
 }
 
@@ -2281,12 +2215,21 @@ fn kill_pid(pid: u32) {
         return;
     }
     #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
+    {
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::Term);
+        }
     }
     #[cfg(windows)]
     {
-        win::terminate_pid(pid);
+        let pid_s = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", pid_s.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     }
 }
 
@@ -2404,17 +2347,14 @@ fn spawn_wake_timer(
         cmd.env_remove("NIB_STATE_DIR");
     }
     #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(win::CREATE_NEW_PROCESS_GROUP | win::DETACHED_PROCESS);
-    }
     let child = cmd
+        .group()
+        .spawn()
+        .map_err(|e| format!("cannot spawn wake timer: {e}"))?;
+    #[cfg(windows)]
+    let child = cmd
+        .group()
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
         .spawn()
         .map_err(|e| format!("cannot spawn wake timer: {e}"))?;
     Ok(Some(child.id()))
@@ -4387,34 +4327,19 @@ enum WaitOutcome {
 }
 
 fn wait_with_timeout_poll(
-    child: &mut process::Child,
+    child: &mut SpawnedChild,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
     mut on_tick: impl FnMut(),
 ) -> WaitOutcome {
-    #[cfg(unix)]
-    let pid = child.id() as i32;
-    #[cfg(windows)]
-    let job = win::assign_job(child.as_raw_handle());
     let deadline = Instant::now() + timeout;
     let mut nap = 2u64;
-    let kill_child = |child: &mut process::Child| {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        {
-            if let Some(ref j) = job {
-                win::kill_job(j);
-            } else {
-                let _ = child.kill();
-            }
-        }
-        let _ = child.wait();
+    let kill_child = |child: &mut SpawnedChild| {
+        child_kill_group(child);
+        let _ = child_wait(child);
     };
     loop {
-        match child.try_wait() {
+        match child_try_wait(child) {
             Ok(Some(st)) => {
                 on_tick();
                 return WaitOutcome::Exited(st);
@@ -6935,17 +6860,8 @@ impl Agent {
         } else if is_local_shell && self.root.is_dir() {
             c.current_dir(&self.root);
         }
-        #[cfg(unix)]
-        c.stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .process_group(0);
-        #[cfg(windows)]
-        c.stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .creation_flags(win::CREATE_NEW_PROCESS_GROUP);
-        let mut child = match c.spawn() {
+        c.stdin(Stdio::null()).stdout(out).stderr(err);
+        let mut child = match spawn_grouped(&mut c) {
             Ok(ch) => ch,
             Err(e) => return format!("error: cannot start bash: {e}"),
         };
@@ -6961,7 +6877,7 @@ impl Agent {
         }
         if background {
             thread::spawn(move || {
-                let _ = child.wait();
+                let _ = child_wait(&mut child);
             });
             let msg = format!(
                 "started in background: pid {pid}, output in {}",
@@ -7508,16 +7424,9 @@ impl Agent {
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        c.process_group(0);
-        #[cfg(windows)]
-        c.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
-        let mut child = c
-            .spawn()
+        let mut child = spawn_grouped(c)
             .map_err(|e| format!("spawn_err:{}:{e}", e.kind() == io::ErrorKind::NotFound))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let (stdin, stdout, stderr) = child_take_stdio(&mut child);
         let input = stdin_bytes.to_vec();
         let w_thread = thread::spawn(move || {
             if let Some(mut s) = stdin {
@@ -10411,11 +10320,13 @@ fn alive(pid: i64) -> bool {
     }
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        rustix::process::Pid::from_raw(pid as i32)
+            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
     }
     #[cfg(windows)]
     {
-        u32::try_from(pid).is_ok_and(win::is_alive)
+        u32::try_from(pid)
+            .is_ok_and(|p| process_alive::state(process_alive::Pid::from(p)).is_alive())
     }
 }
 
@@ -13402,13 +13313,12 @@ fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
 /// sent it somewhere that is not a pipe.
 #[cfg(unix)]
 fn detach_output_from_tool(dir: &Path, started_by_agent: bool) {
-    use std::os::unix::io::AsRawFd;
     if !started_by_agent {
         return;
     }
-    let mut st = unsafe { std::mem::zeroed() };
-    let piped =
-        unsafe { libc::fstat(1, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO };
+    let piped = rustix::fs::fstat(io::stdout())
+        .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Fifo)
+        .unwrap_or(false);
     if !piped {
         return;
     }
@@ -13417,10 +13327,8 @@ fn detach_output_from_tool(dir: &Path, started_by_agent: bool) {
         .append(true)
         .open(dir.join("out").join("nib.log"))
     {
-        unsafe {
-            libc::dup2(f.as_raw_fd(), 1);
-            libc::dup2(f.as_raw_fd(), 2);
-        }
+        let _ = rustix::stdio::dup2_stdout(&f);
+        let _ = rustix::stdio::dup2_stderr(&f);
     }
 }
 
