@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). Then check it runs:
 
 ```sh
-nib --version   # expected: nib 0.2.x
+nib --version   # expected: nib 0.3.x
 ```
 
 Prebuilt Linux binaries are built on Ubuntu 22.04 (glibc 2.35+) and verified on Debian 12. On an older distro use `cargo install --git https://github.com/getnib/nib --locked` (Rust 1.80+).
