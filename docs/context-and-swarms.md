@@ -23,6 +23,10 @@ Set `context_window: 0` to disable auto-handoff (for example if your backend doe
 - **Compact at subtask boundaries:** Once a build log, file dump, or solved subtask is finished, rewrite or summarize those earlier turns cleanly in `transcript.jsonl`. One partial cache rebuild pays for itself across all remaining turns.
 - **Avoid churn in early messages:** Never mutate turn 1-2 or `AGENTS.md` on every step; batch cleanup edits when pruning at least `10K+` tokens.
 
+## If an Edit Corrupts the Transcript
+
+`nib` snapshots the transcript to `transcript.last_good.jsonl` after every successful model call. If `transcript.jsonl` stops parsing (bad hand-edit or torn write), `nib` keeps it as `transcript.corrupt-<ms>.jsonl`, restores the last-known-good snapshot, logs `transcript_autorecovered`, and keeps the agent live. Only when the snapshot is missing or unparseable does it stop with `errored` / `invalid_transcript` — fix the file under `transcript.lock` and ping the agent.
+
 ## Safe Atomic Edit Pattern
 
 Always take `transcript.lock` and write via temp-file rename (`flock` + `mv`) so an in-flight model call never collides:
