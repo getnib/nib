@@ -6482,7 +6482,27 @@ impl Agent {
                 self.event("transcript_edit_rejected", json!({"error": why}));
                 let own = transcript_to_jsonl(&self.msgs);
                 write_atomic(&self.dir.join("transcript.nib.jsonl"), &own);
-                false
+                // Auto-recover instead of staying dead: keep the broken file as
+                // transcript.corrupt-<ms>.jsonl and restore the last-known-good
+                // snapshot. A bad hand-edit (or a torn write) no longer leaves
+                // the agent stopped until a human repairs the transcript.
+                let corrupt_name = format!("transcript.corrupt-{}.jsonl", now_ms());
+                let _ = fs::copy(&tpath, self.dir.join(&corrupt_name));
+                let lg_raw = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)).unwrap_or_default();
+                match parse_transcript(&lg_raw) {
+                    Ok(disk) if !disk.is_empty() => {
+                        write_atomic(&tpath, &lg_raw);
+                        self.msgs.splice(..base, disk);
+                        self.disk = lg_raw;
+                        self.last_good_len = Some(self.disk.len());
+                        self.event(
+                            "transcript_autorecovered",
+                            json!({"error": why, "corrupt": corrupt_name, "msgs": self.msgs.len()}),
+                        );
+                        true
+                    }
+                    _ => false,
+                }
             }
         };
         if readable && !self.pending.is_empty() {
@@ -14735,6 +14755,53 @@ mod tests {
                 "transcript_edit_rejected".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_transcript_corrupt_edit_auto_recovers_from_last_good() {
+        let tmp = TempDir::new("transcript-autorecover");
+        let dir = tmp.0.join("agent");
+        let mut agent = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![json!({"role": "user", "content": "first"})],
+        );
+        assert!(agent.save("running", None));
+
+        // last-known-good snapshot exists; the transcript is then hand-edited
+        // into invalid JSONL.
+        let good = "{\"role\":\"user\",\"content\":\"from-last-good\"}\n";
+        fs::write(dir.join(LAST_GOOD_TRANSCRIPT), good).unwrap();
+        fs::write(dir.join(TRANSCRIPT), "{not-json").unwrap();
+
+        // save() recovers instead of stopping: transcript is restored from
+        // last_good, the corrupt file is kept aside, and the agent stays live.
+        assert!(agent.save("running", None));
+        assert_ne!(read_meta(&dir)["status"], "errored");
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), good);
+        assert_eq!(agent.msgs[0]["content"], "from-last-good");
+        let corrupt: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("transcript.corrupt-"))
+            .collect();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join(&corrupt[0])).unwrap(),
+            "{not-json"
+        );
+        let kinds: Vec<String> = fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["kind"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(kinds.last().unwrap(), "transcript_autorecovered");
     }
 
     #[test]
