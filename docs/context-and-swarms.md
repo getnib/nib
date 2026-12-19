@@ -2,12 +2,20 @@
 
 `nib` exposes your conversation as `.nib/agents/<name>/transcript.jsonl` (one OpenAI message per line) so you can drop stale outputs instead of hitting runaway `$` costs.
 
-## Automatic 80% Context-Limit Warning (`context_warn_pct`)
+## Automatic Context-Limit Warning and Auto-Handoff (`context_warn_pct`, `context_window`)
 
-`nib` watches `ctx_pct` (`ctx / context_window`) after every model response. At `>= 80%` (default `context_warn_pct: 80`; set `0` to disable), `nib`:
+`nib` watches `ctx_pct` (`ctx / context_window`, default `context_window: 150000`) after every model response. At `>= context_warn_pct` (default `67%`; set `0` to disable), `nib`:
 - Appends `[nib WARNING]` (escalating to `[nib CRITICAL]` at `>= 92%`) with the exact `transcript.lock` and `transcript.jsonl` paths to the turn's tool output and to incoming user prompts when waking above threshold.
 - Records `"context_warning": true` and `"context_warn_pct"` in `meta.json` and `.nib/agents.jsonl`, and logs a `"context_warning"` event in `events.jsonl`.
 - Suppresses stale warnings immediately once a locked transcript edit shrinks `transcript.jsonl` on disk until the next model response reports fresh token usage.
+
+When the estimated context reaches `context_window` (`ctx >= window`), `nib` does not send a huge prompt and does not wait for `context_overflow`: before the next model call it runs an **automatic handoff**:
+- Keeps the system messages and the newest turns that fit in half the window (~`context_window / 2` tokens), dropping older turns.
+- Writes `.nib/agents/<name>/handoff.md` with the goal (`goal.md`), the scheduled next-wake reason, and the tail of the last assistant message.
+- Inserts a `[nib] context auto-handoff` user note at the top of the kept turns pointing at `handoff.md`, and rewrites `transcript.jsonl` atomically.
+- Logs an `auto_handoff` event in `events.jsonl` (`from_pct`, `kept_tokens`, `window`).
+
+Set `context_window: 0` to disable auto-handoff (for example if your backend does its own truncation).
 
 ## When to Edit vs Append
 

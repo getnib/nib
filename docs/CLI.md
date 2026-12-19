@@ -109,6 +109,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
     transcript.lock         lock for transcript edits
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
+    handoff.md              auto-handoff note written when context reaches context_window
     meta.json               the meter: age_s, turn, status, tokens, ctx_pct, cost_usd, edits, goal, wake
     events.jsonl            transcript edit and goal/wake event log
     AGENTS.md               this agent's rules (optional)
