@@ -50,17 +50,26 @@ removed by the prefix-preserving fixes that shipped in `40661e1`. A paired **SWE
 run (`n=500`, `nib@d2fc6ce`) is listed as a cost note only in [docs/PROOF.md](docs/PROOF.md): same
 raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
 
-### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs official OpenCode (2026-12-19)
+### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs nib 0.2.14 vs official OpenCode (2026-12-19)
 
-Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier; directional only — not a pre-registered Harbor cohort). Passes and cost were recomputed by an independent QC pass from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`).
+Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a pre-registered Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
 
-| Harness | Cap | Solved | Score | API cost / task | Delta |
+| Harness | Cap | Solved | Score | API cost / task | Delta vs opencode 300s |
 | --- | --- | ---: | ---: | ---: | --- |
-| official `opencode` 1.17.12 | 300s | 4/8 | 0.5 | $0.0272 | — |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 300s | **8/8** | **1.0** | $0.0183 | **+0.5, −33% cost** |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 480s | **8/8** | **1.0** | **$0.0173** | **+0.5, −36% cost** |
+| official `opencode` 1.17.12 | 300s | 4/8 | 0.500 | $0.0272 | — |
+| official `opencode` 1.17.12 | 480s | 5/8 | 0.625 | $0.0326 | — |
+| `nib 0.2.14` | 60s | 4/8 | 0.500 | $0.0139 | +0.0, −49% cost |
+| `nib 0.2.14` | 150s | 7/8 | 0.875 | $0.0230 | +0.375, −15% cost |
+| `nib 0.2.14` | 300s | 7/8 | 0.875 | $0.0241 | +0.375, −11% cost |
+| `nib 0.2.14` | 480s | 8/8 | 1.000 | $0.0201 | +0.5, −26% cost |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 60s | 4/8 | 0.500 | **$0.0123** | +0.0, −55% cost |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 150s | 5/8 | 0.625 | $0.0195 | +0.125, −28% cost |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 300s | **8/8** | **1.000** | $0.0183 | **+0.5, −33% cost** |
+| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 480s | **8/8** | **1.000** | **$0.0173** | **+0.5, −36% cost** |
 
-Prior `nib 0.2.14`: 8/8 at $0.0201 (480s). Sources: `kg/nib/bench/events/20261219T130553Z-nib-bench-v0.3.0-devsplit8.jsonl`, `…140553Z-nib-bench-v0.3.0-b300.jsonl`, `…181258Z-nib-bench-opencode-b300.jsonl`.
+**Pareto frontier (score vs API cost):** `0.500 @ $0.0123` (`nib 0.3.0`, 60s) → `1.000 @ $0.0173` (`nib 0.3.0`, 480s). All other rows are dominated; `nib 0.3.0` at 300s is `1.000 @ $0.0183`, which strictly dominates `nib 0.2.14` at 150s (`0.875 @ $0.0230`). Honest caveat: at the 150s cap `nib 0.3.0` scored `5/8` vs `nib 0.2.14` `7/8`, so dominance is stated only at equal score levels (0.50: $0.0123 vs $0.0139; 1.00: $0.0173 vs $0.0201) or via the 300s frontier point. Against official `opencode 1.17.12`, `nib 0.3.0` is **2.21× cheaper at equal score 0.50** ($0.0123 vs $0.0272) and **1.67× cheaper at equal score 0.625** ($0.0195 vs $0.0326), and reaches `1.0` at half opencode's cost per task.
+
+Sources: `kg/nib/bench/events/20261219T130553Z-nib-bench-v0.3.0-devsplit8.jsonl`, `…140553Z-nib-bench-v0.3.0-b300.jsonl`, `…181258Z-nib-bench-opencode-b300.jsonl`, `…194959Z-nib-bench-v0.3.0-b150.jsonl`, plus prior `0.2.14` / `opencode` sweep events; QC verdicts `…1935Z` and `…2002Z`.
 
 ### 1. Terminal-Bench 4.1 — 5-Task Smoke Baseline (Pre-Fix vs Official CLIs)
 

@@ -200,13 +200,22 @@ Same frontier model, swap only the harness in [Harbor](https://github.com/harbor
 
 **Why we track actual usage cost, cache hit %, and latency:** Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` (as shown in our pre-fix vs post-fix TB 4.1 smoke and by the `94.6%` vs `96.4%` Codex cache gap).
 
-- **Dev split, same model (`nib-dev-split-8`, `n=8`, `DeepSeek-V4.1-Flash-1214` via Sail flex; paired, verified from per-task results):**
+- **Dev split, same model (`nib-dev-split-8`, `n=8`, `DeepSeek-V4.1-Flash-1214` via Sail flex; paired, 10-point Pareto sweep, verified from per-task results):**
 
   | Harness | Cap | Solved | Score | API cost / task |
   | --- | --- | --- | --- | --- |
-  | official `opencode` 1.17.12 | 300s | 4/8 | 0.5 | $0.0272 |
-  | `nib 0.3.0` | 300s | **8/8** | **1.0** | $0.0183 (**−33%**) |
-  | `nib 0.3.0` | 480s | **8/8** | **1.0** | **$0.0173** (**−36%**) |
+  | official `opencode` 1.17.12 | 300s | 4/8 | 0.50 | $0.0272 |
+  | official `opencode` 1.17.12 | 480s | 5/8 | 0.625 | $0.0326 |
+  | `nib 0.2.14` | 60s | 4/8 | 0.50 | $0.0139 |
+  | `nib 0.2.14` | 150s | 7/8 | 0.875 | $0.0230 |
+  | `nib 0.2.14` | 300s | 7/8 | 0.875 | $0.0241 |
+  | `nib 0.2.14` | 480s | 8/8 | 1.00 | $0.0201 |
+  | `nib 0.3.0` | 60s | 4/8 | 0.50 | **$0.0123** |
+  | `nib 0.3.0` | 150s | 5/8 | 0.625 | $0.0195 |
+  | `nib 0.3.0` | 300s | **8/8** | **1.00** | $0.0183 |
+  | `nib 0.3.0` | 480s | **8/8** | **1.00** | **$0.0173** |
+
+  **Pareto frontier (score vs cost):** `0.50 @ $0.0123` (`nib 0.3.0`, 60s) → `1.00 @ $0.0173` (`nib 0.3.0`, 480s); every other point is dominated. At equal scores `nib 0.3.0` is cheaper than `0.2.14` (0.50: $0.0123 vs $0.0139; 1.00: $0.0173 vs $0.0201) and than `opencode` (0.50 @ 300s: $0.0123–$0.0183 vs $0.0272; 1.00 vs opencode max 0.625); vs official `opencode` at equal scores `nib 0.3.0` is 2.21× cheaper at 0.50 and 1.67× cheaper at 0.625. Note `nib 0.3.0` at 150s scored 5/8 vs `0.2.14` 7/8 at that cap. QC-recomputed from per-task result JSONs (`kg/nib/bench/events/20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
 
   Small dev split (`n=8`) — directional, not a headline cohort; full Harbor cohorts below.
 
