@@ -93,6 +93,16 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |
 | `NIB_WAKE_BIN` | Alternate wake timer executable. |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses the signed-in `claude`, `codex`, `agy` and `opencode` CLIs without a key. |
+| `NIB_CLAUDE_BIN`, `NIB_CODEX_BIN`, `NIB_AGY_BIN` | Override the subscription CLI binary (default `claude`, `codex`, `agy`). |
+| `NIB_CODEX_DIRECT` | `0`/`false`/`off` makes `codex/*` always use the `codex` CLI instead of the direct Responses API. |
+| `NIB_CODEX_RESPONSES_URL` | Endpoint for direct `codex/*` calls (same as `codex_responses_url`). |
+| `CODEX_AUTH_JSON_PATH`, `CODEX_HOME` | Where to find the Codex CLI sign-in (`auth.json`) for direct `codex/*` calls. |
+| `NIB_AGY_PERSISTENT` | `0`/`false`/`off` starts a fresh `agy` process every turn instead of a persistent one. |
+| `NIB_TAIL_EFFORT`, `NIB_TAIL_EFFORT_TURN` | Env defaults for the `tail_effort` / `tail_effort_turn` settings. |
+| `NIB_COLOR` | `1` forces colour in the interactive session; `NO_COLOR` disables it. |
+| `NIB_QUIET` | Set (any value) to silence progress output in non-interactive runs. |
+| `NIB_SKIP_OLLAMA` | `1` skips probing local Ollama models at startup. |
+| `AGENTS_ROOT` | Root for project `AGENTS.md` rules; `NIB_ROOT` wins over it. |
 | `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
 
 Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
