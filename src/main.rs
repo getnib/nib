@@ -9267,7 +9267,7 @@ impl Agent {
         self.msgs = new_msgs;
         self.disk = transcript_to_jsonl(&self.msgs);
         write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
-        self.ctx = size / 4;
+        self.ctx = (size / 4) as u64;
         self.compacted_since_usage = true;
         self.event(
             "auto_handoff",
