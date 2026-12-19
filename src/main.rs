@@ -8899,6 +8899,14 @@ impl Agent {
         // Flex guarantees the first turn of a run starts within an hour.
         let queue_timeout =
             Duration::from_secs(self.cfg["sail_queue_timeout_s"].as_u64().unwrap_or(4200));
+        // queue_timeout bounds the wait for a flex slot (first turn within an hour).
+        // A job that has started (in_progress) and then stays silent far past any
+        // normal generation is stuck server-side: resubmit instead of blocking until
+        // queue_timeout. Observed 2026-12-19 07:52Z: a flex job sat in_progress for
+        // 4200s and the agent only moved at 09:02Z when queue_timeout fired.
+        let in_progress_timeout = Duration::from_secs(
+            self.cfg["sail_in_progress_timeout_s"].as_u64().unwrap_or(600),
+        );
         let body = self.sail_req_body(&model, &tier);
         let started = Instant::now();
         let new_idem = |seed: &Path, n: u64| format!("nib-{}-{n}", new_uuid_v4(seed));
@@ -8988,6 +8996,8 @@ impl Agent {
             let mut delay = poll_initial_ms;
             let mut poll_errors = 0u32;
             let mut seen_status = String::new();
+            let mut status_since = Instant::now();
+            let mut abandoned = false;
             let poll_start = Instant::now();
             let mut queued_since: Option<Instant> = None;
             loop {
@@ -9005,11 +9015,26 @@ impl Agent {
                         json!({"id": id, "status": status, "elapsed_ms": started.elapsed().as_millis() as u64}),
                     );
                     seen_status = status.clone();
+                    status_since = Instant::now();
                 }
                 if matches!(
                     status.as_str(),
                     "completed" | "incomplete" | "failed" | "cancelled" | "canceled" | "expired"
                 ) {
+                    break;
+                }
+                if status == "in_progress" && status_since.elapsed() > in_progress_timeout {
+                    // Stuck generation: the next try is a new submission, not a poll.
+                    last = format!(
+                        "Sail response {id} still in_progress after {}s; resubmitting",
+                        in_progress_timeout.as_secs()
+                    );
+                    self.event(
+                        "model_error",
+                        json!({"provider": "sail", "attempt": attempt, "error": last}),
+                    );
+                    idem = new_idem(&self.dir, attempt);
+                    abandoned = true;
                     break;
                 }
                 if self.request_timeout_for_budget().is_none() {
@@ -9059,6 +9084,9 @@ impl Agent {
                         }
                     }
                 }
+            }
+            if abandoned {
+                continue;
             }
             let status = obj["status"].as_str().unwrap_or("").to_string();
             if !matches!(status.as_str(), "completed" | "incomplete") {
@@ -23417,6 +23445,57 @@ Keep builds green.
         assert!(t("time_queue_ms") <= t("time_model_ms"));
         assert!(t("time_model_ms") + t("time_tool_ms") <= t("time_active_ms"));
         assert_eq!(Timing::from_meta(&meta).model_ms, t("time_model_ms"));
+    }
+
+    #[test]
+    fn sail_flex_in_progress_stall_resubmits() {
+        let usage = |i: u64, c: u64, o: u64| json!({"input_tokens": i, "input_tokens_details": {"cached_tokens": c}, "output_tokens": o, "total_tokens": i + o});
+        let (base, rx, handle) = spawn_mock_http_with_headers(vec![
+            (202, vec![], json!({"id": "resp_stuck", "status": "queued", "service_tier": "flex"})),
+            (200, vec![], json!({"id": "resp_stuck", "status": "in_progress"})),
+            (
+                202,
+                vec![],
+                json!({"id": "resp_ok", "status": "completed", "service_tier": "flex", "model": SAIL_DEFAULT_MODEL,
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": usage(1000, 0, 5)}),
+            ),
+            (200, vec![], sail_models_listing()),
+        ]);
+        let (_tmp, dir, mut agent) = sail_test_agent("sail-inprog", &base, "hi");
+        // 0s: abandon an in_progress job as soon as the first poll reports it.
+        agent.cfg["sail_in_progress_timeout_s"] = json!(0);
+        let (v, _) = agent.call_model().expect("call_model should resubmit");
+        handle.join().unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        let mut reqs = vec![];
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        let lines: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "POST /v1/responses HTTP/1.1",
+                "GET /v1/responses/resp_stuck HTTP/1.1",
+                "POST /v1/responses HTTP/1.1",
+                "GET /v1/models HTTP/1.1",
+            ]
+        );
+        let idem = |h: &str| {
+            h.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap()
+        };
+        // The resubmission is a fresh generation with a fresh key.
+        assert_ne!(idem(&reqs[0].2), idem(&reqs[2].2));
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(ev.contains("still in_progress after 0s"), "events: {ev}");
+        assert!(ev.contains("\"model_error\""), "events: {ev}");
     }
 
     #[test]
