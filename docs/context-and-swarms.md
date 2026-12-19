@@ -4,7 +4,7 @@
 
 ## Automatic Context-Limit Warning and Auto-Handoff (`context_warn_pct`, `context_window`)
 
-`nib` watches `ctx_pct` (`ctx / context_window`, default `context_window: 150000`) after every model response. At `>= context_warn_pct` (default `67%`; set `0` to disable), `nib`:
+`nib` watches `ctx_pct` (`ctx / context_window`; `context_window` defaults to a value inferred from the model name — 200k for unknown or local models, 1M for Claude 5 / DeepSeek V4 (not `-free`) / GLM-5, 1.05M for GPT-5/6 and Codex, 1,048,576 for Gemini; an explicit config or `key=value` value wins) after every model response. At `>= context_warn_pct` (default `67%`; set `0` to disable), `nib`:
 - Appends `[nib WARNING]` (escalating to `[nib CRITICAL]` at `>= 92%`) with the exact `transcript.lock` and `transcript.jsonl` paths to the turn's tool output and to incoming user prompts when waking above threshold.
 - Records `"context_warning": true` and `"context_warn_pct"` in `meta.json` and `.nib/agents.jsonl`, and logs a `"context_warning"` event in `events.jsonl`.
 - Suppresses stale warnings immediately once a locked transcript edit shrinks `transcript.jsonl` on disk until the next model response reports fresh token usage.
