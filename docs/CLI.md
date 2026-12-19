@@ -123,7 +123,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
     handoff.md              auto-handoff note written when context reaches context_window
-    meta.json               the meter: age_s, turn, status, tokens, ctx_pct, cost_usd, edits, goal, wake
+    meta.json               the meter: age_s, turn, status, tok_in / tok_cached / tok_out / tok_cache_write, ctx, ctx_pct, cost_usd, api_cost_usd, cache_hit_pct, edit_count / edit_history, goal / goal_status, next_wake_at* / next_wake_reason
     events.jsonl            transcript edit and goal/wake event log
     AGENTS.md               this agent's rules (optional)
     inbox/                  plain folder, yours to use
