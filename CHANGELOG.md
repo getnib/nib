@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **CLI output no longer panics on a closed pipe:** `nib --help | head -3`, `nib --version | head -0`, `nib goal | head`, `nib wake | head` and `nib -p "..." | head` used to print `failed printing to stdout: Broken pipe (os error 32)` and exit 101 when the reader closed early. Help, version, `goal`, `wake` and the final `-p` answer now ignore a closed stdout (new Unix test `tests/cli_closed_stdout.rs`).
+
 ## v0.3.0
 
 - **Paired benchmark, same model, dev split (`nib-dev-split-8`, n=8, `DeepSeek-V4.1-Flash-1214` via Sail flex):** `nib 0.3.0` solved **8/8 (score 1.0)** at **$0.0173/task** (480s cap) and **8/8** at **$0.0183/task** (300s cap), vs official `opencode 1.17.12` at **4/8 (score 0.5)** and **$0.0272/task** (300s cap) — same tasks, same model, same verifier. Previous `nib 0.2.14`: 8/8 at $0.0201. Passes and cost were recomputed from the per-task result JSONs by an independent QC pass (KG: `kg/nib/bench/events`). This is a small dev split, not a headline cohort; full Harbor cohorts are in [BENCHMARKS.md](BENCHMARKS.md).

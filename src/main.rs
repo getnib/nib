@@ -29,6 +29,17 @@ use std::{
 mod mcp;
 mod tls;
 
+/// Print a line to stdout, ignoring a closed pipe (`nib -p ... | head`, `nib goal | head`).
+/// `println!` panics on EPIPE, which is fatal for a CLI piped into `head`.
+macro_rules! outln {
+    () => {{
+        let _ = writeln!(io::stdout().lock());
+    }};
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stdout().lock(), $($arg)*);
+    }};
+}
+
 /// Every HTTP client: ureq with the default roots plus an extra CA bundle when one is set
 /// (`NIB_CA_FILE` / `SSL_CERT_FILE`), so nib works behind TLS-re-signing egress proxies.
 pub(crate) fn http_agent() -> ureq::AgentBuilder {
@@ -10218,18 +10229,18 @@ impl Agent {
                     }
                 } else if self.interactive {
                     if !streamed && !final_content.trim().is_empty() {
-                        println!("{final_content}");
+                        outln!("{final_content}");
                     } else if streamed {
                         if let Some(footer) = appended_footer {
                             if content.trim().is_empty() {
-                                println!("{footer}");
+                                outln!("{footer}");
                             } else {
-                                println!("\n\n{footer}");
+                                outln!("\n\n{footer}");
                             }
                         }
                     }
                 } else {
-                    println!("{final_content}");
+                    outln!("{final_content}");
                     eprintln!("nib: done {}", self.meter());
                 }
                 self.save("stopped", None);
@@ -13545,19 +13556,6 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     );
     a.push_msg(json!({"role": "user", "content": task_text}));
     a.run()
-}
-
-/// Print a line to stdout, ignoring a closed pipe (`nib goal | head`).
-/// `println!` panics on EPIPE, which is fatal for a CLI piped into `head`.
-macro_rules! outln {
-    () => {{
-        use std::io::Write;
-        let _ = writeln!(io::stdout().lock());
-    }};
-    ($($arg:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(io::stdout().lock(), $($arg)*);
-    }};
 }
 
 fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
