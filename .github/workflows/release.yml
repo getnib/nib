@@ -114,9 +114,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
-          gh release create "$TAG" artifacts/* \
-            --title "nib $TAG" \
-            --generate-notes || gh release upload "$TAG" artifacts/* --clobber
+          # Atomic publish: create as DRAFT and upload assets; the final `publish` job
+          # flips it public only after every asset is uploaded (no 0-asset window
+          # where releases/latest points at a release that 404s).
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "nib $TAG" \
+              --generate-notes \
+              --draft
+          fi
 
   publish-macos:
     needs: publish-linux
@@ -165,3 +173,24 @@ jobs:
             fi
           )
           gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+
+  publish:
+    needs: [publish-linux, publish-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Determine tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the draft release now that all assets are uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          gh release edit "$TAG" --draft=false --latest
