@@ -106,4 +106,15 @@ Small local models often lack reliable tool calling. Either pick a tool-capable 
 
 `nib` takes `transcript.lock` only to append a finished reply, never while a model call is in flight. Edit under the lock and write atomically (temp file + rename): your edit lands first and the reply in flight is appended after it. `nib` records every external edit in `events.jsonl` (`transcript_edited`) and `meta.json` (`edit_count`, `edit_history`).
 
+## `invalid_transcript`: `transcript.jsonl` does not parse
+
+When `transcript.jsonl` fails to parse (a bad hand-edit or a torn write), `nib` first tries to recover: it copies the broken file aside as `transcript.corrupt-<ms>.jsonl`, restores `transcript.last_good.jsonl` (the snapshot updated after every successful model call; older snapshots are also used to revert a transcript after an HTTP 400), rewrites the transcript and logs `transcript_autorecovered` in `events.jsonl`. The agent stays live.
+
+If `transcript.last_good.jsonl` is missing or also does not parse, `nib` falls back to the old behaviour: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
+
+Fixes when that happens:
+
+- Inspect `transcript.corrupt-<ms>.jsonl` (if present) and fix the broken line, or copy a known-good transcript back over `transcript.jsonl` while the agent is stopped, then ping it (`nib -n <name> "continue"`).
+- If you edited the transcript by hand, write it atomically under `flock .nib/agents/<name>/transcript.lock` (temp file + rename) so a partial write cannot truncate it.
+
 See also: [CLI reference](CLI.md) · [Context Editing & Swarms](context-and-swarms.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).
