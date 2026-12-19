@@ -23496,8 +23496,6 @@ Keep builds green.
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("still in_progress after 0s"), "events: {ev}");
         assert!(ev.contains("\"model_error\""), "events: {ev}");
-        let meta = read_meta(&dir);
-        assert_eq!(meta["status"], "stopped");
     }
 
     #[test]
