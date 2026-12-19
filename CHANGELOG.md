@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.1
 
 - **CLI output no longer panics on a closed pipe:** `nib --help | head -3`, `nib --version | head -0`, `nib goal | head`, `nib wake | head` and `nib -p "..." | head` used to print `failed printing to stdout: Broken pipe (os error 32)` and exit 101 when the reader closed early. Help, version, `goal`, `wake` and the final `-p` answer now ignore a closed stdout (new Unix test `tests/cli_closed_stdout.rs`).
 
