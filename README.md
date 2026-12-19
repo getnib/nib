@@ -251,7 +251,7 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 
 All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.md`. `AGENTS_DEPTH` (default `3`) limits how many tiers load. The hierarchy reloads every step, so an edit takes effect at the next one.
 
-**Skills** are folders with a `SKILL.md` that has `name` and `description` in its front matter. `nib` looks in `~/.agents/skills/` and `{root}/.agents/skills/`, and also in `.nib/skills`, `.claude/skills` and `~/.nib/skills`.
+**Skills** are folders with a `SKILL.md` that has `name` and `description` in its front matter. `nib` looks in `~/.agents/skills/` and `{root}/.agents/skills/`, and also in `.nib/skills` (or `$NIB_STATE_DIR/skills`), `.claude/skills`, `~/.nib/skills` and `~/.config/nib/skills/`.
 
 **MCP servers** come from `~/.agents/mcp-settings.json`, `{root}/.agents/mcp-settings.json` and `{root}/.mcp.json`, merged. `mcpServers` entries use `stdio` or `http`, and `${ENV_VAR}` is expanded.
 

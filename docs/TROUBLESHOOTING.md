@@ -92,7 +92,7 @@ A `running` entry whose pid is dead is a crashed agent. Treat it as `errored`, c
 
 ## Skills are not in the system message
 
-Skills are folders containing `SKILL.md` with `name` and `description` in the front matter. `nib` looks in `~/.agents/skills/`, `{root}/.agents/skills/`, `.nib/skills`, `.claude/skills` and `~/.nib/skills` (plus any folders in the `skills` setting). `skills=off` disables them all. Only the name and description are injected; the agent reads the file body when the work matches. `AGENTS_DEPTH` (default `3`) limits how many rule tiers load.
+Skills are folders containing `SKILL.md` with `name` and `description` in the front matter. `nib` looks in `~/.agents/skills/`, `{root}/.agents/skills/`, `.nib/skills` (or `$NIB_STATE_DIR/skills`), `.claude/skills`, `~/.nib/skills` and `~/.config/nib/skills/` (plus any folders in the `skills` setting). `skills=off` disables them all. Only the name and description are injected; the agent reads the file body when the work matches. `AGENTS_DEPTH` (default `3`) limits how many rule tiers load.
 
 ## MCP tools are missing
 

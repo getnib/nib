@@ -102,6 +102,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `NIB_COLOR` | `1` forces colour in the interactive session; `NO_COLOR` disables it. |
 | `NIB_QUIET` | Set (any value) to silence progress output in non-interactive runs. |
 | `NIB_SKIP_OLLAMA` | `1` skips probing local Ollama models at startup. |
+| `OLLAMA_HOST` | Ollama endpoint probed for local models (default `http://127.0.0.1:11434`). |
 | `AGENTS_ROOT` | Root for project `AGENTS.md` rules; `NIB_ROOT` wins over it. |
 | `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
 
