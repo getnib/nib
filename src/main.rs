@@ -2838,6 +2838,11 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
             })
             .unwrap_or(true),
         "max_output_tokens": 16384,
+        // Audit RP-09: after an abnormal stop (max_turns / budget / model_error) arm a one-shot
+        // wake when none is armed, so an agent never ends stopped without a wake.
+        "auto_rearm": true,
+        "auto_rearm_delay_s": 120,
+        "auto_rearm_overflow_s": 1800,
         "max_turns": 200,
         "max_cost_usd": 0.0,
         "max_minutes": 0.0,
@@ -3138,6 +3143,18 @@ fn load_config_env_in(
     let mc = env_model_cmd(get_env("NIB_MODEL_CMD"));
     if !mc.is_null() {
         c["model_cmd"] = mc;
+    }
+    if let Some(raw) = get_env("NIB_AUTO_REARM") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => c["auto_rearm"] = json!(false),
+            "1" | "true" | "yes" | "on" => c["auto_rearm"] = json!(true),
+            _ => {}
+        }
+    }
+    if let Some(raw) = get_env("NIB_AUTO_REARM_DELAY_S") {
+        if let Ok(n) = raw.trim().parse::<u64>() {
+            c["auto_rearm_delay_s"] = json!(n);
+        }
     }
     if let Some(raw) = get_env("NIB_REQUIRE_WAKE_DECISION") {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -7025,6 +7042,47 @@ impl Agent {
         !self.ephemeral && (!self.single_shot || self.acp_sink.is_some())
     }
 
+    /// Audit RP-09: a run that stops abnormally (max_turns, max_cost_usd, max_minutes,
+    /// context_overflow, model_error) must not leave the agent with no wake armed. When no
+    /// future wake is set, arm one `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for
+    /// context_overflow). `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
+    fn auto_rearm_wake(&mut self, why: &str) {
+        if !self.self_wake_enabled() || self.cfg["auto_rearm"].as_bool() == Some(false) {
+            return;
+        }
+        let now = now_ms() as u64;
+        let adir = agents_dir_in(&self.state_dir).join(&self.name);
+        if read_wake_state(&adir).is_some_and(|w| w.wake_at_ms > now) {
+            return;
+        }
+        let delay_s = if why == "context_overflow" {
+            self.cfg["auto_rearm_overflow_s"].as_u64().unwrap_or(1800)
+        } else {
+            self.cfg["auto_rearm_delay_s"].as_u64().unwrap_or(120)
+        };
+        let wake_at_ms = now.saturating_add(delay_s.saturating_mul(1000));
+        let reason = format!("auto-rearm after {why} stop");
+        match set_wake_state_in(
+            &self.root,
+            &self.state_dir,
+            &self.name,
+            wake_at_ms,
+            Some(&reason),
+            true,
+            "auto_rearm",
+        ) {
+            Ok(_) => {
+                self.event(
+                    "auto_rearm",
+                    json!({"why": why, "delay_s": delay_s, "wake_at": format_iso_utc(wake_at_ms, true)}),
+                );
+            }
+            Err(e) => {
+                self.event("auto_rearm_failed", json!({"why": why, "error": truncate(&e, 200)}));
+            }
+        }
+    }
+
     /// Split invariant base instructions from dynamic repo/skills/identity developer context.
     fn system_message_parts(&self) -> (String, String) {
         if self.cfg["no_tools"].as_bool() == Some(true) {
@@ -9726,6 +9784,7 @@ impl Agent {
                     return 0;
                 }
                 self.save("stopped", Some(why));
+                self.auto_rearm_wake(why);
                 eprintln!("nib: stopped at {why} {}", self.meter());
                 return 2;
             }
@@ -9812,6 +9871,7 @@ impl Agent {
                         "errored"
                     };
                     self.save(status, Some(reason));
+                    self.auto_rearm_wake(reason);
                     eprintln!("nib: model call failed: {}", self.last_error);
                     return 1;
                 }
@@ -15201,6 +15261,75 @@ print(json.dumps(out))
         assert_eq!(meta["eta"]["id"], json!("x1"));
         assert_eq!(meta["eta"]["cost_usd"], json!(3.0));
         assert_eq!(meta["status"], json!("stopped"));
+    }
+
+    fn auto_rearm_agent(tmp: &TempDir, cfg: Value) -> Agent {
+        let dir = tmp.0.join(".nib").join("agents").join("main");
+        let a = test_agent(dir, cfg, vec![json!({"role": "user", "content": "go"})]);
+        fs::create_dir_all(&a.dir).unwrap();
+        a
+    }
+
+    #[test]
+    fn auto_rearm_arms_wake_when_none_armed() {
+        // Audit RP-09: an abnormal stop (max_turns / budget / model_error) must leave a wake armed.
+        let tmp = TempDir::new("auto-rearm");
+        let mut a = auto_rearm_agent(&tmp, defaults());
+        let before = now_ms() as u64;
+        a.auto_rearm_wake("max_turns");
+        let w = read_wake_state(&a.dir).expect("wake.json armed");
+        assert!((before + 119_000..=before + 125_000).contains(&w.wake_at_ms), "{}", w.wake_at_ms);
+        assert_eq!(w.reason.as_deref(), Some("auto-rearm after max_turns stop"));
+        let ev = fs::read_to_string(a.dir.join("events.jsonl")).unwrap_or_default();
+        assert!(ev.contains("\"kind\":\"auto_rearm\""), "{ev}");
+        let meta = read_meta(&a.dir);
+        assert_eq!(meta["next_wake_at"], json!(w.wake_at));
+    }
+
+    #[test]
+    fn auto_rearm_keeps_existing_future_wake() {
+        let tmp = TempDir::new("auto-rearm-keep");
+        let mut a = auto_rearm_agent(&tmp, defaults());
+        let wake_at = now_ms() as u64 + 3_600_000;
+        set_wake_state_in(&a.root, &a.state_dir, &a.name, wake_at, Some("keep me"), false, "test").unwrap();
+        a.auto_rearm_wake("model_error");
+        let w = read_wake_state(&a.dir).unwrap();
+        assert_eq!(w.wake_at_ms, wake_at);
+        assert_eq!(w.reason.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn auto_rearm_can_be_disabled_and_overflow_waits_longer() {
+        let tmp = TempDir::new("auto-rearm-off");
+        let mut cfg = defaults();
+        cfg["auto_rearm"] = json!(false);
+        let mut a = auto_rearm_agent(&tmp, cfg);
+        a.auto_rearm_wake("max_turns");
+        assert!(read_wake_state(&a.dir).is_none());
+
+        let tmp2 = TempDir::new("auto-rearm-overflow");
+        let mut cfg2 = defaults();
+        cfg2["auto_rearm_overflow_s"] = json!(5);
+        let mut b = auto_rearm_agent(&tmp2, cfg2);
+        let before = now_ms() as u64;
+        b.auto_rearm_wake("context_overflow");
+        let w = read_wake_state(&b.dir).expect("wake.json armed");
+        assert!((before + 4_900..=before + 8_000).contains(&w.wake_at_ms), "{}", w.wake_at_ms);
+        assert_eq!(w.reason.as_deref(), Some("auto-rearm after context_overflow stop"));
+    }
+
+    #[test]
+    fn auto_rearm_default_on_and_env_override() {
+        let d = defaults_with(&|_| None);
+        assert_eq!(d["auto_rearm"], json!(true));
+        assert_eq!(d["auto_rearm_delay_s"], json!(120));
+        assert_eq!(d["auto_rearm_overflow_s"], json!(1800));
+        let tmp = TempDir::new("auto-rearm-env");
+        let sd = tmp.0.join(".nib");
+        let off = load_config_env_in(&tmp.0, &sd, None, &[], &|k| (k == "NIB_AUTO_REARM").then(|| "0".into()));
+        assert_eq!(off["auto_rearm"], json!(false));
+        let slow = load_config_env_in(&tmp.0, &sd, None, &[], &|k| (k == "NIB_AUTO_REARM_DELAY_S").then(|| "45".into()));
+        assert_eq!(slow["auto_rearm_delay_s"], json!(45));
     }
 
     #[test]
