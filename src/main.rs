@@ -13579,12 +13579,58 @@ fn is_single_shot_task_mode(
 /// A task sent to a running agent is a ping: the text is appended to its
 /// transcript and this command returns at once. A stopped or errored agent
 /// wakes with the text as its next user message.
+/// Owners map lookup (flat JSON object: agent name -> sailbox id), e.g. /var/lib/nibtree/owners.json.
+fn owners_map_owner(owners_file: &Path, name: &str) -> Option<String> {
+    let raw = fs::read_to_string(owners_file).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get(name)?
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Some(owner) when `name` is owned by a box other than `this_box`. Box ids may be
+/// stored full (sb_xxxxxxxx-...) or short (sb_xxxxxxxx), so prefix matches count as same box.
+fn foreign_owner(owners_file: &Path, name: &str, this_box: &str) -> Option<String> {
+    let this_box = this_box.trim();
+    if this_box.is_empty() {
+        return None;
+    }
+    let owner = owners_map_owner(owners_file, name)?;
+    let same = owner == this_box || owner.starts_with(this_box) || this_box.starts_with(&owner);
+    (!same).then_some(owner)
+}
+
+fn foreign_owner_guard(name: &str) {
+    if runtime_env_var("NIB_ALLOW_CROSS_BOX").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "TRUE" | "YES")) {
+        return;
+    }
+    let this_box = runtime_env_var("SAILBOX_ID")
+        .or_else(|| runtime_env_var("NIB_BOX_ID"))
+        .unwrap_or_default();
+    if this_box.trim().is_empty() {
+        return;
+    }
+    let owners_file = runtime_env_var("NIB_OWNERS_FILE")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/nibtree/owners.json"));
+    if let Some(owner) = foreign_owner(&owners_file, name, &this_box) {
+        die(&format!(
+            "agent {name} is owned by box {owner}, not this box ({this_box}); running it here would create a stray local duplicate (name collision on shared files). Send the message to its owner box instead (ops_relay op_ping box={owner}), or set NIB_ALLOW_CROSS_BOX=1 to override."
+        ));
+    }
+}
+
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = find_state_dir(root, &launch_cwd);
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
+    // Issue #85: `nib -n NAME` is local-only; never silently create/wake a stray local copy of
+    // an agent that the owners map assigns to another box.
+    foreign_owner_guard(&name);
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
