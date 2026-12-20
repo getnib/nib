@@ -230,6 +230,11 @@ const HELP: &str = r#"nib - a minimal agent loop
                                                read or set chat-scoped goal.md (+ registry)
   nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--no-timer] [--json]
                                                one-shot self-wake only (no repeatable crons; external messages auto-cancel)
+  nib eta set TITLE --eta 16:30 --cost 3 [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
+  nib eta close ID [--cost ACTUAL] | nib eta list [--org ORG] | nib eta
+                                               ETA + predicted cost per work item (delegates to nib-eta on PATH)
+  nib scaffold [--org ORG] [--print|--snapshot]
+                                               print/snapshot the current scaffold (delegates to nib-scaffold on PATH)
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
@@ -6656,7 +6661,11 @@ impl Agent {
         } else {
             self.cost_basis.as_str()
         };
+        // Preserve the agent's current ETA (`nib eta set` / nib-eta writes meta.json["eta"] + eta.json);
+        // the meter is rebuilt from scratch every step, so carry it across from the file on disk.
+        let prev_eta = read_meta(&self.dir).get("eta").cloned().unwrap_or(Value::Null);
         let mut meta = json!({
+            "eta": prev_eta,
             "status": status, "reason": reason, "turn": self.turn, "tok_in": self.tok_in, "tok_out": self.tok_out,
             "tok_cached": self.tok_cached, "tok_cache_write": self.tok_cache_write, "ctx": self.ctx, "context_window": self.cfg["context_window"],
             "cost_usd": self.cost, "api_cost_usd": self.api_cost, "opencode_allowance_usd": self.opencode_allowance_usd, "cost_basis": cost_basis,
@@ -13558,6 +13567,18 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     a.run()
 }
 
+/// `nib eta ...` / `nib scaffold ...`: hand off to the nib-eta / nib-scaffold helper on PATH
+/// (ops/nibops/nib-eta.py + nib-scaffold.py shims in nib-orchestration). Exit code is passed through.
+fn cmd_external(bin: &str, args: &[String]) -> i32 {
+    match Command::new(bin).args(args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("nib: {bin} not runnable ({e}); install the {bin} shim (ops/nibops in nib-orchestration)");
+            127
+        }
+    }
+}
+
 fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut name = parent.clone().unwrap_or_else(|| "main".to_string());
     let mut status: Option<String> = None;
@@ -14226,6 +14247,8 @@ fn main() {
         Some("-p") | Some("--print") => cmd_task(&root, &args, parent),
         Some("goal") => cmd_goal(&root, &args[1..], parent),
         Some("wake") => cmd_wake(&root, &args[1..], parent),
+        Some("eta") => cmd_external("nib-eta", &args[1..]),
+        Some("scaffold") => cmd_external("nib-scaffold", &args[1..]),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
@@ -15160,6 +15183,29 @@ print(json.dumps(out))
         assert_eq!(req.1["reasoning_effort"], "medium");
         assert_eq!(read_meta(&dir)["status"], "stopped");
         assert_eq!(read_meta(&dir)["turn"], 1);
+    }
+
+    #[test]
+    fn eta_meta_field_survives_meter_save() {
+        let tmp = TempDir::new("eta-meta");
+        let mut a = test_agent(
+            tmp.0.join("main"),
+            defaults(),
+            vec![json!({"role": "user", "content": "first"})],
+        );
+        let eta = json!({"id": "x1", "title": "demo", "eta_at": "2026-12-20T00:30:00Z", "cost_usd": 3.0, "status": "in_flight", "overdue": false});
+        fs::create_dir_all(&a.dir).unwrap();
+        fs::write(a.dir.join("meta.json"), json!({"eta": eta}).to_string()).unwrap();
+        assert!(a.save("stopped", None));
+        let meta = read_meta(&a.dir);
+        assert_eq!(meta["eta"]["id"], json!("x1"));
+        assert_eq!(meta["eta"]["cost_usd"], json!(3.0));
+        assert_eq!(meta["status"], json!("stopped"));
+    }
+
+    #[test]
+    fn cmd_external_missing_binary_returns_127() {
+        assert_eq!(cmd_external("nib-definitely-not-installed-xyz", &["list".to_string()]), 127);
     }
 
     #[test]
