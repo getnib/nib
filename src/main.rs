@@ -81,10 +81,41 @@ type SpawnedChild = process::Child;
 #[cfg(windows)]
 type SpawnedChild = GroupChild;
 
+/// True for the Unix `ETXTBSY` ("Text file busy", os error 26) spawn failure.
+/// A concurrent fork in another thread can inherit a write fd to a script that
+/// was just written, so exec fails until that child exits.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_text_file_busy(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Spawn `c`, briefly retrying only on ETXTBSY (up to 5 retries, 10-50ms backoff).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn spawn_retry_text_busy(c: &mut Command) -> io::Result<process::Child> {
+    let mut attempt = 0u64;
+    loop {
+        match c.spawn() {
+            Err(e) if is_text_file_busy(&e) && attempt < 5 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(10 * attempt));
+            }
+            other => return other,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn spawn_grouped(c: &mut Command) -> io::Result<SpawnedChild> {
     c.process_group(0);
-    c.spawn()
+    spawn_retry_text_busy(c)
 }
 
 #[cfg(windows)]
@@ -24005,5 +24036,37 @@ Keep builds green.
             assert!(logged.contains(want), "missing {want:?} in {logged}");
         }
         assert_eq!(agent.advisor_spent_usd(), 0.0);
+    }
+
+    // Linux-only: an open write fd on an executable makes execve fail with
+    // ETXTBSY; macOS and the BSDs do not have that rule.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_retry_succeeds_after_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("etxtbsy");
+        let script = tmp.0.join("busy.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // An open write fd on the script makes exec fail with ETXTBSY.
+        let hold = fs::OpenOptions::new().write(true).open(&script).unwrap();
+        let mut plain = Command::new(&script);
+        let err = plain.spawn().unwrap_err();
+        assert!(is_text_file_busy(&err), "expected ETXTBSY, got {err}");
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(hold);
+        });
+        let mut c = Command::new(&script);
+        let mut child = spawn_retry_text_busy(&mut c).expect("retry should succeed");
+        let _ = child.wait();
+        closer.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn text_file_busy_only_matches_etxtbsy() {
+        assert!(is_text_file_busy(&io::Error::from_raw_os_error(26)));
+        assert!(!is_text_file_busy(&io::Error::from_raw_os_error(27)));
     }
 }
