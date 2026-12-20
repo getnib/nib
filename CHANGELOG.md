@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`nib eta` and `nib scaffold` subcommands:** hand off to the `nib-eta` / `nib-scaffold` helper on `PATH` (exit code passed through; exit `127` with a clear message when the helper is missing), and `nib` preserves the `eta` field in `meta.json` when it rewrites the meter. Documented in [docs/CLI.md](docs/CLI.md).
+- **Auto-rearm a wake after an abnormal stop:** a run that ends from `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` with no wake armed now arms one automatically (`auto_rearm_delay_s=120`, `auto_rearm_overflow_s=1800` after `context_overflow`, logged as an `auto_rearm` event) so the agent does not go silent. `auto_rearm=false` / `NIB_AUTO_REARM=0` disables it. Documented in the README settings table and [docs/CLI.md](docs/CLI.md).
+- **Spawn retries briefly on `ETXTBSY`:** on Unix, `spawn_grouped` retries up to 5 times (10-50ms backoff) when `exec` fails with "Text file busy", which fixes the flaky `advisor_logs_through_advisor_learn_and_honors_audit_skip` CI test; a new test covers the retry.
+
 ## v0.3.1
 
 - **CLI output no longer panics on a closed pipe:** `nib --help | head -3`, `nib --version | head -0`, `nib goal | head`, `nib wake | head` and `nib -p "..." | head` used to print `failed printing to stdout: Broken pipe (os error 32)` and exit 101 when the reader closed early. Help, version, `goal`, `wake` and the final `-p` answer now ignore a closed stdout (new Unix test `tests/cli_closed_stdout.rs`).

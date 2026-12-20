@@ -354,6 +354,8 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
 | `skills` | `""` (`"off"` disables) | Extra skill folders, in addition to the ones listed under [Agents Standard](#agents-standard) |
 | `require_wake_decision` | `true` (`NIB_REQUIRE_WAKE_DECISION=0` disables) | Block stopping until the final reply decides to keep working or arms a one-shot wake (`next wake: ...` line, `nib wake`, or `--clear`) |
+| `auto_rearm` | `true` (`NIB_AUTO_REARM=0` disables) | After an abnormal stop (`max_turns`, `max_cost_usd`, `max_minutes`, `model_error`, `context_overflow`) with no wake armed, arm one automatically so the agent does not go silent |
+| `auto_rearm_delay_s`, `auto_rearm_overflow_s` | `120`, `1800` | Delay before the auto-rearmed wake (seconds); the second value is used after `context_overflow` |
 | `mcp` | on (`"off"` disables) | Set `"off"` to skip MCP server discovery entirely (also skipped with `--no-tools`) |
 | `stream` | off (`true` in the interactive session) | Stream the reply as it arrives instead of waiting for the full response |
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |

@@ -15,6 +15,11 @@ nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set the chat-scoped goal.md
 nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--json]
                                                one-shot self-wake only
+nib eta set TITLE --eta HH:MM --cost USD [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
+nib eta close ID [--cost ACTUAL] | nib eta list [--org ORG] | nib eta
+                                               ETA + predicted cost per work item (delegates to nib-eta on PATH)
+nib scaffold [--org ORG] [--print|--snapshot]
+                                               print or snapshot the current org scaffold (delegates to nib-scaffold on PATH)
 nib --acp                                      Agent Client Protocol server (JSON-RPC over stdio)
 nib -V | --version                             print the version
 nib -h | --help                                print the built-in help
@@ -56,6 +61,19 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 - In standalone mode `nib` spawns a lightweight detached one-shot timer. `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` leaves timing to an external host. `NIB_WAKE_BIN` points at an alternate wake handler.
 - Any incoming external message (a ping, a new task) cancels the pending wake automatically, so there is no duplicate turn.
 - An agent can also arm a wake by ending a reply with a visible line: `next wake: <ISO-8601 | in 12m> (reason: ...)`.
+- **Auto-rearm after an abnormal stop.** When a run ends because of `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` and no future wake is armed, `nib` arms one for `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for `context_overflow`) with reason `auto-rearm after <why> stop`, so the agent does not go silent. It is logged as an `auto_rearm` event. `auto_rearm=false` (or `NIB_AUTO_REARM=0`) turns it off; an already-armed future wake is left alone.
+
+## `nib eta` and `nib scaffold`
+
+```text
+nib eta set TITLE --eta HH:MM --cost USD [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
+nib eta close ID [--cost ACTUAL]
+nib eta list [--org ORG]
+nib eta
+nib scaffold [--org ORG] [--print|--snapshot]
+```
+
+`nib` does not implement these itself: it hands the arguments to the `nib-eta` / `nib-scaffold` helper found on `PATH` (the `ops/nibops/nib-eta.py` and `nib-scaffold.py` shims in nib-orchestration) and passes the helper's exit code through. If the helper is missing it prints `nib: nib-eta not runnable (...)` and exits `127`. `nib eta` tracks ETA + predicted cost per work item (`set`, `close --cost`, `list`); `nib scaffold` prints or publishes (`--snapshot`) the current org scaffold. `nib` preserves the `eta` field in `meta.json` when it rewrites the meter.
 
 ## `nib --acp`
 
@@ -90,6 +108,8 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `NIB_REASONING_EFFORT` | `low`, `medium`, `high` where the provider supports it. |
 | `NIB_AGENT` | The agent name stamped into registry entries and child processes. |
 | `NIB_REQUIRE_WAKE_DECISION` | `1` (default) blocks stopping without a wake decision; `0` disables. |
+| `NIB_AUTO_REARM` | `1` (default) arms a wake after an abnormal stop when none is set; `0`/`false`/`off` disables. |
+| `NIB_AUTO_REARM_DELAY_S` | Delay in seconds for the auto-rearmed wake (default `120`; `auto_rearm_overflow_s`, default `1800`, after `context_overflow`). |
 | `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |
 | `NIB_WAKE_BIN` | Alternate wake timer executable. |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses the signed-in `claude`, `codex`, `agy` and `opencode` CLIs without a key. |
@@ -123,7 +143,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
     handoff.md              auto-handoff note written when context reaches context_window
-    meta.json               the meter: age_s, turn, status, tok_in / tok_cached / tok_out / tok_cache_write, ctx, ctx_pct, cost_usd, api_cost_usd, cache_hit_pct, edit_count / edit_history, goal / goal_status, next_wake_at* / next_wake_reason
+    meta.json               the meter: age_s, turn, status, tok_in / tok_cached / tok_out / tok_cache_write, ctx, ctx_pct, cost_usd, api_cost_usd, cache_hit_pct, edit_count / edit_history, goal / goal_status, next_wake_at* / next_wake_reason, eta
     events.jsonl            transcript edit and goal/wake event log
     AGENTS.md               this agent's rules (optional)
     inbox/                  plain folder, yours to use
