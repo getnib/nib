@@ -32,7 +32,7 @@ The command is always `nib`. The task is text, `@file`, or `-` for stdin.
 | Flag | Meaning |
 | --- | --- |
 | `-n`, `--name NAME` | The agent, kept in `.nib/agents/NAME` (default: `main`). |
-| `-m`, `--model MODEL` | Model ID or subscription prefix: `claude/*`, `agy/*`, `codex/*`, `opencode-go/*`, `sail/<model>`, or an API model ID. |
+| `-m`, `--model MODEL` | Model ID: `opencode-go/*`, `sail/<model>`, or an API model ID. Subscription prefixes `claude/*`, `agy/*`, `codex/*` were removed in v0.3.6 and are refused. |
 | `-i`, `--interactive` | Force the interactive session. |
 | `-p`, `--print` | Force a single task run, even in a terminal. |
 | `--fresh` | Drop the agent's transcript and meter before it starts. |

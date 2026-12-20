@@ -347,7 +347,7 @@
         <a href="#benchmarks">Benchmarks</a>
         <a href="#concepts">Concepts</a>
         <a href="#agents-standard">Agents Standard</a>
-        <a href="#subscriptions">Subscriptions</a>
+        <a href="#subscriptions">Providers</a>
         <a href="#frameworks">IDE &amp; ACP</a>
         <a href="#security">Security</a>
         <a href="#faq">FAQ</a>
@@ -592,9 +592,10 @@ jq -c . .nib/agents.jsonl
       <pre class="code mono" id="inspectorCode" style="margin:0; max-height:360px;"></pre>
     </div>
 
-    <h2 id="subscriptions">Subscriptions and providers</h2>
+    <h2 id="subscriptions">Providers</h2>
     <p class="sublead">
-      <code>nib</code> detects signed-in subscription CLIs and exported API keys, and routes each model name to its provider.
+      <code>nib</code> routes each model name to its provider: Sail, OpenCode Go, exported API keys or a local server.
+      Subscription CLIs are not harness backends since v0.3.6: <code>claude/*</code>, <code>agy/*</code> and <code>codex/*</code> are refused; Claude Code, Codex and Antigravity run as their own agent sessions (for example as advisors).
       Pick a model with <code>-m</code> or the <code>model</code> setting.
     </p>
     <div class="table-wrap glass-card">
@@ -603,9 +604,6 @@ jq -c . .nib/agents.jsonl
           <tr><th>Mode</th><th>Models</th><th>Auth</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Claude Code (Pro / Max)</strong></td><td class="mono">claude/*</td><td>Signed-in <code>claude</code> CLI. Strips <code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code> and <code>ANTHROPIC_BASE_URL</code>.</td></tr>
-          <tr><td><strong>Antigravity</strong></td><td class="mono">agy/*</td><td>Signed-in <code>agy</code> CLI. Strips <code>GEMINI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code> and <code>OPENROUTER_API_KEY</code>.</td></tr>
-          <tr><td><strong>OpenAI Codex (ChatGPT)</strong></td><td class="mono">codex/*</td><td>Signed-in <code>codex</code> CLI. Strips <code>OPENAI_API_KEY</code>, <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_BASE</code>.</td></tr>
           <tr><td><strong>Direct API keys</strong></td><td class="mono">ANTHROPIC / OPENAI / GEMINI / OPENROUTER / DEEPSEEK / ZAI</td><td>Exported keys or <code>.nib/config.json</code>. Model-aware routing across native Anthropic and OpenAI endpoints.</td></tr>
           <tr><td><strong>Local models</strong></td><td class="mono">NIB_API_BASE=http://localhost:11434/v1</td><td>None. Any OpenAI-compatible local server, such as Ollama, llama.cpp or vLLM.</td></tr>
         </tbody>
@@ -665,7 +663,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Why so few primitives?</strong></p>
       <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">Because <code>bash</code> and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply.</p>
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Can I use my subscriptions?</strong></p>
-      <p style="margin:0; font-size:15px; color:var(--nib-text-sec);">Yes. Claude Code, OpenAI Codex and Antigravity run through the CLI you are already signed in to. More questions are answered in the <a href="https://github.com/getnib/nib#faq">README</a>.</p>
+      <p style="margin:0; font-size:15px; color:var(--nib-text-sec);">Not as harness model backends: since v0.3.6 <code>claude/*</code>, <code>agy/*</code> and <code>codex/*</code> are refused with a clear error. Claude Code, Codex and Antigravity run as their own agent sessions (for example as advisors). <code>nib</code> itself routes Sail, OpenCode Go, API keys and local models. More questions are answered in the <a href="https://github.com/getnib/nib#faq">README</a>.</p>
     </div>
 
     <footer>

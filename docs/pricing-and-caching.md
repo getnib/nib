@@ -4,6 +4,8 @@
 
 ## Public API List Prices (`$ / 1M tokens`)
 
+> **Note (v0.3.6):** the `claude/*`, `agy/*` and `codex/*` subscription backends were removed from the harness. The rows below remain as pricing bookkeeping for historical transcripts metered under those ids. `glm/*` still routes through the Z.ai API key.
+
 Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge on an active subscription (bounded by weekly/5h caps), while `nib` records exact equivalent API spend (`api_cost_usd`) alongside `cost_usd` in `meta.json` using public list rates (or your `.nib/config.json` overrides):
 
 | Model family | Subscription / Backend | Input | Cached Read | Cache Write (5m / 1h) | Output | >272K Input Tier |

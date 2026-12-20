@@ -268,15 +268,14 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
 
 `nib` keeps its own state in `.nib/`.
 
-## Subscriptions and providers
+## Providers
 
-`nib` detects signed-in subscription CLIs and exported API keys, and routes each model name to its provider. Pick a model with `-m` or the `model` setting. With several keys exported at once, `nib` routes `claude-opus-5-5`, `gpt-6.2-astra`, `gemini-4-carbon` and `glm-5.4` to the matching provider without extra flags. `/model` switches models inside an interactive session.
+> **Subscription CLIs are not harness backends (since v0.3.6).** `claude/*`, `agy/*` and `codex/*` are refused with a clear error. Claude Code, Codex and Antigravity run as their own agent sessions (for example as advisors), not as `nib` model backends.
+
+`nib` detects exported API keys (and Sail, OpenCode Go or a local server) and routes each model name to its provider. Pick a model with `-m` or the `model` setting. With several keys exported at once, `nib` routes `claude-opus-5-5`, `gpt-6.2-astra`, `gemini-4-carbon` and `glm-5.4` to the matching provider without extra flags. `/model` switches models inside an interactive session.
 
 | Mode | Model Prefix / Config | Auth Source | Notes |
 | --- | --- | --- | --- |
-| **Claude Code (Pro / Max)** | `claude/*` | Signed-in `claude` CLI | Strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` so an exported API key does not force paid API billing (`claude/claude-opus-5-5`, `claude/claude-sonnet-5-5`) |
-| **Antigravity** | `agy/*` | Signed-in `agy` CLI | Strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` (`agy/gemini-4-carbon`, `agy/gemini-4-neon`, `agy/claude-opus-5-5`); keeps one persistent `agy` process per agent (`agy_persistent: "off"` disables) |
-| **OpenAI Codex (ChatGPT)** | `codex/*` | Signed-in `codex` CLI (`~/.codex/auth.json` or `$CODEX_AUTH_JSON_PATH`) | Strips `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` (`codex/gpt-6.2-astra`, `codex/gpt-6.2-sol`); by default calls the Codex Responses API directly and falls back to the `codex` CLI (event `codex_direct_fallback`); `codex_direct: "off"` always uses the CLI |
 | **OpenCode Go** | `opencode-go/*` | Signed-in `opencode` (`~/.local/share/opencode/opencode.db` / `auth.json`) or `OPENCODE_API_KEY` | Native HTTPS to `https://opencode.ai/inference/go/openai/v1` with `x-opencode-session`, OAuth refresh, and `billing_source: "go"` (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`, `opencode-go/glm-5.4`) |
 | **Sail Research (flex)** | `deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `sail/<model>` | `SAIL_API_KEY` | Native background `POST /v1/responses` with `service_tier: "flex"`, polled to completion with backoff; stable-prefix input plus a per-chat `prompt_cache_key`; exact cost from `/v1/models` flex prices (cached 1h) metered as `cost_basis: "sail_flex"`; retries on 408/409/429/5xx and failed generations with an `Idempotency-Key`, with no fallback to another provider. With no `SAIL_API_KEY` nib sends no `Authorization` header, so a credential-injecting proxy or egress policy can supply it. Tunables: `sail_service_tier`, `sail_max_attempts`, `sail_poll_initial_ms`, `sail_poll_max_ms`, `sail_queue_timeout_s`, `sail_in_progress_timeout_s` (default 600s: an `in_progress` job silent that long is treated as a stuck generation and resubmitted, instead of blocking until `sail_queue_timeout_s`=4200s). An explicit `NIB_API_BASE` still wins for the bare model id. |
 | **Advisor tool** | `advisor` in config or `NIB_ADVISOR_BRIDGE` + `NIB_ADVISOR_MODEL` | Seat bridge (OpenAI-compatible, one sleeping box per seat) | Adds an `advisor(question, context, decision_type, proposal)` tool. The driver writes its own `proposal` first. With `NIB_ADVISOR_LEARN` (path to `advisor_learn.py`), each call goes through `advisor_learn.py ask`, which logs the pair and applies adaptive sampling: once a decision type has 90% agreement over 30 calls, only 10% are audited. The call is metered at the API-equivalent price under `by_model["advisor:<model>"]` and capped by `NIB_ADVISOR_BUDGET_USD` per chat. `NIB_ADVISOR_SEAT` and `NIB_ORG` label it. Model editions: `editions.advisors` in config (`[{model, seat, subscription}]`, written by nib-orchestration `model_editions.nib_config`) lists the advisor models this agent may pick; any other `NIB_ADVISOR_MODEL` is refused, and the edition's seat labels the usage so it counts against that subscription. The driver stays `editions.driver` (DeepSeek V4.1 Flash 1214 on Sail flex). |
@@ -333,7 +332,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `$NIB_MODEL` | Model ID or subscription prefix (`claude/*`, `agy/*`, `codex/*`, `opencode-go/*`) |
+| `model` | `$NIB_MODEL` | Model ID (`opencode-go/*`, `sail/<model>`, an API model id, or a local-server model; subscription prefixes `claude/*`, `agy/*`, `codex/*` are refused since v0.3.6) |
 | `api_base` | `$NIB_API_BASE` or auto-detected | API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, etc.) |
 | `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
 | `api_format` | `$NIB_API_FORMAT` or auto | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
@@ -361,12 +360,12 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |
 | `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | After turn `N`, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
-| `codex_direct` | on (`"off"`/`false` disables) | For `codex/*`, call the Codex Responses API directly with the signed-in Codex credentials instead of the `codex` CLI; falls back to the CLI on auth/transport errors (`codex_direct_fallback`); also `NIB_CODEX_DIRECT=0` |
-| `codex_responses_url` | `https://chatgpt.com/backend-api/codex/responses` | Endpoint for direct `codex/*` calls (default, or `NIB_CODEX_RESPONSES_URL` when set) |
-| `codex_auth_json_path` | `$CODEX_AUTH_JSON_PATH`, `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` | Where the Codex CLI stores its sign-in, read for direct `codex/*` calls |
-| `agy_persistent` | on (`"off"`/`false` disables) | Keep one persistent `agy` process per agent across turns instead of starting a new process each turn; also `NIB_AGY_PERSISTENT=0` |
+| `codex_direct` | on (`"off"`/`false` disables) | For `codex/*`, call the Codex Responses API directly with the signed-in Codex credentials instead of the `codex` CLI; falls back to the CLI on auth/transport errors (`codex_direct_fallback`); also `NIB_CODEX_DIRECT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
+| `codex_responses_url` | `https://chatgpt.com/backend-api/codex/responses` | Endpoint for direct `codex/*` calls (default, or `NIB_CODEX_RESPONSES_URL` when set) (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
+| `codex_auth_json_path` | `$CODEX_AUTH_JSON_PATH`, `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` | Where the Codex CLI stores its sign-in, read for direct `codex/*` calls (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
+| `agy_persistent` | on (`"off"`/`false` disables) | Keep one persistent `agy` process per agent across turns instead of starting a new process each turn; also `NIB_AGY_PERSISTENT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
-| `sub_cli_cmd` | `null` | Override the argv used to run subscription CLI backends (`claude/*`, `agy/*`, `codex/*`) — for wrappers and tests |
+| `sub_cli_cmd` | `null` | Override the argv used to run subscription CLI backends (`claude/*`, `agy/*`, `codex/*`) — for wrappers and tests (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 
 If `.nib/prompt.md` exists, it replaces the built-in system prompt.
@@ -400,7 +399,7 @@ Because `bash` and files cover everything else, and whatever the harness hardcod
 Copy its files. `cp .nib/agents/a/transcript.jsonl .nib/agents/a/transcript-$(date +%F).jsonl` keeps a point to return to. `cp -r .nib/agents/a .nib/agents/b` forks it. To rewind, copy an older file back over the transcript and ping the agent.
 
 **Can I use my subscriptions?**
-Yes. Claude Code (`claude/*`), OpenAI Codex (`codex/*`) and Antigravity (`agy/*`) run through the CLI you are already signed in to, and `nib` strips the API key variables for that provider so the request is billed to the subscription. Sign in to the CLI, then run `nib -m claude/claude-opus-5-5 "task"`.
+Not as harness model backends: since v0.3.6 `claude/*`, `agy/*` and `codex/*` are refused with a clear error. Claude Code, Codex and Antigravity run as their own agent sessions (for example as advisors, outside `nib`'s model loop). For `nib` itself, pick a Sail, OpenCode Go, API-key or local model (`nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "task"`).
 
 > **Security note:** `nib` runs the model's `bash` commands directly with your permissions and does not prompt before executing. Set `"shell"` in `.nib/config.json` to run commands in a container, or use a VM, when working on untrusted code. See [SECURITY.md](SECURITY.md).
 
