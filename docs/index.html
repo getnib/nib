@@ -398,8 +398,17 @@
     <h2 id="quick-start">Quick start</h2>
     <div class="glass-card" style="padding:16px 18px; margin:16px 0 26px;">
 <pre class="code mono" style="margin:0;">
-# A subscription you are already signed in to
-nib -m claude/claude-opus-5-5 "find why the tests fail and fix them"
+# OpenCode Go (signed-in opencode or OPENCODE_API_KEY)
+nib -m opencode-go/deepseek-v4.1-flash "find why the tests fail and fix them"
+
+# Sail flex (SAIL_API_KEY)
+nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "find why the tests fail and fix them"
+
+# Any API key provider, e.g. ANTHROPIC_API_KEY / OPENAI_API_KEY
+nib -m claude-sonnet-5-5 "fix failing tests"
+
+# Local models (Ollama, llama.cpp, vLLM)
+NIB_API_BASE=http://localhost:11434/v1 nib -m qwen3:8b "refactor parser.rs"
 
 # Start an agent in the background, then ping it
 nib -n worker "write tests for parser.rs" &amp;
@@ -711,7 +720,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "  \"age_s\": 19,",
         "  \"edit_count\": 1,",
         "  \"edit_history\": [{\"turn\": 1, \"before_msgs\": 6, \"after_msgs\": 4}],",
-        "  \"model\": \"claude/claude-sonnet-5-5\",",
+        "  \"model\": \"opencode-go/deepseek-v4.1-flash\",",
         "  \"pid\": 41872",
         "}",
       ].join("\n"),

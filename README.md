@@ -85,21 +85,27 @@ nix run github:getnib/nib -- --version
 ## Quick start
 
 ```sh
-# Subscriptions, through the CLI you are already signed in to
-nib -m claude/claude-opus-5-5 "find why the tests fail and fix them"
-nib -m codex/gpt-6.2-astra "profile and optimize parser.rs"
-nib -m agy/gemini-4-carbon "audit auth.py and add tests"
-nib -m opencode-go/deepseek-v4.1-flash "fix failing tests"   # OpenCode Go
-nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "fix failing tests"   # Sail flex (SAIL_API_KEY)
+# OpenCode Go — signed-in `opencode` or OPENCODE_API_KEY
+nib -m opencode-go/deepseek-v4.1-flash "find why the tests fail and fix them"
+
+# Sail flex — SAIL_API_KEY (or NIB_SAIL_TIER)
+export SAIL_API_KEY=...
+nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "find why the tests fail and fix them"
 
 # API keys
 export ANTHROPIC_API_KEY=sk-ant-...
-nib -m claude-sonnet-5-5 "find why the tests fail and fix them"
+nib -m claude-sonnet-5-5 "fix failing tests"
+
+# Any other OpenAI-compatible provider, or a local model
+export OPENAI_API_KEY=...
+nib -m gpt-6.2-astra "profile and optimize parser.rs"
 
 # Local models (Ollama, llama.cpp, vLLM)
 export NIB_API_BASE=http://localhost:11434/v1
 nib -m qwen3:8b "refactor parser.rs and run cargo test"
 ```
+
+Subscription CLIs (`claude/*`, `agy/*`, `codex/*`) are not `nib` model backends since v0.3.6 and are refused; see [Providers](#providers).
 
 The command is always `nib`. The task is text, `@file` or `-` for stdin.
 

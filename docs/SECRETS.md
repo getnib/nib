@@ -53,12 +53,13 @@ Practical rules:
 `nib` reads model credentials from the signed-in provider CLI or from the
 environment. It does not write model API keys into the `.nib/` state files.
 
-- Subscription CLIs (`claude/*`, `agy/*`, `codex/*`, `opencode-go/*`) use their
-  existing login stores (`~/.claude`, `~/.codex`, `~/.local/share/opencode`, ...).
-  When you pick a subscription model, `nib` strips the conflicting API-key
-  environment variables before launching that CLI (for example
-  `ANTHROPIC_API_KEY` for `claude/*`) so an exported key does not silently switch
-  a subscription run to paid API billing.
+- OpenCode Go (`opencode-go/*`) uses the signed-in `opencode` store
+  (`~/.local/share/opencode/opencode.db` / `auth.json`) or `OPENCODE_API_KEY`.
+  When you pick it, `nib` strips the conflicting API-key environment variables
+  so an exported key does not silently switch you to paid API billing.
+  (Claude Code, Codex and Antigravity subscription prefixes `claude/*`,
+  `agy/*`, `codex/*` were removed in v0.3.6 and are refused; those CLIs run
+  as their own sessions, outside `nib`'s model loop.)
 - API providers read the named environment variable (`ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`,
   `ZAI_API_KEY`, `SAIL_API_KEY`, or `api_key_env` in settings). `api_key_env`

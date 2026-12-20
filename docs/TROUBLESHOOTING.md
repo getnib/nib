@@ -11,10 +11,8 @@ nib: no model set. Pass -m MODEL, set NIB_MODEL, or set an API key: ...
 `nib` found no `-m`/`NIB_MODEL`, no `model` in `.nib/config.json`, and no provider key in the environment. Pick one:
 
 ```sh
-nib -m claude/claude-opus-5-5 "fix tests"            # signed-in Claude Code CLI
-nib -m codex/gpt-6.2-astra "fix tests"               # signed-in Codex CLI
-nib -m agy/gemini-4-carbon "fix tests"               # signed-in Antigravity CLI
-nib -m opencode-go/deepseek-v4.1-flash "fix tests"   # OpenCode Go
+nib -m opencode-go/deepseek-v4.1-flash "fix tests"          # OpenCode Go
+SAIL_API_KEY=... nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "fix tests"   # Sail flex
 ANTHROPIC_API_KEY=... NIB_MODEL=claude-sonnet-5-5 nib "fix tests"
 NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3:8b nib "fix tests"
 ```
@@ -22,21 +20,17 @@ NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3:8b nib "fix tests"
 Or save it once in `.nib/config.json`:
 
 ```json
-{ "model": "claude/claude-opus-5-5" }
+{ "model": "opencode-go/deepseek-v4.1-flash" }
 ```
 
-## A subscription CLI is not signed in
+## `claude/*`, `agy/*` and `codex/*` are refused (v0.3.6+)
 
-Subscription routes run through the CLI you already use, so sign in there first:
+Subscription CLI backends were removed in v0.3.6. `nib` exits with a message saying so; Claude Code, Codex and Antigravity run as their own agent sessions (for example as advisors), not as `nib` model backends. Use a non-prefixed provider instead:
 
 ```sh
-claude          # Claude Code (claude/*)
-codex           # OpenAI Codex (codex/*)
-agy             # Antigravity (agy/*)
-opencode auth login opencode --method device   # OpenCode Go (opencode-go/*)
+nib -m opencode-go/deepseek-v4.1-flash "fix tests"   # OpenCode Go; sign in with: opencode auth login opencode --method device
+nib -m claude-sonnet-5-5 "fix tests"                 # Anthropic API key
 ```
-
-`nib` strips the matching API key variables for the subscription you picked (`ANTHROPIC_API_KEY` for `claude/*`, `OPENAI_API_KEY` for `codex/*`, and so on) so an exported key does not silently switch you to paid API billing. If you *want* API billing, use the bare model ID (`claude-sonnet-5-5`, `gpt-6.2-astra`) instead of the `claude/*` / `codex/*` prefix.
 
 ## An API key is set but not used
 
