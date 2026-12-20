@@ -125,6 +125,9 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `OLLAMA_HOST` | Ollama endpoint probed for local models (default `http://127.0.0.1:11434`). |
 | `AGENTS_ROOT` | Root for project `AGENTS.md` rules; `NIB_ROOT` wins over it. |
 | `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
+| `NIB_OWNERS_FILE` | Owners map (flat JSON: agent name → Sailbox id). Default `/var/lib/nibtree/owners.json`. When a box has an owners map and `SAILBOX_ID` set, `nib -n NAME` refuses (exit 1, naming the owner box) to create or wake a local copy of an agent owned by another box. |
+| `SAILBOX_ID`, `NIB_BOX_ID` | This box's id, compared against the owners map. Unset = no ownership check. |
+| `NIB_ALLOW_CROSS_BOX` | `1` disables the owners-map guard (e.g. for a deliberate local copy). |
 
 Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
 
