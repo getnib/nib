@@ -11,4 +11,5 @@
 - [SECRETS.md](SECRETS.md): secret handling, on-disk state, egress/sandbox boundaries and the per-lane age key quickstart.
 - [knowledge-graph.md](knowledge-graph.md): append-only knowledge graph for agent work: event shape, five-stage evidence, fold/snapshot, and a stdlib reference writer in examples/kg.
 - [LAUNCH.md](LAUNCH.md): short launch note (HN title + 7 bullets, X post) for approval before posting.
+- [ACTIVATION_REPLAY.md](ACTIVATION_REPLAY.md): research note — cheap activation replay of stored trajectories for steering and LoRA iterations (`ops/replay/replay_activations.py`).
 - [PROOF.md](PROOF.md): the verified results, how each one is checked (paired runs, five-stage evidence, append-only knowledge graph, fail-closed regression gate) and what is not claimed yet.

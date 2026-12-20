@@ -22,12 +22,14 @@ cargo build --release --locked
 
 | Path | What it is |
 | --- | --- |
+| `AGENTS.md` | Short guide for agents (and people) working on this repo: the docs to read before changing a primitive. |
 | `src/main.rs` | The harness: CLI, agent loop, providers, tools, ACP server, and the unit tests (`#[cfg(test)] mod tests` at the bottom). |
 | `src/mcp.rs`, `src/tls.rs` | MCP client (stdio / http) and TLS roots. |
 | `docs/` | User docs; start at [docs/README.md](docs/README.md). `docs/index.html` plus its assets is the GitHub Pages landing page. |
 | `examples/` | Small stdlib reference pieces: `kg/kg.py` (append-only knowledge graph writer) and `lane-keys/` (age reader). |
 | `bench/` | Footprint and comparison helpers (`footprint.sh`, `compaction.py`, `compare.sh`). |
 | `tests/` | Integration tests (ACP goal and parent). |
+| `ops/` | Research helpers that are not part of the binary, e.g. `ops/replay/replay_activations.py` ([docs/ACTIVATION_REPLAY.md](docs/ACTIVATION_REPLAY.md)). |
 | `install.sh`, `install.ps1` | Installers that verify `SHA256SUMS.txt` from the latest release. |
 | `.github/workflows/` | `ci.yml` (tests on Linux, macOS and Windows), `pages.yml` (deploys `docs/` to GitHub Pages on pushes to `main` that touch `docs/**`), `release.yml` (tag-triggered builds, archives and checksums). |
 
