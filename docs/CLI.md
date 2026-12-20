@@ -134,6 +134,10 @@ The guard has two halves (#85): (1) the owners map says NAME belongs to another 
 
 Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
 
+## Sail flex queue waits
+
+When a Sail (flex) call sits in the provider queue for more than 60s, `nib` records the wait and starts the next turn with a `[nib queue]` notice: the previous model call waited `Ns` in the Sail flex queue (a provider-side stall, not a tool or context problem) and there is no need to retry the model because of it. The meter exposes `queue_wait_s` (most recent single wait over the threshold this run, whole seconds) and `queued_s` (total queued time this run), and each wait over the threshold is appended to `events.jsonl` as a `queue_wait` event with `queued_ms`, `queued_s` and `threshold_s`.
+
 ## Files and state
 
 ```text
@@ -149,7 +153,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
     handoff.md              auto-handoff note written when context reaches context_window
-    meta.json               the meter: age_s, turn, status, tok_in / tok_cached / tok_out / tok_cache_write, ctx, ctx_pct, cost_usd, api_cost_usd, cache_hit_pct, edit_count / edit_history, goal / goal_status, next_wake_at* / next_wake_reason, eta
+    meta.json               the meter: age_s, turn, status, tok_in / tok_cached / tok_out / tok_cache_write, ctx, ctx_pct, cost_usd, api_cost_usd, cache_hit_pct, edit_count / edit_history, goal / goal_status, next_wake_at* / next_wake_reason, eta, box, queue_wait_s / queued_s
     events.jsonl            transcript edit and goal/wake event log
     AGENTS.md               this agent's rules (optional)
     inbox/                  plain folder, yours to use

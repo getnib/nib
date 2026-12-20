@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Owners-map guard follow-ups (#90):** `nib -i -n NAME` and `nib wake -n NAME` now apply the same cross-box guard as `nib -n NAME`; a local agent dir whose `meta.json` records another box (`box` / `sailbox_id` / `sailbox`) is refused as a copied/stray dir even without an owners map. `meta.json` and `.nib/agents.jsonl` now carry a `box` field stamping the owning box (#92). `NIB_OWNERS_GS` fetches the owners map from a `gs://` URL when the local file is missing (3s timeout, cached to `NIB_OWNERS_FILE`, silent on failure); the map also accepts a top-level `{"owners": {...}}` wrapper and per-entry `{"box": "sb_..."}` / `{"sailbox": "sb_..."}` objects. Under `cargo test` the guard ignores ambient `SAILBOX_ID` / owners-map env so tests stay isolated.
+
+## v0.3.3
+
+- **Cross-box guard for `nib -n NAME` (#86, #87, #85):** `nib -n NAME` no longer silently creates or wakes a stray local copy of an agent owned by another box. It consults the owners map (`NIB_OWNERS_FILE`, default `/var/lib/nibtree/owners.json`) against `SAILBOX_ID`, exits 1 naming the owner box, and creates/delivers nothing; `NIB_ALLOW_CROSS_BOX=1` overrides and no map means the guard is off. Documented in [docs/CLI.md](docs/CLI.md).
+- **Sail flex queue waits are visible (#88):** when a model call waits more than 60s in the Sail flex queue, the next turn starts with a `[nib queue]` notice explaining it was a provider-side stall (not a tool or context problem) and that retrying is unnecessary. The meter now carries `queue_wait_s` (most recent single wait over the threshold this run) and `queued_s` (total queued time this run), and each wait is logged as a `queue_wait` event.
+- **Default agents follow the box rule:** `.nib` default agent prompts describe one box per CEO plus one autoscaled box per swarm (the owner, Dec 20) instead of one box per agent (#83).
+- **Docs:** linked the previously orphaned `AGENTS.md` and `docs/ACTIVATION_REPLAY.md` and added `ops/` to the repo map (#84).
+
 ## v0.3.2
 
 - **`nib eta` and `nib scaffold` subcommands:** hand off to the `nib-eta` / `nib-scaffold` helper on `PATH` (exit code passed through; exit `127` with a clear message when the helper is missing), and `nib` preserves the `eta` field in `meta.json` when it rewrites the meter. Documented in [docs/CLI.md](docs/CLI.md).
