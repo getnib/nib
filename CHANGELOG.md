@@ -1,5 +1,8 @@
 # Changelog
 
+## [Unreleased]
+- **Per-turn task heartbeat primitive:** after every agent turn, `nib` calls `nib-task heartbeat --from-harness` (fire-and-forget, non-blocking) with the agent, chat and latest user-turn text. The helper stamps `last_update_heartbeat` + `last_update = now` on the task the agent is working on (explicit `task_id` in the turn or `NIB_TASK_ID`, else the chat's single in-progress task) and is a no-op when the agent touched no task. Disable with `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0`.
+
 ## v0.3.5
 
 - **Slow foreground bash hint:** a `bash` tool call that blocks the turn for 45s or more now appends a `[hint]` line to its result suggesting `background=true` (or a shorter timeout plus a self-wake) for waits/polls. Advisory only. Measured on the box: 64% of tool time is calls >=30s and ~29h of tool time across agents is foreground poll loops (`sleep`/`for i`/`until`/`gh pr checks`).

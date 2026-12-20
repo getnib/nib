@@ -163,3 +163,13 @@ When a Sail (flex) call sits in the provider queue for more than 60s, `nib` reco
 `.nib/` is a free folder: `nib` owns `agents/` and `agents.jsonl`, you may add anything else. Stop an agent by killing the pid in the registry. Read the meter with `jq . .nib/agents/<name>/meta.json`, the registry with `jq -c . .nib/agents.jsonl`.
 
 See also: [Primitives](PRIMITIVES.md) · [Concepts](CONCEPTS.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).
+
+## Task heartbeat (automatic)
+
+On every agent turn the harness runs `nib-task heartbeat --from-harness` (if `nib-task` is on
+PATH) without blocking the model loop. It passes `--agent <name> --chat <name>` plus the latest
+user message text in `NIB_TURN_TEXT` (and `NIB_TASK_ID` when set). The helper writes
+`last_update_heartbeat` and `last_update = now` to the task the agent is working on — an explicit
+`task_id` in the turn text/env, otherwise the chat's single in-progress task — and is a no-op when
+the agent touched no such task. Settings: `task_heartbeat=false` (or `NIB_TASK_HEARTBEAT=0`)
+disables it; `task_heartbeat_bin` overrides the helper path.

@@ -2872,6 +2872,10 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         // Audit RP-09: after an abnormal stop (max_turns / budget / model_error) arm a one-shot
         // wake when none is armed, so an agent never ends stopped without a wake.
         "auto_rearm": true,
+        // Per-turn task heartbeat: after each turn, call `nib-task heartbeat --from-harness`
+        // so the task this agent is working on gets last_update_heartbeat + last_update=now.
+        "task_heartbeat": true,
+        "task_heartbeat_bin": "nib-task",
         "auto_rearm_delay_s": 120,
         "auto_rearm_overflow_s": 1800,
         "max_turns": 200,
@@ -6292,6 +6296,89 @@ impl Agent {
 
     /// Goal-met detection: a final reply carrying `<!-- GOAL_COMPLETE -->` marks an active
     /// goal done; `<!-- GOAL_CANCELLED -->` clears it. Other goal states are left alone.
+    /// The text of the most recent user message in the transcript (for task_id discovery).
+    fn last_user_text(&self) -> Option<String> {
+        for m in self.msgs.iter().rev() {
+            if m["role"].as_str() != Some("user") {
+                continue;
+            }
+            match &m["content"] {
+                Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
+                Value::Array(blocks) => {
+                    let mut parts: Vec<String> = Vec::new();
+                    for b in blocks {
+                        if let Some(t) = b["text"].as_str() {
+                            parts.push(t.to_string());
+                        } else if let Some(t) = b.as_str() {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    let joined = parts.join("\n");
+                    if !joined.trim().is_empty() {
+                        return Some(joined);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Per-turn task heartbeat primitive (fire-and-forget, never fails the turn).
+    ///
+    /// After every agent turn, hand the turn's context to `nib-task heartbeat --from-harness`
+    /// (ops/nibops/nib-task in nib-orchestration), which stamps `last_update_heartbeat` and
+    /// `last_update = now` on the task this agent is working on: the task named by an explicit
+    /// `task_id` in the turn (NIB_TASK_ID or the turn text), else the single in_progress task
+    /// of this agent's chat. It is a no-op when the agent touched no task, when the helper is
+    /// not installed, or when `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0`.
+    fn task_heartbeat_turn(&self) {
+        if self.cfg["task_heartbeat"].as_bool() == Some(false) {
+            return;
+        }
+        if runtime_env_var("NIB_TASK_HEARTBEAT").is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+        }) {
+            return;
+        }
+        let bin = self.cfg["task_heartbeat_bin"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("nib-task")
+            .to_string();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("heartbeat")
+            .arg("--from-harness")
+            .arg("--agent")
+            .arg(&self.name)
+            .arg("--chat")
+            .arg(&self.name)
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .current_dir(&self.root)
+            .env("NIB_AGENT", &self.name)
+            .env("NIB_ROOT", &self.root)
+            .env("NIB_STATE_DIR", &self.state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(tid) = runtime_env_var("NIB_TASK_ID").filter(|t| !t.trim().is_empty()) {
+            cmd.env("NIB_TASK_ID", tid);
+        }
+        if let Some(text) = self.last_user_text() {
+            cmd.env("NIB_TURN_TEXT", truncate(&text, 4000));
+        }
+        // Detached: the helper runs in its own process and is reaped on a background thread so
+        // a slow or missing task store never delays the model turn.
+        if let Ok(mut child) = cmd.spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
     fn apply_goal_marker(&mut self, final_content: &str) {
         let Some(update) = goal_marker_update(final_content) else {
             return;
@@ -9888,6 +9975,7 @@ impl Agent {
                 return 2;
             }
             self.turn += 1;
+            self.task_heartbeat_turn();
             let turn_default_eff = self.default_effort_for_current_model();
             let (turn_effort, turn_escalated) = self.effective_reasoning_effort(turn_default_eff);
             if turn_escalated && !self.effort_escalation_logged {
@@ -15657,7 +15745,101 @@ print(json.dumps(out))
         assert_eq!(slow["auto_rearm_delay_s"], json!(45));
     }
 
+    #[cfg(unix)]
+    fn install_fake_nib_task(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("nib-task.log");
+        let bin = dir.join("nib-task");
+        let script = format!(
+            "#!/bin/sh\n{{ printf 'ARGS:%s\\n' \"$*\"; printf 'NIB_AGENT=%s\\nNIB_TASK_ID=%s\\nNIB_TURN_TEXT=%s\\n' \"$NIB_AGENT\" \"$NIB_TASK_ID\" \"$NIB_TURN_TEXT\"; }} >> '{}'\n",
+            log.display()
+        );
+        fs::write(&bin, script).unwrap();
+        let mut perm = fs::metadata(&bin).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&bin, perm).unwrap();
+        (bin, log)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_log(log: &Path) -> String {
+        for _ in 0..40 {
+            if let Ok(s) = fs::read_to_string(log) {
+                if !s.trim().is_empty() {
+                    return s;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        fs::read_to_string(log).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
     #[test]
+    fn task_heartbeat_turn_calls_helper_with_turn_context() {
+        let tmp = TempDir::new("hb-turn");
+        let dir = tmp.0.join("main");
+        let (bin, log) = install_fake_nib_task(&tmp.0);
+        let mut cfg = defaults();
+        cfg["task_heartbeat_bin"] = json!(bin.to_str().unwrap());
+        let agent = test_agent(
+            dir,
+            cfg,
+            vec![
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "work on task_id=t-abc please"}),
+            ],
+        );
+        agent.task_heartbeat_turn();
+        let out = wait_for_log(&log);
+        assert!(out.contains("ARGS:heartbeat --from-harness --agent main --chat main"), "log: {out}");
+        assert!(out.contains("NIB_AGENT=main"), "log: {out}");
+        assert!(out.contains("work on task_id=t-abc please"), "log: {out}");
+    }
+
+    #[test]
+    fn task_heartbeat_turn_missing_helper_is_a_noop() {
+        let tmp = TempDir::new("hb-missing");
+        let dir = tmp.0.join("main");
+        let mut cfg = defaults();
+        cfg["task_heartbeat_bin"] = json!(tmp.0.join("no-such-nib-task").to_str().unwrap());
+        let agent = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        agent.task_heartbeat_turn(); // must not panic
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_heartbeat_turn_can_be_disabled() {
+        let tmp = TempDir::new("hb-off");
+        let dir = tmp.0.join("main");
+        let (bin, log) = install_fake_nib_task(&tmp.0);
+        let mut cfg = defaults();
+        cfg["task_heartbeat_bin"] = json!(bin.to_str().unwrap());
+        cfg["task_heartbeat"] = json!(false);
+        let agent = test_agent(dir, cfg, vec![json!({"role": "user", "content": "hi"})]);
+        agent.task_heartbeat_turn();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!log.exists(), "helper must not run when disabled");
+    }
+
+    #[test]
+    fn last_user_text_reads_string_and_block_content() {
+        let tmp = TempDir::new("hb-text");
+        let dir = tmp.0.join("main");
+        let a = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![
+                json!({"role": "user", "content": "first"}),
+                json!({"role": "assistant", "content": "ok"}),
+                json!({"role": "user", "content": [{"type": "text", "text": "second block"}]}),
+            ],
+        );
+        assert_eq!(a.last_user_text().as_deref(), Some("second block"));
+        let b = test_agent(dir, defaults(), vec![json!({"role": "assistant", "content": "none"})]);
+        assert_eq!(b.last_user_text(), None);
+    }
+
     fn cmd_external_missing_binary_returns_127() {
         assert_eq!(cmd_external("nib-definitely-not-installed-xyz", &["list".to_string()]), 127);
     }
