@@ -15840,6 +15840,7 @@ print(json.dumps(out))
         assert_eq!(b.last_user_text(), None);
     }
 
+    #[test]
     fn cmd_external_missing_binary_returns_127() {
         assert_eq!(cmd_external("nib-definitely-not-installed-xyz", &["list".to_string()]), 127);
     }
@@ -21935,7 +21936,11 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         fs::write(
             &fake_nib,
             format!(
-                "#!/bin/sh\nprintf 'FIRE=%s ARGS=%s\\n' \"$NIB_WAKE_FIRE\" \"$*\" >> \"{}\"\n",
+                // Only a real fire (NIB_WAKE_FIRE=1, set by run_wake_wait) may write the log.
+                // A parallel test that arms a wake while NIB_WAKE_BIN points here executes this
+                // script as a wake timer (no NIB_WAKE_FIRE); it must stay silent so section 3's
+                // "stale token never fires" assertion cannot race with that write.
+                "#!/bin/sh\nif [ \"$NIB_WAKE_FIRE\" = \"1\" ]; then printf 'FIRE=%s ARGS=%s\\n' \"$NIB_WAKE_FIRE\" \"$*\" >> \"{}\" ; fi\n",
                 log_file.display()
             ),
         )
