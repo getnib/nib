@@ -1,7 +1,12 @@
 # Changelog
 
 ## [Unreleased]
-- **Per-turn task heartbeat primitive:** after every agent turn, `nib` calls `nib-task heartbeat --from-harness` (fire-and-forget, non-blocking) with the agent, chat and latest user-turn text. The helper stamps `last_update_heartbeat` + `last_update = now` on the task the agent is working on (explicit `task_id` in the turn or `NIB_TASK_ID`, else the chat's single in-progress task) and is a no-op when the agent touched no task. Disable with `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0`.
+
+## v0.3.6
+
+- **Per-turn task heartbeat primitive (#95):** after every agent turn, `nib` calls `nib-task heartbeat --from-harness` (fire-and-forget, non-blocking) with the agent, chat and latest user-turn text. The helper stamps `last_update_heartbeat` + `last_update = now` on the task the agent is working on (explicit `task_id` in the turn or `NIB_TASK_ID`, else the chat's single in-progress task) and is a no-op when the agent touched no task. Disable with `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0`.
+- **Harness: subscription backends removed (#98):** `claude/*`, `agy/*` and `codex/*` subscription backends are gone from the harness; advisor chats run as their own CLI sessions instead. Model selection now uses the Sail backends (`NIB_SAIL_TIER` etc.).
+- **Test stability (#99):** fixed the cross-test `NIB_WAKE_BIN` flake and restored a lost `#[test]` (main CI had been red after #95).
 
 ## v0.3.5
 
