@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.2
 
 - **`nib eta` and `nib scaffold` subcommands:** hand off to the `nib-eta` / `nib-scaffold` helper on `PATH` (exit code passed through; exit `127` with a clear message when the helper is missing), and `nib` preserves the `eta` field in `meta.json` when it rewrites the meter. Documented in [docs/CLI.md](docs/CLI.md).
 - **Auto-rearm a wake after an abnormal stop:** a run that ends from `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` with no wake armed now arms one automatically (`auto_rearm_delay_s=120`, `auto_rearm_overflow_s=1800` after `context_overflow`, logged as an `auto_rearm` event) so the agent does not go silent. `auto_rearm=false` / `NIB_AUTO_REARM=0` disables it. Documented in the README settings table and [docs/CLI.md](docs/CLI.md).
