@@ -54,9 +54,12 @@ Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` margi
 
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
 
-## One box per agent · the owner, December 18, 2026 (10:5x PM PT)
+## Box rule · the owner, December 20, 2026 (3:35 AM PT) — REPLACES "one box per agent"
 
-Every agent (CEO, platform lead, hunter, swarm worker) runs in its own Sailbox. Never pack many agents onto one box again. Idle boxes sleep between turns (under 1c/h when idle); spawn creates a box for the agent, and agents never share a box. One agent = one box = one wake.
+- Each CEO gets **one box**, shared by the CEO and all its normal subagents (leads, engineers, advisors' callers).
+- Anything **scalable** (swarms, hunter fleets, bench/eval fan-outs, GPU or heavy jobs) goes in its **own box**: one box per swarm, shared by that swarm's workers.
+- **Autoscale**: grow the box as workers are added; spill to another box for that swarm when CPU is >85% sustained or memory >80%. Idle boxes sleep; a finished swarm box sleeps then is archived (never deleted).
+- Never pack a swarm onto a CEO box; never one box per agent.
 
 ## Always use history · the owner, December 18, 2026 (10:5x PM PT)
 
