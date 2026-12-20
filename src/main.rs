@@ -6763,6 +6763,12 @@ impl Agent {
         });
         meta["queue_wait_s"] = json!(self.last_queue_wait_s);
         meta["queued_s"] = json!((self.run_queued_ms + 500) / 1000);
+        // Stamp the box that owns this agent dir so a copied/forked dir can be refused
+        // by the cross-box guard even when no owners map is available (#85/#90).
+        let box_id = local_box_id();
+        if !box_id.is_empty() {
+            meta["box"] = json!(box_id);
+        }
         if !self.codex_session_id.is_empty()
             && parse_subscription_model(self.cfg["model"].as_str().unwrap_or(""))
                 .is_some_and(|(b, _)| b == SubBackend::Codex)
@@ -6795,6 +6801,8 @@ impl Agent {
             } else {
                 self.dir.join("meta.json").to_string_lossy().into_owned()
             };
+            let reg_box = local_box_id();
+            let reg_box = if reg_box.is_empty() { Value::Null } else { json!(reg_box) };
             registry_set(
                 &self.registry,
                 &json!({
@@ -6804,7 +6812,8 @@ impl Agent {
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
                     "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
                     "ctx_pct": self.ctx_pct(), "context_warning": self.context_warning_active(),
-                    "queue_wait_s": self.last_queue_wait_s, "queued_s": (self.run_queued_ms + 500) / 1000
+                    "queue_wait_s": self.last_queue_wait_s, "queued_s": (self.run_queued_ms + 500) / 1000,
+                    "box": reg_box
                 }),
             );
         }
