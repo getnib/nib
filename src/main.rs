@@ -6094,6 +6094,9 @@ enum CodexDirectErr {
     Fatal(String),
 }
 
+/// A single Sail call queued longer than this (ms) gets a notice line at the next turn start + meta `queue_wait_s`.
+const QUEUE_NOTICE_THRESHOLD_MS: u64 = 60_000;
+
 /// Cumulative wall-clock split for the meter, carried across runs in meta.json.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Timing {
@@ -6176,6 +6179,12 @@ struct Agent {
     pending: Vec<Value>,
     turn: u64,
     timing: Timing,
+    /// Queue wait (ms) over the notice threshold seen in the most recent Sail call; shown as a notice at the next turn start.
+    queue_notice_ms: u64,
+    /// Total ms this run's model calls spent `queued` in the Sail flex queue.
+    run_queued_ms: u64,
+    /// Last single Sail queue wait over the notice threshold, in whole seconds (0 = none this run).
+    last_queue_wait_s: u64,
     tok_in: u64,
     tok_out: u64,
     tok_cached: u64,
@@ -6446,6 +6455,30 @@ impl Agent {
         let thr = self.context_warn_pct();
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         thr > 0.0 && win > 0 && self.ctx_pct() >= thr
+    }
+
+    /// Record a Sail flex queue wait. Waits over 60s set a notice for the next turn start and log a `queue_wait` event.
+    fn note_queue_wait(&mut self, ms: u64) {
+        self.run_queued_ms = self.run_queued_ms.saturating_add(ms);
+        if ms > QUEUE_NOTICE_THRESHOLD_MS {
+            let s = (ms + 500) / 1000;
+            self.last_queue_wait_s = s;
+            self.queue_notice_ms = ms;
+            self.event(
+                "queue_wait",
+                json!({"queued_ms": ms, "queued_s": s, "threshold_s": QUEUE_NOTICE_THRESHOLD_MS / 1000}),
+            );
+        }
+    }
+
+    fn queue_notice_text(&self) -> Option<String> {
+        if self.queue_notice_ms <= QUEUE_NOTICE_THRESHOLD_MS {
+            return None;
+        }
+        let s = (self.queue_notice_ms + 500) / 1000;
+        Some(format!(
+            "[nib queue] the previous model call waited {s}s in the Sail flex queue before starting (provider-side stall, not a tool or context problem). Do not retry the model because of it."
+        ))
     }
 
     fn context_warning_text(&self) -> Option<String> {
@@ -6728,6 +6761,8 @@ impl Agent {
             "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
             "by_model": Value::Object(by_model_json)
         });
+        meta["queue_wait_s"] = json!(self.last_queue_wait_s);
+        meta["queued_s"] = json!((self.run_queued_ms + 500) / 1000);
         if !self.codex_session_id.is_empty()
             && parse_subscription_model(self.cfg["model"].as_str().unwrap_or(""))
                 .is_some_and(|(b, _)| b == SubBackend::Codex)
@@ -6768,7 +6803,8 @@ impl Agent {
                     "started": self.started_ms, "meter": meter,
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
                     "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
-                    "ctx_pct": self.ctx_pct(), "context_warning": self.context_warning_active()
+                    "ctx_pct": self.ctx_pct(), "context_warning": self.context_warning_active(),
+                    "queue_wait_s": self.last_queue_wait_s, "queued_s": (self.run_queued_ms + 500) / 1000
                 }),
             );
         }
@@ -7215,6 +7251,13 @@ impl Agent {
             if let Some(last) = msgs.last_mut() {
                 if last["role"].as_str() == Some("user") {
                     append_context_warning_to_msg(last, &warn);
+                }
+            }
+        }
+        if let Some(note) = self.queue_notice_text() {
+            if let Some(last) = msgs.last_mut() {
+                if last["role"].as_str() == Some("user") {
+                    append_context_warning_to_msg(last, &note);
                 }
             }
         }
@@ -9122,6 +9165,8 @@ impl Agent {
                 );
                 continue;
             };
+            // The previous call's queue notice was delivered in the request just built; clear it for this call.
+            self.queue_notice_ms = 0;
             let mut delay = poll_initial_ms;
             let mut poll_errors = 0u32;
             let mut seen_status = String::new();
@@ -9134,7 +9179,9 @@ impl Agent {
                 if status != seen_status {
                     // Time a flex job spends in `queued`, as seen by polling.
                     if let Some(q) = queued_since.take() {
-                        self.timing.queue_ms += q.elapsed().as_millis() as u64;
+                        let qms = q.elapsed().as_millis() as u64;
+                        self.timing.queue_ms += qms;
+                        self.note_queue_wait(qms);
                     }
                     if status == "queued" {
                         queued_since = Some(Instant::now());
@@ -10495,6 +10542,12 @@ impl Agent {
                     last_out.push_str(&warn);
                 }
             }
+            if let Some(note) = self.queue_notice_text() {
+                if let Some((_, last_out)) = results.last_mut() {
+                    last_out.push('\n');
+                    last_out.push_str(&note);
+                }
+            }
             let inflight = self
                 .msgs
                 .last()
@@ -10526,6 +10579,9 @@ impl Agent {
                 eprintln!("{}", self.meter());
                 if let Some(warn) = self.context_warning_text() {
                     eprintln!("{warn}");
+                }
+                if let Some(note) = self.queue_notice_text() {
+                    eprintln!("{note}");
                 }
             }
         }
@@ -11131,6 +11187,9 @@ fn open_agent_with_state(
         pending: vec![],
         turn: prev_meta["turn"].as_u64().unwrap_or(0),
         timing: Timing::from_meta(&prev_meta),
+        queue_notice_ms: 0,
+        run_queued_ms: 0,
+        last_queue_wait_s: 0,
         tok_in: prev_meta["tok_in"].as_u64().unwrap_or(0),
         tok_out: prev_meta["tok_out"].as_u64().unwrap_or(0),
         tok_cached: prev_meta["tok_cached"].as_u64().unwrap_or(0),
@@ -11260,6 +11319,9 @@ fn open_ephemeral_agent_with_state(
         pending: vec![],
         turn: 0,
         timing: Timing::default(),
+        queue_notice_ms: 0,
+        run_queued_ms: 0,
+        last_queue_wait_s: 0,
         tok_in: 0,
         tok_out: 0,
         tok_cached: 0,
@@ -14480,6 +14542,9 @@ mod tests {
             pending: vec![],
             turn: 0,
             timing: Timing::default(),
+            queue_notice_ms: 0,
+            run_queued_ms: 0,
+            last_queue_wait_s: 0,
             tok_in: 0,
             tok_out: 0,
             tok_cached: 0,
@@ -21711,6 +21776,54 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             "Done.\nnext wake: {future_iso} (reason: follow up)"
         ))
         .is_some());
+    }
+
+    #[test]
+    fn test_queue_wait_notice() {
+        let tmp = TempDir::new("queue-wait");
+        let root = &tmp.0;
+        let dir = agents_dir(root).join("qw");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        let mut ag = test_agent(
+            dir.clone(),
+            defaults(),
+            vec![json!({"role": "user", "content": "continue work"})],
+        );
+        ag.registry = root.join(".nib/agents.jsonl");
+
+        // Under 60s: no notice, no event, but queued_s still counts the wait.
+        ag.note_queue_wait(59_000);
+        assert!(ag.queue_notice_text().is_none());
+        assert_eq!(ag.last_queue_wait_s, 0);
+        assert_eq!((ag.run_queued_ms + 500) / 1000, 59);
+        let req0 = ag.request_messages();
+        assert!(!serde_json::to_string(&req0).unwrap().contains("[nib queue]"));
+
+        // Over 60s: notice at the next turn start + meta fields + queue_wait event.
+        ag.note_queue_wait(113_400);
+        assert_eq!(ag.last_queue_wait_s, 113);
+        let note = ag.queue_notice_text().unwrap();
+        assert!(note.contains("[nib queue]"));
+        assert!(note.contains("113s"));
+        let req1 = ag.request_messages();
+        let last = req1.last().unwrap();
+        assert!(last["content"].as_str().unwrap().contains("[nib queue]"));
+        ag.save("running", None);
+        let meta = read_meta(&ag.dir);
+        assert_eq!(meta["queue_wait_s"], 113);
+        assert_eq!(meta["queued_s"], 172);
+        let row: Value = serde_json::from_str(
+            fs::read_to_string(root.join(".nib/agents.jsonl"))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(row["queue_wait_s"], 113);
+        assert_eq!(row["queued_s"], 172);
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(events.contains("\"queue_wait\""), "events file: {events:?} ephemeral={}", ag.ephemeral);
     }
 
     #[test]
