@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Slow foreground bash hint:** a `bash` tool call that blocks the turn for 45s or more now appends a `[hint]` line to its result suggesting `background=true` (or a shorter timeout plus a self-wake) for waits/polls. Advisory only. Measured on the box: 64% of tool time is calls >=30s and ~29h of tool time across agents is foreground poll loops (`sleep`/`for i`/`until`/`gh pr checks`).
+
 ## v0.3.4
 
 - **Owners-map guard follow-ups (#90):** `nib -i -n NAME` and `nib wake -n NAME` now apply the same cross-box guard as `nib -n NAME`; a local agent dir whose `meta.json` records another box (`box` / `sailbox_id` / `sailbox`) is refused as a copied/stray dir even without an owners map. `meta.json` and `.nib/agents.jsonl` now carry a `box` field stamping the owning box (#92). `NIB_OWNERS_GS` fetches the owners map from a `gs://` URL when the local file is missing (3s timeout, cached to `NIB_OWNERS_FILE`, silent on failure); the map also accepts a top-level `{"owners": {...}}` wrapper and per-entry `{"box": "sb_..."}` / `{"sailbox": "sb_..."}` objects. Under `cargo test` the guard ignores ambient `SAILBOX_ID` / owners-map env so tests stay isolated.

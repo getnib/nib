@@ -3266,6 +3266,18 @@ fn strip_nul_bytes(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Hint appended to a bash result when a foreground call blocked the turn for a long time.
+/// Purely advisory: nudges toward background=true or shorter timeouts so polling loops don't stall a turn.
+fn slow_tool_hint(elapsed_ms: u64, background: bool) -> Option<String> {
+    if background || elapsed_ms < 45_000 {
+        return None;
+    }
+    Some(format!(
+        "[hint] This bash call ran {}s in the foreground and blocked the turn. For waits/polls use background=true (or a shorter timeout + self-wake); keep foreground commands short.",
+        elapsed_ms / 1000
+    ))
+}
+
 fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -> String {
     let lossy = String::from_utf8_lossy(raw_bytes);
     let text = strip_nul_bytes(&lossy);
@@ -10528,7 +10540,13 @@ impl Agent {
                     }));
                 }
                 if tool_name == "bash" {
-                    self.event("tool", json!({"command": args["command"], "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
+                    let tool_ms = t0.elapsed().as_millis() as u64;
+                    self.event("tool", json!({"command": args["command"], "ms": tool_ms, "bytes": out.len()}));
+                    let bg = args["background"].as_bool().unwrap_or(false);
+                    if let Some(hint) = slow_tool_hint(tool_ms, bg) {
+                        out.push('\n');
+                        out.push_str(&hint);
+                    }
                 } else {
                     self.event("tool", json!({"tool": tool_name, "ms": t0.elapsed().as_millis() as u64, "bytes": out.len()}));
                 }
@@ -21996,6 +22014,13 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         assert!(events.contains("\"queue_wait\""), "events file: {events:?} ephemeral={}", ag.ephemeral);
     }
 
+    #[test]
+    fn test_slow_tool_hint_threshold() {
+        assert!(slow_tool_hint(44_999, false).is_none());
+        let h = slow_tool_hint(45_000, false).expect("hint at 45s");
+        assert!(h.contains("45s") && h.contains("background=true"));
+        assert!(slow_tool_hint(120_000, true).is_none());
+    }
     #[test]
     fn test_context_warning_primitive() {
         let tmp = TempDir::new("ctx-warn");
