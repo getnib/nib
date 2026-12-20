@@ -13502,7 +13502,10 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
+    // Issue #85: interactive mode creates the agent dir too, so it needs the same guard as a task.
+    foreign_owner_guard(&name);
     let dir = agents_dir_in(&state_dir).join(&name);
+    local_meta_box_guard(&name, &dir);
     if is_running(&state_dir.join("agents.jsonl"), &name) {
         die(&format!(
             "agent {name} is already running; nib -n {name} <text> sends it a message"
@@ -13641,46 +13644,193 @@ fn is_single_shot_task_mode(
 /// A task sent to a running agent is a ping: the text is appended to its
 /// transcript and this command returns at once. A stopped or errored agent
 /// wakes with the text as its next user message.
-/// Owners map lookup (flat JSON object: agent name -> sailbox id), e.g. /var/lib/nibtree/owners.json.
-fn owners_map_owner(owners_file: &Path, name: &str) -> Option<String> {
-    let raw = fs::read_to_string(owners_file).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    v.get(name)?
+/// Owners map lookup (JSON object: agent name -> sailbox id; also tolerates `{"owners": {...}}`
+/// and `{"box": "..."}` values), e.g. /var/lib/nibtree/owners.json.
+fn owners_map_owner_in(raw: &str, name: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let map = v.get("owners").filter(|m| m.is_object()).unwrap_or(&v);
+    let entry = map.get(name)?;
+    let s = entry
         .as_str()
+        .or_else(|| entry.get("box").and_then(|b| b.as_str()))
+        .or_else(|| entry.get("sailbox").and_then(|b| b.as_str()))?;
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Env var read for the cross-box guard. Unit tests run in-process on real boxes where the
+/// owners map and SAILBOX_ID exist, so under cfg(test) the guard ignores ambient guard env and
+/// stays off (tests drive the guard through its pure functions or the spawned binary instead).
+fn guard_env_var(key: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        let _ = key;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        env::var(key).ok()
+    }
+}
+
+/// Owners map path: `NIB_OWNERS_FILE` (default /var/lib/nibtree/owners.json).
+fn owners_file_path() -> PathBuf {
+    guard_env_var("NIB_OWNERS_FILE")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/nibtree/owners.json"))
+}
+
+/// Best-effort `gcloud storage cat <url>` with a hard timeout. Never blocks longer than `timeout`.
+fn gcloud_cat_with_timeout(url: &str, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = Command::new("gcloud")
+        .args(["storage", "cat", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    child.stdout.take()?.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?;
+    Some(text)
+}
+
+/// Owners map contents, or `None` when there is no usable map. When the local file is missing and
+/// `NIB_OWNERS_GS` is a `gs://` URL, fetch it best-effort with a short timeout and cache it back
+/// to the path. Any failure is silent: no map means the guard stays off (today's behaviour).
+fn owners_map_raw(owners_file: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(owners_file) {
+        return Some(raw);
+    }
+    let url = guard_env_var("NIB_OWNERS_GS")?.trim().to_string();
+    if !url.starts_with("gs://") {
+        return None;
+    }
+    let raw = gcloud_cat_with_timeout(&url, Duration::from_secs(3))?;
+    if let Some(parent) = owners_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = owners_file.with_extension(format!("json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &raw).is_ok() {
+        let _ = fs::rename(&tmp, owners_file);
+    }
+    Some(raw)
+}
+
+/// Box ids may be stored full (sb_xxxxxxxx-...) or short (sb_xxxxxxxx), so prefix matches count
+/// as the same box. Empty ids never match.
+fn same_box(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(b) || b.starts_with(a))
+}
+
+/// This box's id: `SAILBOX_ID`, then `NIB_BOX_ID` (empty when unknown).
+fn local_box_id() -> String {
+    guard_env_var("SAILBOX_ID")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| guard_env_var("NIB_BOX_ID").filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default()
+}
+
+fn allow_cross_box() -> bool {
+    guard_env_var("NIB_ALLOW_CROSS_BOX")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "TRUE" | "YES" | "True" | "Yes"))
+}
+
+/// The box recorded on a local agent dir's meta.json (`box` / `sailbox_id` / `sailbox`), if any.
+/// A dir copied from another box keeps that box's stamp, which is how a forked/copied stray is
+/// told apart from a dir that was really created here.
+fn meta_box_owner(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("meta.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    ["box", "sailbox_id", "sailbox"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-/// Some(owner) when `name` is owned by a box other than `this_box`. Box ids may be
-/// stored full (sb_xxxxxxxx-...) or short (sb_xxxxxxxx), so prefix matches count as same box.
+/// Some(owner) when `name` is owned by a box other than `this_box` according to the owners map.
 fn foreign_owner(owners_file: &Path, name: &str, this_box: &str) -> Option<String> {
-    let this_box = this_box.trim();
-    if this_box.is_empty() {
+    if this_box.trim().is_empty() || allow_cross_box() {
         return None;
     }
-    let owner = owners_map_owner(owners_file, name)?;
-    let same = owner == this_box || owner.starts_with(this_box) || this_box.starts_with(&owner);
-    (!same).then_some(owner)
+    let owner = owners_map_owner_in(&owners_map_raw(owners_file)?, name)?;
+    (!same_box(&owner, this_box)).then_some(owner)
 }
 
+/// One-line refusal for the owners-map rule (kept verbatim for existing tests/scripts).
+fn foreign_owner_message(name: &str, owner: &str, this_box: &str) -> String {
+    format!(
+        "agent {name} is owned by box {owner}, not this box ({this_box}); running it here would create a stray local duplicate (name collision on shared files). Send the message to its owner box instead (ops_relay op_ping box={owner}), or set NIB_ALLOW_CROSS_BOX=1 to override."
+    )
+}
+
+/// One-line refusal for a local agent dir whose meta.json was stamped by another box.
+fn copied_dir_message(name: &str, meta_box: &str, this_box: &str) -> String {
+    format!(
+        "agent {name} exists locally but its meta.json records box {meta_box}, not this box ({this_box}); it looks like a directory copied from another box, and waking it here would run a stray duplicate (name collision on shared files). Use the real agent on box {meta_box} instead (ops_relay op_ping box={meta_box}), or set NIB_ALLOW_CROSS_BOX=1 to override."
+    )
+}
+
+/// Cross-box stray guard (#85): `Some(refusal)` when `name` must not be created or woken on this
+/// box — either the owners map assigns it to another box, or its existing local dir's meta.json
+/// was stamped by another box. Off when this box's id is unknown, when there is no owners map,
+/// or when `NIB_ALLOW_CROSS_BOX` is set.
+fn cross_box_refusal(name: &str, dir: Option<&Path>, this_box: &str, owners_file: &Path) -> Option<String> {
+    if this_box.trim().is_empty() || allow_cross_box() {
+        return None;
+    }
+    if let Some(dir) = dir {
+        if let Some(meta_box) = meta_box_owner(dir) {
+            if !same_box(&meta_box, this_box) {
+                return Some(copied_dir_message(name, &meta_box, this_box));
+            }
+        }
+    }
+    let owner = owners_map_owner_in(&owners_map_raw(owners_file)?, name)?;
+    (!same_box(&owner, this_box)).then(|| foreign_owner_message(name, &owner, this_box))
+}
+
+/// Die (exit 1) when `name` is owned by another box per the owners map.
 fn foreign_owner_guard(name: &str) {
-    if runtime_env_var("NIB_ALLOW_CROSS_BOX").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "TRUE" | "YES")) {
+    let this_box = local_box_id();
+    if let Some(owner) = foreign_owner(&owners_file_path(), name, &this_box) {
+        die(&foreign_owner_message(name, &owner, &this_box));
+    }
+}
+
+/// Die (exit 1) when the local agent dir's meta.json names another box (copied/stray dir).
+fn local_meta_box_guard(name: &str, dir: &Path) {
+    let this_box = local_box_id();
+    if this_box.trim().is_empty() || allow_cross_box() {
         return;
     }
-    let this_box = runtime_env_var("SAILBOX_ID")
-        .or_else(|| runtime_env_var("NIB_BOX_ID"))
-        .unwrap_or_default();
-    if this_box.trim().is_empty() {
-        return;
-    }
-    let owners_file = runtime_env_var("NIB_OWNERS_FILE")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/nibtree/owners.json"));
-    if let Some(owner) = foreign_owner(&owners_file, name, &this_box) {
-        die(&format!(
-            "agent {name} is owned by box {owner}, not this box ({this_box}); running it here would create a stray local duplicate (name collision on shared files). Send the message to its owner box instead (ops_relay op_ping box={owner}), or set NIB_ALLOW_CROSS_BOX=1 to override."
-        ));
+    if let Some(meta_box) = meta_box_owner(dir) {
+        if !same_box(&meta_box, &this_box) {
+            die(&copied_dir_message(name, &meta_box, &this_box));
+        }
     }
 }
 
@@ -13706,6 +13856,8 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         die("empty task");
     }
     let dir = agents_dir_in(&state_dir).join(&name);
+    // Also refuse to wake a local dir copied from another box (meta.json box stamp, #85).
+    local_meta_box_guard(&name, &dir);
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
@@ -14019,6 +14171,10 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = find_state_dir(root, &launch_cwd);
     let dir = agents_dir_in(&state_dir).join(&name);
+    // Issue #85: never arm/clear a wake on a stray local copy of another box's agent.
+    if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
+        return fail(&msg);
+    }
 
     if !clear && at_arg.is_none() && in_arg.is_none() {
         if reason.is_some() {
@@ -20150,6 +20306,11 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
                 "{key} must be isolated in unit tests"
             );
         }
+        // The cross-box guard (#85) must also stay inert inside in-process unit tests: a real
+        // box has SAILBOX_ID and /var/lib/nibtree/owners.json, which made cmd_task die() here.
+        assert_eq!(local_box_id(), "");
+        assert!(!allow_cross_box());
+        assert_eq!(guard_env_var("SAILBOX_ID"), None);
     }
 
     #[test]
@@ -24228,4 +24389,83 @@ Keep builds green.
         assert!(is_text_file_busy(&io::Error::from_raw_os_error(26)));
         assert!(!is_text_file_busy(&io::Error::from_raw_os_error(27)));
     }
+
+    // ---- cross-box stray guard (#85) follow-ups ----
+
+    fn guard_tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nib-guard-unit-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn owners_map_owner_in_reads_flat_wrapped_and_object_entries() {
+        let flat = r#"{"staff-ceo":"sb_ade54221","nib-ceo":" sb_e66752e6 ","empty":""}"#;
+        assert_eq!(owners_map_owner_in(flat, "staff-ceo").as_deref(), Some("sb_ade54221"));
+        assert_eq!(owners_map_owner_in(flat, "nib-ceo").as_deref(), Some("sb_e66752e6"));
+        assert_eq!(owners_map_owner_in(flat, "empty"), None);
+        assert_eq!(owners_map_owner_in(flat, "missing"), None);
+        let wrapped = r#"{"owners":{"a":{"box":"sb_1"},"b":"sb_2","c":{"sailbox":"sb_3"},"_meta":1}}"#;
+        assert_eq!(owners_map_owner_in(wrapped, "a").as_deref(), Some("sb_1"));
+        assert_eq!(owners_map_owner_in(wrapped, "b").as_deref(), Some("sb_2"));
+        assert_eq!(owners_map_owner_in(wrapped, "c").as_deref(), Some("sb_3"));
+        assert_eq!(owners_map_owner_in("not json", "a"), None);
+    }
+
+    #[test]
+    fn same_box_matches_full_and_short_ids_only() {
+        assert!(same_box("sb_e66752e6", "sb_e66752e6-2e4e-4e0f-94b6-c1f93bd0bedb"));
+        assert!(same_box("sb_e66752e6-2e4e-4e0f-94b6-c1f93bd0bedb", "sb_e66752e6"));
+        assert!(!same_box("sb_e66752e6", "sb_ade54221-41ea"));
+        assert!(!same_box("", ""));
+        assert!(!same_box("", "sb_e66752e6"));
+    }
+
+    #[test]
+    fn meta_box_owner_reads_box_fields() {
+        let root = guard_tmp("meta");
+        let dir = root.join("agents").join("x");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(meta_box_owner(&dir).is_none());
+        fs::write(dir.join("meta.json"), r#"{"model":"m"}"#).unwrap();
+        assert!(meta_box_owner(&dir).is_none());
+        fs::write(dir.join("meta.json"), r#"{"box":" sb_ade54221 "}"#).unwrap();
+        assert_eq!(meta_box_owner(&dir).as_deref(), Some("sb_ade54221"));
+        fs::write(dir.join("meta.json"), r#"{"sailbox_id":"sb_1"}"#).unwrap();
+        assert_eq!(meta_box_owner(&dir).as_deref(), Some("sb_1"));
+        fs::write(dir.join("meta.json"), "not json").unwrap();
+        assert!(meta_box_owner(&dir).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_box_refusal_covers_owners_map_meta_stamp_and_off_cases() {
+        let root = guard_tmp("refusal");
+        let owners = root.join("owners.json");
+        fs::write(&owners, r#"{"staff-ceo":"sb_ade54221","nib-ceo":"sb_e66752e6"}"#).unwrap();
+        let me = "sb_e66752e6-2e4e-4e0f-94b6-c1f93bd0bedb";
+        // owned elsewhere, no local dir
+        let msg = cross_box_refusal("staff-ceo", None, me, &owners).unwrap();
+        assert_eq!(msg, foreign_owner_message("staff-ceo", "sb_ade54221", me));
+        // owned here (short vs full), not in map, unknown self box, missing map
+        assert!(cross_box_refusal("nib-ceo", None, me, &owners).is_none());
+        assert!(cross_box_refusal("hub-guard", None, me, &owners).is_none());
+        assert!(cross_box_refusal("staff-ceo", None, "", &owners).is_none());
+        assert!(cross_box_refusal("staff-ceo", None, me, &root.join("absent.json")).is_none());
+        // local dir copied from another box: meta stamp refuses even for a name not in the map
+        let stray = root.join("agents").join("hub-guard");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join("meta.json"), r#"{"box":"sb_ade54221"}"#).unwrap();
+        let copied = cross_box_refusal("hub-guard", Some(&stray), me, &owners).unwrap();
+        assert_eq!(copied, copied_dir_message("hub-guard", "sb_ade54221", me));
+        // same-box stamp (short id) is fine
+        fs::write(stray.join("meta.json"), r#"{"box":"sb_e66752e6"}"#).unwrap();
+        assert!(cross_box_refusal("hub-guard", Some(&stray), me, &owners).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

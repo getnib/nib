@@ -125,9 +125,12 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `OLLAMA_HOST` | Ollama endpoint probed for local models (default `http://127.0.0.1:11434`). |
 | `AGENTS_ROOT` | Root for project `AGENTS.md` rules; `NIB_ROOT` wins over it. |
 | `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
-| `NIB_OWNERS_FILE` | Owners map (flat JSON: agent name → Sailbox id). Default `/var/lib/nibtree/owners.json`. When a box has an owners map and `SAILBOX_ID` set, `nib -n NAME` refuses (exit 1, naming the owner box) to create or wake a local copy of an agent owned by another box. |
-| `SAILBOX_ID`, `NIB_BOX_ID` | This box's id, compared against the owners map. Unset = no ownership check. |
-| `NIB_ALLOW_CROSS_BOX` | `1` disables the owners-map guard (e.g. for a deliberate local copy). |
+| `NIB_OWNERS_FILE` | Owners map (JSON: agent name → Sailbox id; also accepts `{"owners": {...}}` and `{"box": "sb_..."}` values). Default `/var/lib/nibtree/owners.json`. When a box has an owners map and `SAILBOX_ID` set, `nib -n NAME`, `nib -i -n NAME` and `nib wake -n NAME` refuse (exit 1, naming the owner box) to create, wake or arm a wake for a local copy of an agent owned by another box. |
+| `NIB_OWNERS_GS` | Optional `gs://` URL of the owners map. Used only when the local file is missing: best-effort `gcloud storage cat` with a 3s hard timeout, cached back to `NIB_OWNERS_FILE`. Any failure is silent (no map = guard off). |
+| `SAILBOX_ID`, `NIB_BOX_ID` | This box's id, compared against the owners map and against a local agent dir's `meta.json` `box` / `sailbox_id` / `sailbox` field. Unset = no ownership check. Full and short `sb_xxxxxxxx` ids match by prefix. |
+| `NIB_ALLOW_CROSS_BOX` | `1` disables the cross-box guard (e.g. for a deliberate local copy). |
+
+The guard has two halves (#85): (1) the owners map says NAME belongs to another box; (2) a local agent dir exists but its `meta.json` records another box — it was copied/forked from there, and waking it would run a stray duplicate. Unit tests (`cargo test`) run in-process, so under `cfg(test)` the guard ignores ambient `SAILBOX_ID` / owners-map env and stays off.
 
 Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
 
