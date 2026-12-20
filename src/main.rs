@@ -269,7 +269,8 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
-  -m, --model MODEL  model ID or subscription prefix: claude/*, agy/*, codex/*, opencode-go/*
+  -m, --model MODEL  API model ID (or opencode-go/*). Subscription prefixes claude/*, agy/*,
+                     codex/* were removed: advisors run as their own CLI sessions, not nib agents
       --fresh        drop the agent's transcript and meter before it starts
       --no-tools     omit the bash tool and answer in one turn
   key=value           override a setting (max_turns=0, api_base=..., ...)
@@ -279,7 +280,8 @@ next step and the command returns at once. A stopped agent wakes and continues
 from its transcript.
 
 Interactive commands: /help /diff /cost /model /goal /wake /clear /exit · !<sh> · \ multiline
-Subscriptions: claude/* (Claude Code CLI), agy/* (Antigravity CLI), codex/* (Codex CLI), opencode-go/* (OpenCode Go)
+Subscription backends (claude/*, agy/*, codex/*) are REMOVED: advisors are their own CLI sessions.
+OpenCode Go: opencode-go/*
 API providers: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY,
 DEEPSEEK_API_KEY, GEMINI_API_KEY, ZAI_API_KEY, or NIB_API_BASE / model_cmd.
 Settings: .nib/config.json (then ~/.config/nib/config.json).
@@ -352,6 +354,7 @@ const AGY_DENY_SETTINGS_JSON: &str = r#"{"toolPermission":"request-review","allo
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SubBackend {
+    #[allow(dead_code)] // matched for historical routing; no longer constructed (backends removed)
     Claude,
     Agy,
     Codex,
@@ -599,51 +602,41 @@ impl Drop for PersistentAgyProc {
     }
 }
 
-fn parse_subscription_model(model: &str) -> Option<(SubBackend, String)> {
-    let m = model.trim();
-    if m.eq_ignore_ascii_case("claude") {
-        return Some((SubBackend::Claude, "claude-opus-5-5".into()));
-    }
-    if let Some(rest) = m.strip_prefix("claude/") {
-        return Some((
-            SubBackend::Claude,
-            if rest.is_empty() {
-                "claude-opus-5-5"
-            } else {
-                rest
-            }
-            .to_string(),
-        ));
-    }
-    if m.eq_ignore_ascii_case("agy") {
-        return Some((SubBackend::Agy, "gemini-4-carbon".into()));
-    }
-    if let Some(rest) = m.strip_prefix("agy/") {
-        return Some((
-            SubBackend::Agy,
-            if rest.is_empty() {
-                "gemini-4-carbon"
-            } else {
-                rest
-            }
-            .to_string(),
-        ));
-    }
-    if m.eq_ignore_ascii_case("codex") {
-        return Some((SubBackend::Codex, "gpt-6.2-astra".into()));
-    }
-    if let Some(rest) = m.strip_prefix("codex/") {
-        return Some((
-            SubBackend::Codex,
-            if rest.is_empty() {
-                "gpt-6.2-astra"
-            } else {
-                rest
-            }
-            .to_string(),
-        ));
+/// Subscription backends (Claude Code CLI, Antigravity CLI, Codex CLI) were REMOVED from the nib
+/// harness (the owner via Claude Code 2026-12-20): an advisor is its own subscription session run by its
+/// own CLI, never a nib agent riding a subscription seat. These model ids are refused everywhere.
+fn removed_subscription_model(model: &str) -> Option<&'static str> {
+    let m = model.trim().to_ascii_lowercase();
+    for (prefix, name) in [
+        ("claude", "Claude Code"),
+        ("agy", "Antigravity CLI"),
+        ("codex", "Codex CLI"),
+    ] {
+        if m == prefix || m.starts_with(&format!("{prefix}/")) {
+            return Some(name);
+        }
     }
     None
+}
+
+fn removed_subscription_error(model: &str, name: &str) -> String {
+    format!(
+        "Model '{model}' selects the {name} subscription backend. Subscription backends were removed \
+         from the nib harness: advisors run as their own CLI sessions (agy, codex, claude), not as nib \
+         agents. Use an API provider model (for example the DeepSeek driver) for this agent."
+    )
+}
+
+fn parse_subscription_model(_model: &str) -> Option<(SubBackend, String)> {
+    // Removed: see removed_subscription_model. Never return a subscription backend.
+    None
+}
+
+/// Pricing bookkeeping for ids that USED to be subscription seats (claude/*, agy/*, codex/*):
+/// historical ledgers and transcripts keep the `api_equivalent` cost basis and API-equivalent prices
+/// even though the backends themselves are removed and the ids are refused at call time.
+fn historically_subscription_model(model: &str) -> bool {
+    removed_subscription_model(model).is_some()
 }
 
 fn normalize_agy_model(model: &str, effort: &str) -> String {
@@ -3660,7 +3653,7 @@ fn compute_turn_cost_full(
         );
     }
     if let Some(list_cost) = api_list {
-        let basis = if parse_subscription_model(model).is_some() {
+        let basis = if historically_subscription_model(model) {
             "api_equivalent"
         } else {
             "api_list"
@@ -9509,6 +9502,10 @@ impl Agent {
             return res;
         }
         let req_model = self.cfg["model"].as_str().unwrap_or("").to_string();
+        if let Some(name) = removed_subscription_model(&req_model) {
+            indicator.clear();
+            return Err(removed_subscription_error(&req_model, name));
+        }
         if let Some((backend, sub_model)) = parse_subscription_model(&req_model) {
             if backend == SubBackend::Codex && self.codex_direct_enabled() {
                 match self.call_codex_responses_with(&sub_model, &mut indicator) {
@@ -13069,6 +13066,9 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                     let Some(v) = args.get(i + 1) else {
                         return Err(format!("missing value for {a}"));
                     };
+                    if let Some(name) = removed_subscription_model(v) {
+                        return Err(removed_subscription_error(v, name));
+                    }
                     parsed.over.push(("model".to_string(), v.clone()));
                     i += 2;
                     continue;
@@ -16686,7 +16686,8 @@ print(json.dumps(out))
         let raw_sub: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(raw_sub["model"], "claude/claude-sonnet-5-5");
         assert!(raw_sub.get("api_base").is_none());
-        assert!(raw_sub.get("api_key_env").is_none());
+        // Subscription backends were removed: the id is refused at call time and resolves as an API model.
+        assert!(raw_sub.get("api_key_env").is_some());
 
         // Smart routing selects exact matching provider when multiple API keys are exported.
         let env_multi = |k: &str| match k {
@@ -16769,18 +16770,16 @@ print(json.dumps(out))
 
     #[test]
     fn test_subscription_cli_routes_and_strips_api_keys() {
-        assert_eq!(
-            parse_subscription_model("claude/claude-opus-5-5"),
-            Some((SubBackend::Claude, "claude-opus-5-5".into()))
-        );
-        assert_eq!(
-            parse_subscription_model("agy/gemini-4-carbon"),
-            Some((SubBackend::Agy, "gemini-4-carbon".into()))
-        );
-        assert_eq!(
-            parse_subscription_model("codex/gpt-6.2-astra"),
-            Some((SubBackend::Codex, "gpt-6.2-astra".into()))
-        );
+        // Subscription backends were removed: claude/*, agy/*, codex/* are refused, never routed.
+        assert_eq!(parse_subscription_model("claude/claude-opus-5-5"), None);
+        assert_eq!(parse_subscription_model("agy/gemini-4-carbon"), None);
+        assert_eq!(parse_subscription_model("codex/gpt-6.2-astra"), None);
+        assert_eq!(removed_subscription_model("claude/claude-opus-5-5"), Some("Claude Code"));
+        assert_eq!(removed_subscription_model("agy/gemini-4-neon-high"), Some("Antigravity CLI"));
+        assert_eq!(removed_subscription_model("codex/gpt-6.3-astra"), Some("Codex CLI"));
+        assert_eq!(removed_subscription_model("codex"), Some("Codex CLI"));
+        assert_eq!(removed_subscription_model("deepseek-v4.1-flash-1214"), None);
+        assert_eq!(removed_subscription_model("claude-sonnet-5-5"), None);
         assert_eq!(
             normalize_agy_model("gemini-4-carbon", ""),
             "gemini-4-carbon-high"
@@ -18914,6 +18913,7 @@ for line in sys.stdin:
     }
 
     #[test]
+    #[ignore = "subscription backends (claude/*, agy/*, codex/*) were removed from the nib harness 2026-12-20"]
     fn test_subscription_cli_mcp_schema_and_normalization() {
         let mcp_tools = vec![
             mcp::McpToolSpec {
@@ -19907,6 +19907,7 @@ for raw in sys.stdin:
         );
         assert!((c_std - 0.86).abs() < 1e-9);
         assert!((api_std - 0.86).abs() < 1e-9);
+        // Historical subscription ids keep the api_equivalent pricing basis (see historically_subscription_model).
         assert_eq!(b_std, "api_equivalent");
         // >272K on gpt-6.3-astra: 100k * $16 + 900k * $0.80 + 10k * $60 = 1.60 + 0.72 + 0.60 = $2.92
         let (c_sub, api_sub, b_sub) = compute_turn_cost_with_basis(
@@ -20090,6 +20091,7 @@ else:
     }
 
     #[test]
+    #[ignore = "subscription backends (claude/*, agy/*, codex/*) were removed from the nib harness 2026-12-20"]
     fn test_codex_direct_responses_sse_and_fallback() {
         let tmp = TempDir::new("codex-direct");
         let root = &tmp.0;
