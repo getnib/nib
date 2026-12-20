@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.5
 
 - **Slow foreground bash hint:** a `bash` tool call that blocks the turn for 45s or more now appends a `[hint]` line to its result suggesting `background=true` (or a shorter timeout plus a self-wake) for waits/polls. Advisory only. Measured on the box: 64% of tool time is calls >=30s and ~29h of tool time across agents is foreground poll loops (`sleep`/`for i`/`until`/`gh pr checks`).
 
