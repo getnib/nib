@@ -2874,6 +2874,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "max_turns": 200,
         "max_cost_usd": 0.0,
         "max_minutes": 0.0,
+        // Soft deadline in seconds from process start (0 = off). The meter shows the seconds
+        // left, bash timeouts clamp to remaining-20, and at 75% the agent gets one wrap-up nudge.
+        "deadline_s": 0.0,
         "timeout_s": 120,
         "max_timeout_s": 3600,
         "output_max_chars": 32000,
@@ -3179,6 +3182,13 @@ fn load_config_env_in(
             _ => {}
         }
     }
+    if let Some(raw) = get_env("NIB_DEADLINE_S") {
+        if let Ok(n) = raw.trim().parse::<f64>() {
+            if n.is_finite() && n >= 0.0 {
+                c["deadline_s"] = json!(n);
+            }
+        }
+    }
     if let Some(raw) = get_env("NIB_AUTO_REARM_DELAY_S") {
         if let Ok(n) = raw.trim().parse::<u64>() {
             c["auto_rearm_delay_s"] = json!(n);
@@ -3242,6 +3252,25 @@ fn load_config_in(root: &Path, state_dir: &Path, overrides: &[(String, String)])
 #[allow(dead_code)]
 fn load_config(root: &Path, overrides: &[(String, String)]) -> Value {
     load_config_in(root, &find_state_dir(root, root), overrides)
+}
+
+/// Clamp a bash timeout to the soft deadline: leave `reserve` seconds for the
+/// model to wrap up, with a 10s floor so a deliverable script can still finish.
+fn clamp_timeout(t: u64, remaining: Option<f64>, reserve: f64) -> u64 {
+    match remaining {
+        Some(rem) => t.min((rem - reserve).max(10.0).floor() as u64),
+        None => t,
+    }
+}
+
+/// Seconds kept in reserve for the wrap-up: 20s after the nudge was sent, else
+/// at least 20s and 10% of the deadline so a long bash cannot swallow the nudge.
+fn deadline_reserve(deadline_s: f64, wrapped: bool) -> f64 {
+    if wrapped {
+        20.0
+    } else {
+        20.0_f64.max(0.10 * deadline_s)
+    }
 }
 
 fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Option<Duration> {
@@ -6235,6 +6264,7 @@ struct Agent {
     edit_count: u64,
     edit_history: Vec<Value>,
     start: Instant,
+    deadline_wrap_sent: bool,
     bg: u64,
     quiet: bool,
     interactive: bool,
@@ -6992,6 +7022,16 @@ impl Agent {
         }
     }
 
+    /// Soft deadline (`deadline_s` > 0): seconds left, or None when no deadline is set.
+    fn deadline_remaining(&self) -> Option<f64> {
+        let d = self.cfg["deadline_s"].as_f64().unwrap_or(0.0);
+        if d > 0.0 {
+            Some((d - self.start.elapsed().as_secs_f64()).max(0.0))
+        } else {
+            None
+        }
+    }
+
     fn meter(&self) -> String {
         let win = self.cfg["context_window"].as_u64().unwrap_or(0);
         let cached = if self.tok_cached > 0 {
@@ -6999,8 +7039,12 @@ impl Agent {
         } else {
             String::new()
         };
+        let left = match self.deadline_remaining() {
+            Some(rem) => format!(" | {:.0}s left", rem),
+            None => String::new(),
+        };
         format!(
-            "[turn {} | age {} | ctx {}/{} ({:.0}%) | tok {}{} in {} out | cached {:.0}% | edits {} | {} | {}s]",
+            "[turn {} | age {} | ctx {}/{} ({:.0}%) | tok {}{} in {} out | cached {:.0}% | edits {} | {} | {}s{}]",
             self.turn,
             fmt_age(self.age_s()),
             fmt_k(self.ctx),
@@ -7012,7 +7056,8 @@ impl Agent {
             self.cache_hit_pct(),
             self.edit_count,
             self.cost_display(),
-            self.start.elapsed().as_secs()
+            self.start.elapsed().as_secs(),
+            left
         )
     }
 
@@ -7067,6 +7112,13 @@ impl Agent {
             .unwrap_or(120)
             .min(max_t)
             .max(1);
+        // Soft deadline: never let a bash call swallow the wrap-up nudge. Before
+        // the nudge keep max(20s, 10% of deadline_s) in reserve; after it, 20s.
+        let requested_t = t;
+        let deadline_s = self.cfg["deadline_s"].as_f64().unwrap_or(0.0);
+        let reserve = deadline_reserve(deadline_s, self.deadline_wrap_sent);
+        let t = clamp_timeout(t, self.deadline_remaining(), reserve);
+        let clamped = t < requested_t;
         let background = args["background"].as_bool().unwrap_or(false);
         self.bg += 1;
         let out_dir = self.dir.join("out");
@@ -7191,7 +7243,11 @@ impl Agent {
                 if interactive {
                     println!("  │ [killed after {t}s timeout]");
                 }
-                res.push_str(&format!("\n[killed after {t}s timeout; use a larger timeout_s (max {max_t}) or background=true]"));
+                if clamped {
+                    res.push_str(&format!("\n[killed after {t}s timeout; limited by the run deadline; a larger timeout_s will not help]"));
+                } else {
+                    res.push_str(&format!("\n[killed after {t}s timeout; use a larger timeout_s (max {max_t}) or background=true]"));
+                }
             }
             WaitOutcome::Cancelled => {
                 if interactive {
@@ -9948,6 +10004,24 @@ impl Agent {
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
+            // Soft deadline: once at 75% of deadline_s, tell the model to write deliverables now.
+            if !self.deadline_wrap_sent {
+                if let Some(rem) = self.deadline_remaining() {
+                    let deadline = self.cfg["deadline_s"].as_f64().unwrap_or(0.0);
+                    if rem <= deadline * 0.25 {
+                        self.deadline_wrap_sent = true;
+                        let secs = rem.round() as u64;
+                        self.event(
+                            "deadline_wrap_up",
+                            json!({"remaining_s": secs, "deadline_s": deadline}),
+                        );
+                        self.push_msg(json!({
+                            "role": "user",
+                            "content": format!("{secs} s left: write deliverables to the required paths now, then verify")
+                        }));
+                    }
+                }
+            }
             let over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
                 Some("step_turns")
             } else if max_turns > 0 && self.turn.saturating_sub(start_turn) >= max_turns {
@@ -11352,6 +11426,7 @@ fn open_agent_with_state(
         edit_count,
         edit_history,
         start: Instant::now(),
+        deadline_wrap_sent: false,
         bg: 0,
         quiet,
         interactive,
@@ -11469,6 +11544,7 @@ fn open_ephemeral_agent_with_state(
         edit_count: 0,
         edit_history: vec![],
         start: Instant::now(),
+        deadline_wrap_sent: false,
         bg: 0,
         quiet,
         interactive: false,
@@ -14851,6 +14927,7 @@ mod tests {
             edit_count: 0,
             edit_history: vec![],
             start: Instant::now(),
+            deadline_wrap_sent: false,
             bg: 0,
             quiet: true,
             interactive: false,
@@ -15517,6 +15594,141 @@ mod tests {
                     .is_ok_and(|s| s.success())
             })
             .unwrap_or("python3")
+    }
+
+
+    #[test]
+    fn test_clamp_timeout_leaves_twenty_seconds() {
+        assert_eq!(clamp_timeout(120, None, 20.0), 120);
+        assert_eq!(clamp_timeout(120, Some(90.0), 20.0), 70);
+        assert_eq!(clamp_timeout(30, Some(100.0), 20.0), 30);
+        // 10s floor: a short remainder still gives bash 10s, not 1s.
+        assert_eq!(clamp_timeout(120, Some(10.0), 20.0), 10);
+        assert_eq!(clamp_timeout(120, Some(20.5), 20.0), 10);
+        assert_eq!(clamp_timeout(120, Some(25.9), 20.0), 10);
+        assert_eq!(clamp_timeout(120, Some(35.9), 20.0), 15);
+        // Pre-nudge reserve (10% of a 1455s deadline is 145.5s).
+        assert_eq!(clamp_timeout(900, Some(855.0), 145.0), 710);
+        assert_eq!(clamp_timeout(900, Some(1455.0), 145.5), 900);
+        // Reserve: 10% of deadline before the nudge, 20s after it.
+        assert_eq!(deadline_reserve(0.0, false), 20.0);
+        assert_eq!(deadline_reserve(150.0, false), 20.0);
+        assert_eq!(deadline_reserve(1455.0, false), 145.5);
+        assert_eq!(deadline_reserve(1455.0, true), 20.0);
+        // A 900s bash at 855s left (600s into a 1455s run) ends at 1310s, not 1435s.
+        assert_eq!(
+            clamp_timeout(900, Some(855.0), deadline_reserve(1455.0, false)),
+            709
+        );
+        assert_eq!(
+            clamp_timeout(900, Some(1435.0), deadline_reserve(1455.0, true)),
+            900
+        );
+    }
+
+    #[test]
+    fn test_soft_deadline_meter_and_bash_clamp() {
+        let tmp = TempDir::new("soft-deadline-clamp");
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["deadline_s"] = json!(60.0);
+        let mut agent = test_agent(dir, cfg, vec![json!({"role": "user", "content": "go"})]);
+        // Pretend 50s of the 60s deadline have passed: 10s left, so bash clamps to the 10s floor.
+        agent.start = Instant::now()
+            .checked_sub(Duration::from_secs(50))
+            .unwrap();
+        let meter_line = agent.meter();
+        assert!(
+            meter_line.contains("s left]"),
+            "meter should show remaining seconds: {meter_line}"
+        );
+        let rem: u64 = meter_line
+            .rsplit(" | ")
+            .next()
+            .unwrap()
+            .trim_end_matches(']')
+            .trim_end_matches("s left")
+            .parse()
+            .unwrap();
+        assert!((9..=10).contains(&rem), "remaining seconds in meter: {rem}");
+        let py = test_python();
+        let res = agent.bash(&json!({
+            "command": format!("{py} -c \"import time; time.sleep(25)\""),
+            "timeout_s": 30
+        }));
+        assert!(
+            res.contains("[killed after 10s timeout; limited by the run deadline; a larger timeout_s will not help]"),
+            "bash should clamp to the 10s floor and say the deadline limited it: {res}"
+        );
+        // Without a deadline the meter has no "left" suffix and the timeout is untouched.
+        let mut cfg2 = defaults();
+        cfg2["deadline_s"] = json!(0.0);
+        let dir2 = tmp.0.join("main2");
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let agent2 = test_agent(dir2, cfg2, vec![]);
+        assert!(!agent2.meter().contains("left"));
+    }
+
+    #[test]
+    fn test_soft_deadline_wrap_up_message_once_at_75_percent() {
+        let tmp = TempDir::new("soft-deadline-wrap");
+        let py = test_python();
+        let script = tmp.0.join("adapter.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+req = json.load(sys.stdin)
+msgs = req["messages"]
+n_wrap = sum(1 for m in msgs if m.get("role") == "user" and "write deliverables to the required paths now" in (m.get("content") or ""))
+ran = any(m.get("role") == "tool" for m in msgs)
+if not ran:
+    out = {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo hi\"}"}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+else:
+    out = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "wrapped_%d" % n_wrap}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+print(json.dumps(out))
+"#,
+        )
+        .unwrap();
+
+        // Past 75% of the deadline: 8s of 10s used -> 2s left, one wrap-up message.
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["deadline_s"] = json!(10.0);
+        cfg["model_cmd"] = json!([py, script.to_string_lossy()]);
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "go"})]);
+        agent.start = Instant::now()
+            .checked_sub(Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(agent.run(), 0);
+        let transcript = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        let wraps = transcript
+            .matches("write deliverables to the required paths now, then verify")
+            .count();
+        assert_eq!(wraps, 1, "wrap-up must appear exactly once: {transcript}");
+        assert!(
+            transcript.contains(" s left: write deliverables"),
+            "wrap-up must lead with seconds left: {transcript}"
+        );
+
+        // Before 75%: no wrap-up message at all.
+        let dir2 = tmp.0.join("main2");
+        fs::create_dir_all(dir2.join("out")).unwrap();
+        let mut cfg2 = defaults();
+        cfg2["deadline_s"] = json!(100.0);
+        cfg2["model_cmd"] = json!([py, script.to_string_lossy()]);
+        let mut agent2 =
+            test_agent(dir2.clone(), cfg2, vec![json!({"role": "user", "content": "go"})]);
+        agent2.start = Instant::now()
+            .checked_sub(Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(agent2.run(), 0);
+        let transcript2 = fs::read_to_string(dir2.join(TRANSCRIPT)).unwrap();
+        assert!(
+            !transcript2.contains("write deliverables"),
+            "no wrap-up before 75%: {transcript2}"
+        );
     }
 
     #[test]
