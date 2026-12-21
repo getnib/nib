@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.3.7
+
+- **Docs: Quick start and first-run docs match v0.3.6 (#101, #102):** README, docs/index.html, TROUBLESHOOTING, SECRETS and context-and-swarms now use the working backends (OpenCode Go `opencode-go/deepseek-v4.1-flash`, Sail flex via `SAIL_API_KEY`, API-key providers, local `NIB_API_BASE`) and state that subscription prefixes are refused.
+- **First-run message fixed (#103, #104):** the "no model set" error no longer suggests the removed `claude/*`, `agy/*`, `codex/*` prefixes; it lists OpenCode Go and Sail flex first.
+
 ## v0.3.6
 
 - **Per-turn task heartbeat primitive (#95):** after every agent turn, `nib` calls `nib-task heartbeat --from-harness` (fire-and-forget, non-blocking) with the agent, chat and latest user-turn text. The helper stamps `last_update_heartbeat` + `last_update = now` on the task the agent is working on (explicit `task_id` in the turn or `NIB_TASK_ID`, else the chat's single in-progress task) and is a no-op when the agent touched no task. Disable with `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0`.
