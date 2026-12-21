@@ -10,17 +10,23 @@
 
 **The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and all agent state in plain files.
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh   # macOS & Linux
+```
+
 <p align="center">
-  <img src="docs/demo.gif" alt="nib in a terminal: an interactive session that streams the reply, prints each bash command before running it, shows tokens and cost, and stops the turn with Ctrl+C" width="820">
+  <img src="docs/session.png" alt="nib 0.3.7 interactive session: the reply streams in, each bash command prints before it runs, and a live status bar tracks ctx, tokens, cache hit %, edits and $ cost" width="820">
 </p>
 <p align="center">
   <a href="https://getnib.github.io/nib/"><b>Website</b></a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="https://getnib.github.io/nib/walkthrough.html">Walkthrough</a> ·
   <a href="docs/README.md">Docs</a> ·
   <a href="docs/CLI.md">CLI reference</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
   <a href="docs/PROOF.md">Verified results</a> ·
   <a href="docs/SECRETS.md">Security</a> ·
+  <a href="#enterprise-setup-and-support">Enterprise</a> ·
   <a href="docs/knowledge-graph.md">Knowledge graph</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
