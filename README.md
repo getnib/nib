@@ -321,6 +321,17 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
   }
   ```
 
+## Enterprise setup and support
+
+Two fixed-fee, fixed-scope packages for teams running `nib` beyond a single developer machine. Both are paid services around the open-source harness (MIT); nothing here changes the license or gates any feature.
+
+| Package | Price | What you get | Scope and limits |
+| --- | --- | --- | --- |
+| **Harness setup sprint** | **$3,000 USD** one-time, fixed fee | Remote setup of `nib` for one repository and up to 10 agents: model/subscription routing, `AGENTS.md` and skill layout, task/goal/wake conventions, budget and idle-box habits, CI check gate, and meters/logs checked in a live demo. Two 60-minute working sessions; written handover notes. | Remote only, one repository, one 2-week window (one mid-sprint change of direction included). Excludes model/subscription usage, cloud boxes and any third-party fees (you pay those directly). Upstream features only: custom development is scoped and quoted separately. |
+| **Support SLA** | **$1,500 USD / month**, fixed fee | Email support for running `nib`: triage of issues against upstream, configuration and upgrade guidance, one 60-minute call per month, monthly review of agent cost/meter reports. | Responses within one business day (Mon–Fri, 09:00–18:00 US Pacific), starting the next business day. Response time is a first reply from an engineer, not a fix time. Excludes development, hosted boxes, model usage and 24/7 or holiday coverage. Month-to-month; cancel with 30 days' notice. |
+
+How to book: [email us](mailto:0xcindersec@gmail.com?subject=nib%20enterprise%20setup%20%2F%20support) with your repository, team size and the package you want, or [open an issue](https://github.com/getnib/nib/issues/new?title=Enterprise%20setup%20%2F%20support) on GitHub. We reply within two business days with a short scoping call; work starts after a written one-page scope and the first invoice is paid. Fees are invoiced in USD; no engagement starts before the scope is agreed in writing.
+
 ## Security
 
 `nib` runs model-issued shell commands with your user permissions and **does not ask for confirmation**. It is not a sandbox or a secret vault: every prompt, reply and tool output is stored as plain text under `.nib/`, and child agents share your account.
