@@ -32,6 +32,14 @@ Before trusting any challenger benchmark score, we run evaluation in two strict 
 
 Every **API Cost ($)** figure below is **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`) — directly reflecting observed cache hits, cache misses, and cache writes rather than a hypothetical cached or uncached assumption. Tracking actual usage cost alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` actual API cost despite `-16.9%` fewer input tokens).
 
+## Release-Gate Protocol for the Shared Driver (measured 2026-12-21)
+
+Each candidate version of `nib` is gated before it becomes the shared driver on three inputs: the **dev split** (9 tasks), the **held-out split** (`nib-bench-heldout-v1`, 57 tasks), and **paired reruns** of every discordant held-out task on the same box.
+
+- **Wall-cap-bound failures are inconclusive, not regressions.** On Sail flex DeepSeek-V4.1-Flash-1214 with a 480 s per-task wall cap, the *incumbent* `nib 0.3.5` scored 9/9 on the dev split at 00:05Z and 0/2 on an immediate same-box rerun of the two slowest tasks (`tsk10` 436 s → 480 s wall; `tsk06` 68 s → 479 s) while 16 other runs shared the 4-core box. Paired reruns of all six discordant held-out tasks cleared five of six; the last (`hid39_b48169c`, 0.3.5 PASS 480.3 s vs 0.3.7 FAIL 480.3 s) passed at 348.1 s when rerun alone with a 600 s cap.
+- **Paired flips run in both directions.** Re-pairing the same tasks produced `hid16` 0.3.5 FAIL / 0.3.7 PASS and `hid21` 0.3.5 PASS / 0.3.7 FAIL, so a single discordant task is noise; only a *consistent* one-version-only win across paired reruns is a regression.
+- **Practice:** run release-gate evals on an isolated box (record concurrent load), cap at 600 s or report wall-cap timeout fails separately from clean fails, and pair every discordant task at equal load, swapping versions across the two slots. If the incumbent also fails a rerun, the task is wall-bound and excluded rather than counted against the candidate.
+
 ## Measured Results (2026-12-14)
 
 ### 0. Terminal-Bench 4.1 — Full 59-Task CPU Cohort, Codex Pair (Completed 2026-12-16)
