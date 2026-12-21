@@ -11502,7 +11502,7 @@ fn check_model_configured(cfg: &Value) {
     if cfg["model"].as_str().unwrap_or("").is_empty()
         && parse_model_cmd(&cfg["model_cmd"]).is_none()
     {
-        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m claude/claude-opus-5-5 \"fix tests\"        (Claude Pro/Max CLI)\n  nib -m agy/gemini-4-carbon \"fix tests\"         (Antigravity CLI)\n  nib -m codex/gpt-6.2-astra \"fix tests\"         (Codex / ChatGPT CLI)\n  nib -m opencode-go/deepseek-v4.1-flash \"fix tests\" (OpenCode Go)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"");
+        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m opencode-go/deepseek-v4.1-flash \"fix tests\" (OpenCode Go)\n  SAIL_API_KEY=...       NIB_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 nib \"fix tests\" (Sail flex)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"\n  (Claude Code, Codex and Antigravity subscription prefixes claude/*, agy/*, codex/* are refused since v0.3.6; see README Providers.)");
     }
 }
 
