@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Missed-wake reaper (`#P0`, CoS 2026-12-22):** a box sleep/crash or kill can leave an agent's registry line and `meta.json` at `status: running` with a dead pid while its `__wake-wait` timer is gone, so wakes are never delivered and the agent shows busy forever. `nib` now reaps these on start (`nib -n NAME ...`) and on every wake call (`nib wake ...`), logging `nib: reaped NAME (...)`: a `running` entry whose pid is dead (zombies count as dead) and that has no live `nib __wake-wait` process for the agent becomes `status: stopped` (nib's idle), `reason: reaped`, `pid: null` in `.nib/agents.jsonl` and `meta.json`, with a `reaped` event in `events.jsonl`. Its queued wake is then delivered: an overdue `wake.json` (`wake_at_ms <= now`) whose timer died is cleared, logged as `wake_fire` (`source: reap`), and fired now as `[self-wake] <reason>`; a future `wake.json` gets a fresh `__wake-wait` timer. `nib __reap [--json]` (alias `nib reap`) runs the same pass on demand (boot / watchdog).
+
 ## v0.3.9
 
 - **Built-in AGENTS.md is generic again:** removed the internal org rule sections from `docs/default-agents.md` (the embedded `NIB_AGENTS_MD` prompt). It now contains only the public docs (Primitives, Concepts, API Costs & Prompt Caching), guarded by `test_nib_agents_md_public_safe`.

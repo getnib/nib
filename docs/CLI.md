@@ -63,6 +63,19 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 - An agent can also arm a wake by ending a reply with a visible line: `next wake: <ISO-8601 | in 12m> (reason: ...)`.
 - **Auto-rearm after an abnormal stop.** When a run ends because of `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` and no future wake is armed, `nib` arms one for `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for `context_overflow`) with reason `auto-rearm after <why> stop`, so the agent does not go silent. It is logged as an `auto_rearm` event. `auto_rearm=false` (or `NIB_AUTO_REARM=0`) turns it off; an already-armed future wake is left alone.
 
+## `nib __reap` (alias `nib reap`)
+
+```text
+nib __reap [--json]
+```
+
+Runs the missed-wake reaper once and prints what changed (`reaped` / `delivered` / `rearmed`, or `nib: no stale agents`). `nib -n NAME ...` and `nib wake ...` run the same pass automatically, so a stale agent is repaired on the next ping or wake call.
+
+- **Stale `running` entries are reaped.** A `.nib/agents.jsonl` entry with `status: running`, a dead pid (a zombie counts as dead), and **no live `nib __wake-wait` process** for that agent and state dir is set to `status: stopped` (nib's idle), `reason: reaped`, `pid: null` — in the registry line and in `meta.json` — and a `reaped` event is appended to `events.jsonl` (`nib: reaped NAME (status=running, pid N dead, no __wake-wait)`).
+- **Queued wakes are delivered.** If the reaped (or any other) agent still has a `wake.json` whose `__wake-wait` timer is gone: an overdue wake (`wake_at_ms <= now`) is cleared and fired now as `[self-wake] <reason>` (logged as `wake_fire`, `source: reap`); a future wake gets a new timer.
+- **Skipped when the host schedules wakes.** With `NIB_EXTERNAL_WAKE_SCHEDULER=1` the wake-timer checks are off (the external scheduler owns delivery); only stale statuses are reaped.
+- On a busy box, run `nib __reap` at boot/resume and from the watchdog.
+
 ## `nib eta` and `nib scaffold`
 
 ```text
