@@ -14537,7 +14537,13 @@ fn is_single_shot_task_mode(
 /// and `{"box": "..."}` values), e.g. /var/lib/nibtree/owners.json.
 fn owners_map_owner_in(raw: &str, name: &str) -> Option<String> {
     let v: Value = serde_json::from_str(raw).ok()?;
-    let map = v.get("owners").filter(|m| m.is_object()).unwrap_or(&v);
+    // Accepted shapes: flat {name: box}, {"owners": {...}}, and the global index
+    // (agents-index.json): {"agents": {name: {"box": "sb_...", ...}}}.
+    let map = v
+        .get("agents")
+        .filter(|m| m.is_object())
+        .or_else(|| v.get("owners").filter(|m| m.is_object()))
+        .unwrap_or(&v);
     let entry = map.get(name)?;
     let s = entry
         .as_str()
@@ -14642,10 +14648,6 @@ fn local_box_id() -> String {
         .unwrap_or_default()
 }
 
-fn allow_cross_box() -> bool {
-    guard_env_var("NIB_ALLOW_CROSS_BOX")
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "TRUE" | "YES" | "True" | "Yes"))
-}
 
 /// The box recorded on a local agent dir's meta.json (`box` / `sailbox_id` / `sailbox`), if any.
 /// A dir copied from another box keeps that box's stamp, which is how a forked/copied stray is
@@ -14662,33 +14664,33 @@ fn meta_box_owner(dir: &Path) -> Option<String> {
 
 /// Some(owner) when `name` is owned by a box other than `this_box` according to the owners map.
 fn foreign_owner(owners_file: &Path, name: &str, this_box: &str) -> Option<String> {
-    if this_box.trim().is_empty() || allow_cross_box() {
+    if this_box.trim().is_empty() {
         return None;
     }
     let owner = owners_map_owner_in(&owners_map_raw(owners_file)?, name)?;
     (!same_box(&owner, this_box)).then_some(owner)
 }
 
-/// One-line refusal for the owners-map rule (kept verbatim for existing tests/scripts).
+/// One-line refusal for the owners-map rule (kept for existing tests/scripts).
+/// 2026-12-22: no override — `nib -n NAME` delivers to the home box via the ops relay instead.
 fn foreign_owner_message(name: &str, owner: &str, this_box: &str) -> String {
     format!(
-        "agent {name} is owned by box {owner}, not this box ({this_box}); running it here would create a stray local duplicate (name collision on shared files). Send the message to its owner box instead (ops_relay op_ping box={owner}), or set NIB_ALLOW_CROSS_BOX=1 to override."
+        "agent {name} lives on box {owner}, not this box ({this_box}); running it here would create a stray local duplicate (name collision on shared files). Send it a message with `nib -n {name} <message>` (delivered to box {owner} via the ops relay) or ops_relay op=ping_name agent={name}."
     )
 }
 
 /// One-line refusal for a local agent dir whose meta.json was stamped by another box.
 fn copied_dir_message(name: &str, meta_box: &str, this_box: &str) -> String {
     format!(
-        "agent {name} exists locally but its meta.json records box {meta_box}, not this box ({this_box}); it looks like a directory copied from another box, and waking it here would run a stray duplicate (name collision on shared files). Use the real agent on box {meta_box} instead (ops_relay op_ping box={meta_box}), or set NIB_ALLOW_CROSS_BOX=1 to override."
+        "agent {name} exists locally but its meta.json records box {meta_box}, not this box ({this_box}); it looks like a directory copied from another box, and waking it here would run a stray duplicate (name collision on shared files). Use the real agent on box {meta_box} instead (ops_relay op=ping_name agent={name})."
     )
 }
 
 /// Cross-box stray guard (#85): `Some(refusal)` when `name` must not be created or woken on this
 /// box — either the owners map assigns it to another box, or its existing local dir's meta.json
-/// was stamped by another box. Off when this box's id is unknown, when there is no owners map,
-/// or when `NIB_ALLOW_CROSS_BOX` is set.
+/// was stamped by another box. Off when this box's id is unknown or there is no owners map.
 fn cross_box_refusal(name: &str, dir: Option<&Path>, this_box: &str, owners_file: &Path) -> Option<String> {
-    if this_box.trim().is_empty() || allow_cross_box() {
+    if this_box.trim().is_empty() {
         return None;
     }
     if let Some(dir) = dir {
@@ -14710,10 +14712,129 @@ fn foreign_owner_guard(name: &str) {
     }
 }
 
+/// `<state>/ops/outbox`: the same outbox ops/nibops/ops_relay.py polls on every source box.
+fn ops_outbox_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("ops").join("outbox")
+}
+
+/// Queue a cross-box message as one ops-relay request (op=ping to the owner box resolved from
+/// the owners map; the relay's op_ping guard re-checks the global name index). Returns the file name.
+fn relay_ping_request(
+    state_dir: &Path,
+    agent: &str,
+    owner: &str,
+    message: &str,
+    parent: Option<&str>,
+    this_box: &str,
+) -> Result<String, String> {
+    let outbox = ops_outbox_dir(state_dir);
+    fs::create_dir_all(&outbox)
+        .map_err(|e| format!("cannot create ops outbox {}: {e}", outbox.display()))?;
+    let fname = format!("{}-nib-{}.json", now_ms(), process::id());
+    let mut req = json!({
+        "op": "ping",
+        "box": owner,
+        "agent": agent,
+        "message": message,
+        "parent": parent.unwrap_or(""),
+        "by_box": this_box,
+        "expected_home": owner,
+        "from": "nib-cli",
+    });
+    if !owner.trim().is_empty() {
+        req["expected_home"] = json!(owner);
+    }
+    let tmp = outbox.join(format!(".{fname}.tmp"));
+    fs::write(&tmp, req.to_string()).map_err(|e| format!("cannot write relay request: {e}"))?;
+    fs::rename(&tmp, outbox.join(&fname)).map_err(|e| format!("cannot queue relay request: {e}"))?;
+    Ok(fname)
+}
+
+/// Wait up to `wait_s` for the relay result line whose `file` is `fname` in
+/// `<state>/ops/results.jsonl`. Returns Some((ok, result_text)) or None on timeout.
+fn wait_relay_result(state_dir: &Path, fname: &str, wait_s: f64) -> Option<(bool, String)> {
+    let path = state_dir.join("ops").join("results.jsonl");
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_s.max(0.0));
+    loop {
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines().rev().take(400) {
+                if !line.contains(fname) {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    if v.get("file").and_then(|f| f.as_str()) == Some(fname) {
+                        let ok = v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false);
+                        let res = v
+                            .get("result")
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .rev()
+                            .take(300)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>();
+                        return Some((ok, res));
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Deliver a message for an agent that lives on ANOTHER box: queue it on the ops relay and wait
+/// briefly for the result. Never starts a local copy. Returns the process exit code.
+fn deliver_to_owner_box(
+    state_dir: &Path,
+    name: &str,
+    owner: &str,
+    message: &str,
+    parent: Option<&str>,
+    this_box: &str,
+) -> i32 {
+    let fname = match relay_ping_request(state_dir, name, owner, message, parent, this_box) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "nib: {name} lives on box {owner}, not this box ({this_box}); could not queue a relay message: {e}"
+            );
+            return 1;
+        }
+    };
+    let wait_s = guard_env_var("NIB_CROSS_BOX_WAIT_S")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(25.0);
+    match wait_relay_result(state_dir, &fname, wait_s) {
+        Some((true, txt)) => {
+            outln!(
+                "nib: {name} lives on box {owner}, not this box ({this_box}); delivered the message to its home box via the ops relay [{fname}]: {txt}"
+            );
+            0
+        }
+        Some((false, txt)) => {
+            eprintln!(
+                "nib: {name} lives on box {owner}, not this box ({this_box}); the ops relay refused the message [{fname}]: {txt}"
+            );
+            1
+        }
+        None => {
+            outln!(
+                "nib: {name} lives on box {owner}, not this box ({this_box}); queued the message for its home box via the ops relay [{fname}] (no relay result within {wait_s:.0}s)"
+            );
+            0
+        }
+    }
+}
+
 /// Die (exit 1) when the local agent dir's meta.json names another box (copied/stray dir).
 fn local_meta_box_guard(name: &str, dir: &Path) {
     let this_box = local_box_id();
-    if this_box.trim().is_empty() || allow_cross_box() {
+    if this_box.trim().is_empty() {
         return;
     }
     if let Some(meta_box) = meta_box_owner(dir) {
@@ -14729,9 +14850,6 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
-    // Issue #85: `nib -n NAME` is local-only; never silently create/wake a stray local copy of
-    // an agent that the owners map assigns to another box.
-    foreign_owner_guard(&name);
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
@@ -14745,8 +14863,16 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         die("empty task");
     }
     let dir = agents_dir_in(&state_dir).join(&name);
-    // Also refuse to wake a local dir copied from another box (meta.json box stamp, #85).
-    local_meta_box_guard(&name, &dir);
+    // Issue #85 + 2026-12-22: `nib -n NAME` is local-only. A name whose home is ANOTHER box
+    // (owners map, or a local dir stamped by another box) must never be created/woken here:
+    // deliver the message to that box through the ops relay instead, and say so. There is no
+    // override env: the old NIB_ALLOW_CROSS_BOX escape hatch was how the duplicates were made.
+    let this_box = local_box_id();
+    let foreign = foreign_owner(&owners_file_path(), &name, &this_box)
+        .or_else(|| meta_box_owner(&dir).filter(|b| !same_box(b, &this_box)));
+    if let Some(owner) = foreign {
+        return deliver_to_owner_box(&state_dir, &name, &owner, &task_text, parent.as_deref(), &this_box);
+    }
     // Missed-wake reaper on start: clear stale `running` entries (dead pid, no __wake-wait)
     // and deliver overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
@@ -21629,7 +21755,6 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         // The cross-box guard (#85) must also stay inert inside in-process unit tests: a real
         // box has SAILBOX_ID and /var/lib/nibtree/owners.json, which made cmd_task die() here.
         assert_eq!(local_box_id(), "");
-        assert!(!allow_cross_box());
         assert_eq!(guard_env_var("SAILBOX_ID"), None);
     }
 
@@ -25742,6 +25867,10 @@ Keep builds green.
         assert_eq!(owners_map_owner_in(flat, "missing"), None);
         let wrapped = r#"{"owners":{"a":{"box":"sb_1"},"b":"sb_2","c":{"sailbox":"sb_3"},"_meta":1}}"#;
         assert_eq!(owners_map_owner_in(wrapped, "a").as_deref(), Some("sb_1"));
+        // the global agents-index.json shape (ops/nibops/agents_index.py)
+        let index = r#"{"schema":"nib.agents_index.v1","agents":{"d":{"box":"sb_4","owner":"nib"}},"owners":{"d":"sb_4"}}"#;
+        assert_eq!(owners_map_owner_in(index, "d").as_deref(), Some("sb_4"));
+        assert_eq!(owners_map_owner_in(index, "missing"), None);
         assert_eq!(owners_map_owner_in(wrapped, "b").as_deref(), Some("sb_2"));
         assert_eq!(owners_map_owner_in(wrapped, "c").as_deref(), Some("sb_3"));
         assert_eq!(owners_map_owner_in("not json", "a"), None);
@@ -25771,6 +25900,69 @@ Keep builds green.
         fs::write(dir.join("meta.json"), "not json").unwrap();
         assert!(meta_box_owner(&dir).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relay_ping_request_writes_ops_outbox_and_wait_relay_result_matches_the_file() {
+        let tmp = TempDir::new("relay-route");
+        let state = tmp.0.join(".nib");
+        let fname = relay_ping_request(
+            &state,
+            "bounty-desk",
+            "sb_9d483a88",
+            "hello",
+            Some("chief-of-staff"),
+            "sb_c8532997",
+        )
+        .unwrap();
+        let p = ops_outbox_dir(&state).join(&fname);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["op"], "ping");
+        assert_eq!(v["box"], "sb_9d483a88");
+        assert_eq!(v["agent"], "bounty-desk");
+        assert_eq!(v["message"], "hello");
+        assert_eq!(v["parent"], "chief-of-staff");
+        assert_eq!(v["by_box"], "sb_c8532997");
+        assert_eq!(v["expected_home"], "sb_9d483a88");
+        assert!(!state.join("agents").join("bounty-desk").exists());
+        // no result yet -> timeout
+        assert!(wait_relay_result(&state, &fname, 0.0).is_none());
+        // results for other files are ignored; our line is returned
+        let rp = state.join("ops").join("results.jsonl");
+        fs::write(
+            &rp,
+            format!(
+                "{}\n{}\n",
+                json!({"file": "other.json", "ok": false, "result": "nope"}),
+                json!({"file": fname, "ok": true, "result": "bounty-desk on home box sb_9d483a88: delivered"})
+            ),
+        )
+        .unwrap();
+        let (ok, txt) = wait_relay_result(&state, &fname, 0.0).unwrap();
+        assert!(ok);
+        assert!(txt.contains("delivered"));
+        // a relay refusal comes back ok=false with its reason
+        fs::write(
+            &rp,
+            format!("{}\n", json!({"file": fname, "ok": false, "result": "refused: parent required"})),
+        )
+        .unwrap();
+        let (ok2, txt2) = wait_relay_result(&state, &fname, 0.0).unwrap();
+        assert!(!ok2);
+        assert!(txt2.contains("refused"));
+        let _ = fs::remove_dir_all(&tmp.0);
+    }
+
+    #[test]
+    fn cross_box_messages_carry_no_override_env() {
+        let me = "sb_e66752e6-2e4e-4e0f-94b6-c1f93bd0bedb";
+        let m = foreign_owner_message("staff-ceo", "sb_ade54221", me);
+        assert!(!m.contains("NIB_ALLOW_CROSS_BOX"));
+        assert!(m.contains("lives on box sb_ade54221"));
+        assert!(m.contains("nib -n staff-ceo"));
+        let c = copied_dir_message("hub-guard", "sb_ade54221", me);
+        assert!(!c.contains("NIB_ALLOW_CROSS_BOX"));
+        assert!(c.contains("ping_name"));
     }
 
     #[test]
