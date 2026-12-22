@@ -179,10 +179,9 @@ See also: [Primitives](PRIMITIVES.md) · [Concepts](CONCEPTS.md) · [Settings](.
 
 ## Task heartbeat (automatic)
 
-On every agent turn the harness runs `nib-task heartbeat --from-harness` (if `nib-task` is on
-PATH) without blocking the model loop. It passes `--agent <name> --chat <name>` plus the latest
-user message text in `NIB_TURN_TEXT` (and `NIB_TASK_ID` when set). The helper writes
-`last_update_heartbeat` and `last_update = now` to the task the agent is working on — an explicit
-`task_id` in the turn text/env, otherwise the chat's single in-progress task — and is a no-op when
-the agent touched no such task. Settings: `task_heartbeat=false` (or `NIB_TASK_HEARTBEAT=0`)
-disables it; `task_heartbeat_bin` overrides the helper path.
+On every agent turn the harness writes one local file, `.nib/agents/<name>/heartbeat`, with a
+single line of JSON (`agent`, `turn`, `ts_ms`, `task_id` from `NIB_TASK_ID` when set, and a short
+preview of the latest user text). It never spawns a child process and makes no HTTP request to the
+hub, so a busy task store cannot slow the turn; a hub-side reader can use the file's mtime to stamp
+`last_update_heartbeat`. Settings: `task_heartbeat=false` (or `NIB_TASK_HEARTBEAT=0`) disables it.
+The old `task_heartbeat_bin` setting is ignored.

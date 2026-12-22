@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Per-step task heartbeat is now one local file write, not a `nib-task` subprocess (2026-12-22):** after every agent turn `nib` writes `.nib/agents/<name>/heartbeat` (one line of JSON: `agent`, `turn`, `ts_ms`, `task_id`, `text`) and nothing else — no `nib-task heartbeat --from-harness` child process and no HTTP request to the hub, which the per-step helper had been loading on every turn. `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0` still disables it; `task_heartbeat_bin` is ignored. Tests: `task_heartbeat_turn_writes_local_file_without_running_helper`, `task_heartbeat_turn_with_missing_dir_is_a_noop`, `task_heartbeat_turn_can_be_disabled`.
+
 ## v0.3.16
 
 - **Control tokens are defused and no longer reported as "context too long":** before a request is sent, text that came from tool output, a user message, an assistant history entry (content, reasoning, tool arguments) or a pasted page is scanned for model control tokens (`<|...|>`, DeepSeek's `<｜...｜>`/`<｜...▁...｜>` forms). Any hit gets a zero-width space (`U+200B`) after the `<`, so the text stays readable but the tokenizer cannot see a control token; text without them is unchanged. Sail errors that mention a control/special token are classified as `invalid_control_token` (not `context_overflow`), are not retried (a retry can never succeed), and carry a one-line `[nib]` hint telling the reader this is not a context-length problem. Tests: `control_tokens_are_defused_before_send`, `sail_request_carries_no_control_tokens`, `control_token_error_is_not_called_context_overflow`.
