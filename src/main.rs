@@ -10989,7 +10989,9 @@ fn wake_wait_alive_with(lines: &[Vec<String>], state_dir: &Path, name: &str) -> 
 }
 
 /// True when a live `nib __wake-wait` timer process is waiting for `name` on `state_dir`.
-#[cfg(test)]
+/// Linux-only: the only caller (`test_wake_wait_alive_reads_proc`) reads /proc, so gating the
+/// helper on `all(test, target_os = "linux")` keeps clippy -D warnings clean on macOS/Windows.
+#[cfg(all(test, target_os = "linux"))]
 fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
     wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
 }
