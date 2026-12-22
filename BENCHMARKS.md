@@ -1,11 +1,11 @@
-# Benchmarks, Honesty Policy & Pre-Registration
+# Benchmarks, Honesty Policy & Paired Runs on a Fixed Task List
 
 `nib` publishes reproducible benchmark results under matched harness conditions (Harbor containers, same model weights/endpoints, same task cohorts, same verifiers).
 
 ## Honesty Policy
 
 1. **Same model, swap only the harness.** Every `nib` arm runs paired against an official incumbent CLI (`claude-code`, `codex`, `antigravity-cli`) on identical container images, model IDs, and task verifiers.
-2. **No post-hoc subset selection.** Task inclusions and exclusions (for example, skipping `gpus > 0` tasks on CPU-only sandboxes) are locked in a pre-registration file *before* any challenger run starts.
+2. **No post-hoc subset selection.** Task inclusions and exclusions (for example, skipping `gpus > 0` tasks on CPU-only sandboxes) are fixed in the task list *before* any challenger run starts.
 3. **Errors and limits are reported separately from task failures.** Turn/budget limits, provider 429s, infrastructure timeouts, and model refusals are never hidden or reclassified as clean passes.
 4. **Full cost accounting.** Every reported run lists wall time, turns, uncached input tokens, cache-read tokens, output tokens, and estimated public list-price USD (including cache reads/writes). Subscription-billed `$0` runs still report equivalent list-price token cost so caching differences are visible.
 5. **Audit trails stay inspectable.** Each run preserves `meta.json`, `events.jsonl` (with `transcript_edited` hashes and counts), `transcript.jsonl`, and Harbor verifier artifacts.
@@ -23,14 +23,14 @@ Before trusting any challenger benchmark score, we run evaluation in two strict 
 
 | Benchmark | Task Scope | Cohort Policy | Pairs (`incumbent` vs `nib`) |
 | --- | --- | --- | --- |
-| **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort pre-agreed; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
+| **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort fixed upfront; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
 | **CWE-Bench Public (`collinear-ai/cwe-bench`)** | 100 public security tasks | Matched Harbor container & scoring | Same 3 pairs |
 
 **Primary Metrics:** **Pass Rate** (`k/N` and 95% Wilson CI), **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total & median wall time).
 
 ### Why Actual Usage Cost & Prompt-Cache Tracking Matter
 
-Every **API Cost ($)** figure below is **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`) — directly reflecting observed cache hits, cache misses, and cache writes rather than a hypothetical cached or uncached assumption. Tracking actual usage cost alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` actual API cost despite `-16.9%` fewer input tokens).
+Every **API Cost ($)** figure below is **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`) — directly reflecting observed cache hits, cache misses, and cache writes rather than a hypothetical cached or uncached assumption. Tracking actual usage cost alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `82–97%` cache hits in our paired runs and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` actual API cost despite `-16.9%` fewer input tokens).
 
 ## Release-Gate Protocol for the Shared Driver (measured 2026-12-21)
 
@@ -45,13 +45,13 @@ Each candidate version of `nib` is gated before it becomes the shared driver on 
 
 ### 0. Terminal-Bench 4.1 — Full 59-Task CPU Cohort, Codex Pair (Completed 2026-12-16)
 
-Same 59-task CPU cohort pre-agreed above, five Harbor job batches, `nib@64f9266` vs official
+Same 59-task CPU cohort fixed upfront above, five Harbor job batches, `nib@64f9266` vs official
 `codex` CLI on `GPT-6.3 Astra`:
 
 | Pair (Model) | Harness | n | Solved | API Cost / task | Delta |
 | --- | --- | ---: | --- | --- | --- |
-| **GPT-6.3 Astra** | Official `codex` CLI | 59 | 35/59 (`59.32%`) | $1.1336 | — |
-| **GPT-6.3 Astra** | `nib codex/` (`64f9266`) | 59 | **38/59 (`64.41%`)** | $1.1625 (`+2.6%`) | **+5.08 pp** |
+| **GPT-6.3 Astra** (mixed builds across the 5 batches) | Official `codex` CLI | 59 | 35/59 (`59.32%`) | $1.1336 | — |
+| **GPT-6.3 Astra** (mixed builds across the 5 batches) | `nib codex/` (`64f9266`) | 59 | **38/59 (`64.41%`)** | $1.1625 (`+2.6%`) | **+5.08 pp** |
 
 The cohort was paused at 36/59 (`20/36` vs `19/36`, listed below); the remaining 23 tasks came in
 `18/23` vs `16/23`. The paused snapshot's cost gap (`+14.4%`, `92.1%` vs `96.9%` cache hit) was
@@ -61,7 +61,7 @@ raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
 
 ### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs nib 0.2.14 vs official OpenCode (2026-12-19)
 
-Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a pre-agreed Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
+Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a fixed Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
 
 | Harness | Cap | Solved | Score | API cost / task | Delta vs opencode 300s |
 | --- | --- | ---: | ---: | ---: | --- |

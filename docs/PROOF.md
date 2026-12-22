@@ -28,7 +28,7 @@ Notes:
 
 ## How a result is verified
 
-1. **Pre-registration and an integrity pass first.** Task cohorts, exclusions and success criteria
+1. **Fixed task list and an integrity pass first.** Task cohorts, exclusions and success criteria
    are written down before a challenger runs. A Cheat Bench pass on synthetic tampered trajectories
    checks the auditor before any honest score is read (policy in [BENCHMARKS.md](../BENCHMARKS.md)).
 2. **Actual token accounting.** Cost is observed usage priced at public API list rates
