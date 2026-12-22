@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.3.11
+
 - **Reaper resumes dead running turns:** a registry `running` entry with a dead pid and no live `__wake-wait` timer is still reaped to `stopped` / `reason: reaped`, but the reaper now also arms a 60s resume wake (`reason: "reaper: resumed dead running turn"`, `source: reap`) so an agent whose turn died mid-flight continues instead of sitting stopped with no wake. It skips the wake when the caller is starting that agent (`nib -n NAME ...`) or already has a queued `wake.json` (handled by pass 2). `nib __reap --json` adds `resumed`.
 
 ## v0.3.10
