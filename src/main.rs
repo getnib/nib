@@ -6666,6 +6666,17 @@ fn advise_save_state(dir: &Path, st: &Value) {
     let _ = fs::write(dir.join("advise_state.json"), st.to_string());
 }
 
+/// One line, at most `max` characters. `truncate` is no use here: it puts its cut marker on lines
+/// of its own, which turned a one-line reminder into three.
+fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}
+
 /// "[advise] condition met: <text> — call: advise hard "<question>" (plan: <first plan line>)"
 fn advise_reminder_line(cond: &Value, doc: &Value) -> String {
     let text = cond["text"]
@@ -6681,9 +6692,10 @@ fn advise_reminder_line(cond: &Value, doc: &Value) -> String {
         .find(|l| !l.trim().is_empty())
         .map(|l| l.trim())
         .unwrap_or("");
+    let text = one_line(text, 160);
     let mut line = format!("[advise] condition met: {text} — call: advise hard \"<question>\"");
     if !plan.is_empty() {
-        line.push_str(&format!(" (plan: {})", truncate(plan, 120)));
+        line.push_str(&format!(" (plan: {})", one_line(plan, 120)));
     }
     line
 }
@@ -28168,6 +28180,18 @@ Keep builds green.
         assert_ne!(workspace_fingerprint(&work, 3), fp1, "a file change moves the fingerprint");
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_reminder_is_one_line_with_a_long_plan() {
+        let doc = json!({"plan": format!("1. {}\n2. next", "read the whole file é ".repeat(40))});
+        let cond = json!({"id": "first_read", "text": format!("after the\nfirst read {}", "x ".repeat(300))});
+        let line = advise_reminder_line(&cond, &doc);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.chars().count() < 400, "{line}");
+        assert!(line.starts_with("[advise] condition met: after the first read x"));
+        assert!(!line.contains("cut by nib"), "{line}");
+        assert_eq!(one_line("short", 120), "short");
     }
 
     #[test]
