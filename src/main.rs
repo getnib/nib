@@ -340,6 +340,8 @@ const DEFAULT_OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
 const DEFAULT_SAIL_API_BASE: &str = "https://api.sailresearch.com/v1";
 const SAIL_API_KEY_ENV: &str = "SAIL_API_KEY";
 const SAIL_DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+/// DeepSeek-V4.1-Flash-1017 runs on the same Sail flex endpoint (LoRA base too).
+const SAIL_FLASH_1017: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 /// Fallback flex prices ($ per 1M: input, cache read, output) used only when
 /// Sail's /v1/models price table cannot be read. Live prices come from
 /// `pricing_usd_per_million_tokens` and are cached for an hour.
@@ -673,25 +675,92 @@ fn parse_opencode_go_model(model: &str) -> Option<String> {
     None
 }
 
-/// The Sail model id for `model`: `sail/<id>` forces Sail for any id, and
-/// `deepseek-ai/DeepSeek-V4.1-Flash-1214` goes to Sail by default.
-fn sail_model_name(model: &str) -> Option<String> {
-    let m = model.trim();
-    if m.len() > 5 && m[..5].eq_ignore_ascii_case("sail/") {
-        let rest = m[5..].trim();
-        return Some(
-            if rest.is_empty() {
-                SAIL_DEFAULT_MODEL
-            } else {
-                rest
-            }
-            .to_string(),
-        );
+/// Sail flex base models that nib routes to Sail by default.
+const SAIL_DEFAULT_MODELS: [&str; 2] = [SAIL_DEFAULT_MODEL, SAIL_FLASH_1017];
+/// Short names for the Sail flex bases.
+const SAIL_BASE_ALIASES: [(&str, &str); 4] = [
+    ("deepseek-1214", SAIL_DEFAULT_MODEL),
+    ("deepseek-v4.1-flash-1214", SAIL_DEFAULT_MODEL),
+    ("deepseek-1017", SAIL_FLASH_1017),
+    ("deepseek-v4.1-flash-1017", SAIL_FLASH_1017),
+];
+
+/// Canonical Sail id for a bare flex base name (case-insensitive).
+fn sail_canonical_base(s: &str) -> Option<&'static str> {
+    let t = s.trim();
+    if let Some(b) = SAIL_DEFAULT_MODELS.iter().find(|b| b.eq_ignore_ascii_case(t)) {
+        return Some(b);
     }
-    if m.eq_ignore_ascii_case(SAIL_DEFAULT_MODEL) {
-        return Some(SAIL_DEFAULT_MODEL.to_string());
+    SAIL_BASE_ALIASES
+        .iter()
+        .find(|(a, _)| a.eq_ignore_ascii_case(t))
+        .map(|(_, b)| *b)
+}
+
+/// A Sail LoRA adapter name or uuid (goes in `metadata.lora`).
+fn sail_lora_ok(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n.len() <= 128
+        && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Route a nib model id to Sail: returns the Sail base model and, when the id
+/// names a LoRA adapter, the adapter name/uuid that Sail takes in `metadata.lora`.
+/// Accepted ids:
+///   deepseek-ai/DeepSeek-V4.1-Flash-1214 | deepseek-ai/DeepSeek-V4.1-Flash-1017 (or deepseek-1214 / deepseek-1017)
+///   sail/<any Sail model id>          (forces Sail, e.g. sail/zai-org/GLM-5)
+///   <lora>@<base>                     (LoRA adapter on a Sail flex base)
+///   sail/<lora>@<base>                (same, forcing Sail)
+///   sail/<lora>                       (LoRA adapter on the default 1214 base)
+fn sail_route(model: &str) -> Option<(String, Option<String>)> {
+    let m = model.trim();
+    let forced = m.len() > 5 && m[..5].eq_ignore_ascii_case("sail/");
+    let rest = if forced { m[5..].trim() } else { m };
+    if rest.is_empty() {
+        return forced.then(|| (SAIL_DEFAULT_MODEL.to_string(), None));
+    }
+    if let Some((lora, base)) = rest.rsplit_once('@') {
+        let lora = lora.trim();
+        let base = base.trim();
+        if !sail_lora_ok(lora) || base.is_empty() {
+            return None;
+        }
+        let canonical = sail_canonical_base(base);
+        if !forced && canonical.is_none() {
+            // A non-Sail base stays with its own provider.
+            return None;
+        }
+        return Some((
+            canonical.unwrap_or(base).to_string(),
+            Some(lora.to_string()),
+        ));
+    }
+    if let Some(b) = sail_canonical_base(rest) {
+        return Some((b.to_string(), None));
+    }
+    if forced {
+        // A full Sail model id ("org/model") or a bare LoRA adapter on the default base.
+        if rest.contains('/') {
+            return Some((rest.to_string(), None));
+        }
+        if sail_lora_ok(rest) {
+            return Some((SAIL_DEFAULT_MODEL.to_string(), Some(rest.to_string())));
+        }
     }
     None
+}
+
+/// The Sail model id for `model`, if it routes to Sail.
+fn sail_model_name(model: &str) -> Option<String> {
+    sail_route(model).map(|(base, _)| base)
+}
+
+/// The Sail LoRA adapter (`metadata.lora`) a model id names, if any.
+fn sail_lora_name(model: &str) -> Option<String> {
+    sail_route(model).and_then(|(_, lora)| lora)
 }
 
 /// Chat-format messages (system first) to Responses input items. The order is
@@ -3998,6 +4067,108 @@ fn reasoning_history_policy(cfg: &Value) -> (bool, bool) {
     }
 }
 
+/// Find the `|>` / `\uff5c>` closing a control-token opener in `tail`; returns the
+/// byte offset of the closing bar.
+fn control_token_close(tail: &str) -> Option<usize> {
+    const MAX_INNER: usize = 64;
+    for (idx, c) in tail.char_indices() {
+        if idx > MAX_INNER {
+            break;
+        }
+        if c == '|' || c == '\u{ff5c}' {
+            let after = idx + c.len_utf8();
+            if tail[after..].starts_with('>') {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Byte spans of model control tokens in text that came from outside the model
+/// (tool output, user input, pasted pages): `<|...|>` and DeepSeek's full-width
+/// `<\uff5c...\uff5c>` forms. Sail rejects a request that carries a control token.
+fn control_token_spans(s: &str) -> Vec<(usize, usize)> {
+    const MAX_INNER: usize = 64;
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < s.len() {
+        if s.as_bytes()[i] == b'<' {
+            let rest = &s[i + 1..];
+            let bar_len = if rest.starts_with('|') {
+                Some(1usize)
+            } else if rest.starts_with('\u{ff5c}') {
+                Some('\u{ff5c}'.len_utf8())
+            } else {
+                None
+            };
+            if let Some(bar) = bar_len {
+                let inner_start = i + 1 + bar;
+                let tail = &s[inner_start..];
+                if let Some(pos) = control_token_close(tail) {
+                    if pos <= MAX_INNER {
+                        let inner = &tail[..pos];
+                        let close = tail[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
+                        let ok = !inner.is_empty()
+                            && inner.chars().all(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(c, '_' | '-' | '.' | ' ' | '\u{2581}')
+                            });
+                        if ok {
+                            let end = inner_start + pos + close + 1;
+                            spans.push((i, end));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    spans
+}
+
+/// Break control tokens in text we are about to send so the tokenizer cannot
+/// see them: `<|x|>` becomes `<|\u{200b}x|>` (a zero-width space after the
+/// opener). Readable text is unchanged; a byte-identical input stays borrowed.
+fn defuse_control_tokens(s: &str) -> std::borrow::Cow<'_, str> {
+    let spans = control_token_spans(s);
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + spans.len() * 3);
+    let mut last = 0usize;
+    for (a, b) in spans {
+        out.push_str(&s[last..a + 1]);
+        out.push('\u{200b}');
+        out.push_str(&s[a + 1..b]);
+        last = b;
+    }
+    out.push_str(&s[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Defuse control tokens inside a canonicalized user content (string or parts).
+fn defuse_user_content(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(defuse_control_tokens(&s).into_owned()),
+        Value::Array(parts) => Value::Array(
+            parts
+                .into_iter()
+                .map(|mut p| {
+                    if let Some(t) = p["text"].as_str() {
+                        let d = defuse_control_tokens(t).into_owned();
+                        p["text"] = json!(d);
+                    }
+                    p
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Normalize transcript messages and optionally retain assistant `reasoning_content` for interleaved-reasoning models.
 fn canonicalize_transcript_msgs_with(msgs: &mut Vec<Value>, keep_reasoning: bool) {
     canonicalize_transcript_msgs_impl(msgs, keep_reasoning, true);
@@ -4018,7 +4189,8 @@ fn canonicalize_transcript_msgs_impl(
         let role = role_raw.to_ascii_lowercase();
         match role.as_str() {
             "tool" => {
-                let content = value_content_to_string(&m["content"]);
+                let content =
+                    defuse_control_tokens(&value_content_to_string(&m["content"])).into_owned();
                 let raw_id = m["tool_call_id"].as_str().unwrap_or("");
                 let mapped_id = if let Some(existing) = id_map.get(raw_id) {
                     existing.clone()
@@ -4033,7 +4205,8 @@ fn canonicalize_transcript_msgs_impl(
                 out.push(json!({"role": "tool", "tool_call_id": mapped_id, "content": content}));
             }
             "assistant" => {
-                let content = value_content_to_string(&m["content"]);
+                let content =
+                    defuse_control_tokens(&value_content_to_string(&m["content"])).into_owned();
                 let mut msg = json!({"role": "assistant", "content": content});
                 if keep_reasoning {
                     let rc = m["reasoning_content"]
@@ -4042,6 +4215,7 @@ fn canonicalize_transcript_msgs_impl(
                         .or_else(|| m["reasoning"].as_str().filter(|s| !s.is_empty()));
                     if let Some(r) = rc {
                         let clean_r = strip_nul_bytes(r);
+                        let clean_r = defuse_control_tokens(&clean_r);
                         if !clean_r.is_empty() {
                             msg["reasoning_content"] = json!(clean_r.as_ref());
                         }
@@ -4085,7 +4259,8 @@ fn canonicalize_transcript_msgs_impl(
                             Value::Null => "{}".into(),
                             v => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
                         };
-                        let args_str = strip_nul_bytes(&raw_args_str).into_owned();
+                        let args_str =
+                            defuse_control_tokens(&strip_nul_bytes(&raw_args_str)).into_owned();
                         clean_tcs.push(json!({
                             "id": safe_id,
                             "type": "function",
@@ -4099,16 +4274,112 @@ fn canonicalize_transcript_msgs_impl(
                 out.push(msg);
             }
             "user" => {
-                out.push(
-                    json!({"role": "user", "content": canonicalize_user_content(&m["content"])}),
-                );
+                out.push(json!({
+                    "role": "user",
+                    "content": defuse_user_content(canonicalize_user_content(&m["content"])),
+                }));
             }
             _ => {
-                out.push(json!({"role": role, "content": value_content_to_string(&m["content"])}));
+                let content =
+                    defuse_control_tokens(&value_content_to_string(&m["content"])).into_owned();
+                out.push(json!({"role": role, "content": content}));
             }
         }
     }
     repair_pairs_with(&mut out, close_trailing_open);
+    *msgs = out;
+}
+
+/// True when a provider error means the prompt carried a model control token
+/// (Sail's permanent rejection of a chat that contains `<|...|>`/`<\uff5c...\uff5c>`
+/// text), not a context-length problem.
+fn is_control_token_error(err: &str) -> bool {
+    const MARKERS: [&str; 8] = [
+        "control token",
+        "control_token",
+        "special token",
+        "reserved token",
+        "invalid token id",
+        "unknown token id",
+        "unexpected token",
+        "token is not allowed",
+    ];
+    let e = err.to_ascii_lowercase();
+    MARKERS.iter().any(|m| e.contains(m))
+}
+
+/// What nib prints for a control-token rejection, so nobody reads it as
+/// "context too long".
+const CONTROL_TOKEN_HINT: &str = " [nib] the prompt carried a model control token, not a context-length problem: nib defuses <|...|> and <\u{ff5c}...\u{ff5c}> in tool output and user messages; re-run to rebuild the request from the sanitized transcript.";
+
+/// Drop or repair orphan tool call/result pairs. Two shapes exist in transcripts:
+/// OpenAI-style (`assistant.tool_calls` <-> role "tool", that is repair_pairs_with)
+/// and Anthropic-style `tool_use` / `tool_result` blocks inside content arrays
+/// (left behind by an outside editor). Orphans are dropped and missing results
+/// are filled with a short synthetic result; an already-valid history is left
+/// byte-for-byte unchanged so its provider prompt cache prefix stays warm.
+fn sanitize_orphan_tool_pairs(msgs: &mut Vec<Value>) {
+    repair_pairs_with(msgs, true);
+    let blocks = |m: &Value, t: &str| {
+        m["content"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|p| p["type"].as_str() == Some(t)))
+    };
+    if !msgs
+        .iter()
+        .any(|m| blocks(m, "tool_result") || blocks(m, "tool_use"))
+    {
+        return;
+    }
+    let close_pending = |out: &mut Vec<Value>, pending: &mut Vec<String>| {
+        if pending.is_empty() {
+            return;
+        }
+        let parts: Vec<Value> = pending
+            .drain(..)
+            .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": "[nib] no result was recorded for this call (the run was interrupted)."}))
+            .collect();
+        out.push(json!({"role": "user", "content": parts}));
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
+    let mut pending: Vec<String> = Vec::new();
+    for m in msgs.drain(..) {
+        let role = m["role"].as_str().unwrap_or("").to_string();
+        if role == "user" && blocks(&m, "tool_result") {
+            let mut parts: Vec<Value> = Vec::new();
+            for p in m["content"].as_array().cloned().unwrap_or_default() {
+                if p["type"].as_str() == Some("tool_result") {
+                    let id = p["tool_use_id"].as_str().unwrap_or("");
+                    if let Some(i) = pending.iter().position(|x| x == id) {
+                        pending.remove(i);
+                        parts.push(p);
+                    }
+                } else {
+                    parts.push(p);
+                }
+            }
+            if !parts.is_empty() {
+                let mut mm = m.clone();
+                mm["content"] = Value::Array(parts);
+                out.push(mm);
+            }
+            continue;
+        }
+        close_pending(&mut out, &mut pending);
+        if role == "assistant" && blocks(&m, "tool_use") {
+            pending = m["content"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|p| p["type"].as_str() == Some("tool_use"))
+                        .filter_map(|p| p["id"].as_str().filter(|s| !s.is_empty()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        out.push(m);
+    }
+    close_pending(&mut out, &mut pending);
     *msgs = out;
 }
 
@@ -4125,6 +4396,9 @@ fn failure_reason(err: &str) -> &'static str {
         "input length and",
         "exceeds the model",
     ];
+    if is_control_token_error(err) {
+        return "invalid_control_token";
+    }
     let e = err.to_ascii_lowercase();
     if MARKERS.iter().any(|m| e.contains(m)) {
         "context_overflow"
@@ -7508,6 +7782,10 @@ impl Agent {
         let is_sub = parse_subscription_model(cur_model).is_some();
         let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
         let mut msgs = self.msgs.clone();
+        // Drop/repair orphan tool call pairs before every request, so a
+        // transcript broken by hand, by a handoff cut or by an outside editor
+        // never reaches the provider. Valid pairs are untouched.
+        sanitize_orphan_tool_pairs(&mut msgs);
         canonicalize_transcript_msgs_with(&mut msgs, !is_anthropic && !is_sub && want_reasoning);
         if let Some(warn) = self.context_warning_text() {
             if let Some(last) = msgs.last_mut() {
@@ -9247,6 +9525,12 @@ impl Agent {
             "max_output_tokens": self.cfg["max_output_tokens"],
             "prompt_cache_key": self.sail_cache_key(),
         });
+        // Sail LoRA adapters run on the base flex model with `metadata.lora`
+        // set to the adapter name or uuid, e.g.
+        // `sail/nib-ds1017-i001@deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+        if let Some(lora) = self.cfg["model"].as_str().and_then(sail_lora_name) {
+            body["metadata"] = json!({"lora": lora});
+        }
         let tools = self.build_responses_tools();
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
@@ -9397,6 +9681,15 @@ impl Agent {
                     if code == 401 {
                         last.push_str(&no_key_hint);
                     }
+                    if is_control_token_error(&last) {
+                        // Permanent: the same prompt is rejected on every retry.
+                        last.push_str(CONTROL_TOKEN_HINT);
+                        self.event(
+                            "model_error",
+                            json!({"provider": "sail", "attempt": attempt, "reason": "invalid_control_token", "error": last}),
+                        );
+                        return Err(last);
+                    }
                     self.event(
                         "model_error",
                         json!({"provider": "sail", "attempt": attempt, "error": last}),
@@ -9533,6 +9826,14 @@ impl Agent {
                     .map(String::from)
                     .unwrap_or_else(|| obj["error"].to_string());
                 last = format!("Sail response {id} {status}: {}", truncate(&msg, 400));
+                if is_control_token_error(&last) {
+                    last.push_str(CONTROL_TOKEN_HINT);
+                    self.event(
+                        "model_error",
+                        json!({"provider": "sail", "attempt": attempt, "reason": "invalid_control_token", "error": last}),
+                    );
+                    return Err(last);
+                }
                 self.event(
                     "model_error",
                     json!({"provider": "sail", "attempt": attempt, "error": last}),
@@ -9717,6 +10018,9 @@ impl Agent {
             "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
             old_pct, win, self.ctx, size / 4, task_note, self.dir.join("handoff.md").display(), self.dir.display())}));
         new_msgs.extend(tail);
+        // The tail can start in the middle of a tool call pair; repair it
+        // before it is persisted so transcript.jsonl itself is never orphaned.
+        sanitize_orphan_tool_pairs(&mut new_msgs);
         self.msgs = new_msgs;
         self.disk = transcript_to_jsonl(&self.msgs);
         write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
@@ -15870,6 +16174,135 @@ mod tests {
         let mut ok = m.clone();
         repair_pairs(&mut ok);
         assert_eq!(ok, m);
+    }
+
+    #[test]
+    fn control_tokens_are_defused_before_send() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "please explain <|User|> and <\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}> tokens"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo ok\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "out: <\u{ff5c}Assistant\u{ff5c}><\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}> done"}),
+            json!({"role": "user", "content": "plain 1 < 2 and a > b stays"}),
+        ];
+        canonicalize_transcript_msgs_with(&mut msgs, false);
+        let tool = msgs[2]["content"].as_str().unwrap();
+        assert!(!tool.contains("<\u{ff5c}Assistant\u{ff5c}>"), "{tool}");
+        assert!(tool.contains("<\u{200b}\u{ff5c}Assistant"), "{tool}");
+        assert!(tool.contains("done"), "text stays readable: {tool}");
+        let u0 = msgs[0]["content"].as_str().unwrap();
+        assert!(!u0.contains("<|User|>"), "{u0}");
+        assert!(u0.contains("<\u{200b}|User|>"), "{u0}");
+        assert!(!u0.contains("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>"), "{u0}");
+        assert_eq!(msgs[3]["content"], json!("plain 1 < 2 and a > b stays"));
+    }
+
+    #[test]
+    fn sail_request_carries_no_control_tokens() {
+        let (_tmp, _dir, mut agent) = sail_test_agent("ctl", "http://127.0.0.1:9", "hi");
+        agent.push_msg(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}));
+        agent.push_msg(json!({"role": "tool", "tool_call_id": "c1", "content": "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>leak<|User|>"}));
+        agent.push_msg(json!({"role": "user", "content": "<\u{ff5c}User\u{ff5c}>hello"}));
+        let body = agent.sail_req_body(SAIL_DEFAULT_MODEL, "flex");
+        let txt = body["input"].to_string();
+        assert!(!txt.contains("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>"), "{txt}");
+        assert!(!txt.contains("<|User|>"), "{txt}");
+        assert!(txt.contains("begin\u{2581}of\u{2581}sentence"), "text stays readable: {txt}");
+    }
+
+    #[test]
+    fn control_token_error_is_not_called_context_overflow() {
+        assert!(is_control_token_error("HTTP 500: prompt contains control token <|Assistant|>"));
+        assert!(!is_control_token_error("HTTP 401: invalid api key"));
+        assert_eq!(
+            failure_reason("HTTP 400: control token detected in input (context window ok)"),
+            "invalid_control_token"
+        );
+        assert_eq!(failure_reason("HTTP 400: maximum context length exceeded"), "context_overflow");
+        assert_eq!(failure_reason("HTTP 500: boom"), "model_error");
+    }
+
+    #[test]
+    fn sail_routes_1017_and_lora_adapters() {
+        assert_eq!(
+            sail_model_name("deepseek-ai/DeepSeek-V4.1-Flash-1017").as_deref(),
+            Some(SAIL_FLASH_1017)
+        );
+        assert_eq!(
+            sail_model_name("deepseek-ai/deepseek-v4.1-flash-1017").as_deref(),
+            Some(SAIL_FLASH_1017)
+        );
+        assert_eq!(sail_model_name("deepseek-1017").as_deref(), Some(SAIL_FLASH_1017));
+        assert_eq!(sail_model_name("deepseek-1214").as_deref(), Some(SAIL_DEFAULT_MODEL));
+        let lora = "nib-ds1017-i001";
+        let id = format!("sail/{lora}@deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        assert_eq!(sail_model_name(&id).as_deref(), Some(SAIL_FLASH_1017));
+        assert_eq!(sail_lora_name(&id).as_deref(), Some(lora));
+        let bare = format!("{lora}@deepseek-ai/deepseek-v4.1-flash-1017");
+        assert_eq!(sail_model_name(&bare).as_deref(), Some(SAIL_FLASH_1017));
+        assert_eq!(sail_lora_name(&bare).as_deref(), Some(lora));
+        assert_eq!(sail_lora_name(&format!("sail/{lora}")).as_deref(), Some(lora));
+        // a LoRA on a foreign base stays with its own provider unless forced
+        assert_eq!(sail_route("lora@zai-org/GLM-5"), None);
+        assert_eq!(sail_model_name("sail/zai-org/GLM-5").as_deref(), Some("zai-org/GLM-5"));
+        assert_eq!(sail_lora_name("sail/zai-org/GLM-5"), None);
+    }
+
+    #[test]
+    fn sail_request_sets_lora_metadata_and_1017_model() {
+        let (_tmp, _dir, mut agent) = sail_test_agent("lora", "http://127.0.0.1:9", "hi");
+        agent.cfg["model"] = json!("sail/nib-ds1017-i001@deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        let raw = agent.cfg["model"].as_str().unwrap().to_string();
+        let body = agent.sail_req_body(&sail_model_name(&raw).unwrap(), "flex");
+        assert_eq!(body["model"], json!(SAIL_FLASH_1017));
+        assert_eq!(body["metadata"]["lora"], json!("nib-ds1017-i001"));
+        agent.cfg["model"] = json!(SAIL_FLASH_1017);
+        let body = agent.sail_req_body(&sail_model_name(SAIL_FLASH_1017).unwrap(), "flex");
+        assert_eq!(body["model"], json!(SAIL_FLASH_1017));
+        assert!(body.get("metadata").is_none());
+    }
+
+    #[test]
+    fn orphan_tool_pairs_are_sanitized_without_touching_valid_history() {
+        // OpenAI-style: orphan result dropped, dangling call closed.
+        let mut msgs = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "tool", "tool_call_id": "gone", "content": "orphan"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}, {"id": "b", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+        ];
+        sanitize_orphan_tool_pairs(&mut msgs);
+        let ids: Vec<&str> = msgs
+            .iter()
+            .map(|m| m["tool_call_id"].as_str().unwrap_or("-"))
+            .collect();
+        assert_eq!(ids, vec!["-", "-", "a", "b"]);
+        assert_eq!(msgs[1]["role"], "assistant");
+        // A valid history is returned byte-for-byte identical (prompt cache prefix).
+        let before = msgs.clone();
+        sanitize_orphan_tool_pairs(&mut msgs);
+        assert_eq!(msgs, before);
+
+        // Anthropic-style blocks left by an outside editor.
+        let mut msgs = vec![
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "ghost", "content": "orphan"}, {"type": "text", "text": "hi"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "u1", "name": "bash", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "next"}]}),
+        ];
+        sanitize_orphan_tool_pairs(&mut msgs);
+        let flat = serde_json::to_string(&msgs).unwrap();
+        assert!(!flat.contains("ghost"), "{flat}");
+        assert!(flat.contains("\"tool_use_id\":\"u1\""), "{flat}");
+        assert!(flat.contains("no result was recorded"), "{flat}");
+    }
+
+    #[test]
+    fn request_messages_drops_orphan_tool_results() {
+        let (_tmp, _dir, mut agent) = sail_test_agent("orph", "http://127.0.0.1:9", "go");
+        agent.push_msg(json!({"role": "tool", "tool_call_id": "ghost", "content": "orphan"}));
+        let req = agent.request_messages();
+        let flat = serde_json::to_string(&req).unwrap();
+        assert!(!flat.contains("ghost"), "{flat}");
+        assert!(!flat.contains("orphan"), "{flat}");
     }
 
     #[test]
