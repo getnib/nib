@@ -115,7 +115,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | --- | --- |
 | `NIB_MODEL` | Default model (`-m` wins). |
 | `NIB_ROOT` | Project root; rules and `.nib/` are resolved from here. Defaults to the directory where you launched `nib`. |
-| `NIB_STATE_DIR` | Override only where state goes (default `<root>/.nib`). |
+| `NIB_STATE_DIR` | Override only where state goes (default `<root>/.nib`). Always set in every agent shell and child process; a value nested inside another `.nib` (`X/.nib/.nib`) collapses to the outer `.nib`, and a `.nib` folder is never used as the project root. |
 | `NIB_API_BASE`, `NIB_API_KEY`, `NIB_API_FORMAT` | OpenAI- or Anthropic-compatible endpoint, key and wire format. |
 | `NIB_MODEL_CMD` | Command that receives the request JSON on stdin and writes the response JSON on stdout. |
 | `NIB_REASONING_EFFORT` | `low`, `medium`, `high` where the provider supports it. |

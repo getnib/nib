@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
@@ -2452,11 +2452,7 @@ fn spawn_wake_timer(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if state_dir != root.join(".nib") {
-        cmd.env("NIB_STATE_DIR", state_dir);
-    } else {
-        cmd.env_remove("NIB_STATE_DIR");
-    }
+    cmd.env("NIB_STATE_DIR", state_dir);
     #[cfg(unix)]
     let child = cmd
         .group()
@@ -2757,21 +2753,58 @@ fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Va
     }
 }
 
+/// Components of `p` before the first `.nib` folder: `X/.nib/agents/a` -> `X`. A project root
+/// is never inside a `.nib` folder; it is the folder that owns the `.nib`.
+fn strip_at_nib(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        if matches!(&c, Component::Normal(s) if *s == ".nib") {
+            break;
+        }
+        out.push(c.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        p.to_path_buf()
+    } else {
+        out
+    }
+}
+
+/// Collapse a path with more than one `.nib` component to the outermost `.nib` folder:
+/// `X/.nib/.nib/agents` -> `X/.nib`, `X/.nib/foo/.nib` -> `X/.nib`. nib must never create a
+/// state folder inside a `.nib` folder. A shadow set used to appear at `X/.nib/.nib` when a
+/// shell started inside `X/.nib/agents/<name>` (the upward walk found `X/.nib/.nib`).
+fn collapse_nested_nib(p: &Path) -> PathBuf {
+    let comps: Vec<Component> = p.components().collect();
+    let nib_idx: Vec<usize> = comps
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Component::Normal(s) if *s == ".nib"))
+        .map(|(i, _)| i)
+        .collect();
+    if nib_idx.len() >= 2 {
+        return comps[..nib_idx[0] + 1].iter().collect();
+    }
+    p.to_path_buf()
+}
+
 fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(r) = get_env("NIB_ROOT").filter(|s| !s.trim().is_empty()) {
-        return PathBuf::from(r);
+        return strip_at_nib(&PathBuf::from(r.trim()));
     }
     if let Some(r) = get_env("AGENTS_ROOT").filter(|s| !s.trim().is_empty()) {
-        return PathBuf::from(r);
+        return strip_at_nib(&PathBuf::from(r.trim()));
     }
     let mut d = cwd;
     loop {
-        if d.join(".nib").is_dir() {
+        // Never treat a `.nib` folder itself as the root (that made `X/.nib` the root when cwd
+        // was under `X/.nib/...`, so state landed in `X/.nib/.nib`).
+        if !matches!(d.file_name(), Some(n) if n == ".nib") && d.join(".nib").is_dir() {
             return d.to_path_buf();
         }
         match d.parent() {
             Some(p) => d = p,
-            None => return cwd.to_path_buf(),
+            None => return strip_at_nib(cwd),
         }
     }
 }
@@ -2788,13 +2821,14 @@ fn find_state_dir_with(
 ) -> PathBuf {
     if let Some(raw) = get_env("NIB_STATE_DIR").filter(|s| !s.trim().is_empty()) {
         let p = PathBuf::from(raw.trim());
-        return if p.is_relative() {
+        let p = if p.is_relative() {
             launch_cwd.join(p)
         } else {
             p
         };
+        return collapse_nested_nib(&p);
     }
-    root.join(".nib")
+    collapse_nested_nib(&root.join(".nib"))
 }
 
 fn find_state_dir(root: &Path, launch_cwd: &Path) -> PathBuf {
@@ -11502,11 +11536,7 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    if state_dir != root.join(".nib") {
-        cmd.env("NIB_STATE_DIR", state_dir);
-    } else {
-        cmd.env_remove("NIB_STATE_DIR");
-    }
+    cmd.env("NIB_STATE_DIR", state_dir);
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -14010,13 +14040,23 @@ fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
             env::set_var("PATH", prepend_path(bin));
         }
     }
-    env::set_var("NIB_ROOT", root);
-    if state_dir != root.join(".nib") {
-        env::set_var("NIB_STATE_DIR", state_dir);
-    }
-    env::set_var("NIB_AGENT", name);
+    apply_agent_env(root, state_dir, name, |k, v| env::set_var(k, v));
     write_nib_agents_md_in(state_dir);
     let _ = env::set_current_dir(root);
+}
+
+/// The env every running agent carries into its shell (and so into every `nib -n` it sends).
+/// `NIB_STATE_DIR` is always set, even when it is the default `root/.nib`, so a child launched
+/// from a directory inside `.nib` keeps the same state dir instead of creating `X/.nib/.nib`.
+fn apply_agent_env(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    mut set: impl FnMut(&str, &std::ffi::OsStr),
+) {
+    set("NIB_ROOT", root.as_os_str());
+    set("NIB_STATE_DIR", state_dir.as_os_str());
+    set("NIB_AGENT", std::ffi::OsStr::new(name));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -15625,11 +15665,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    if state_dir != root.join(".nib") {
-        cmd.env("NIB_STATE_DIR", state_dir);
-    } else {
-        cmd.env_remove("NIB_STATE_DIR");
-    }
+    cmd.env("NIB_STATE_DIR", state_dir);
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -22847,6 +22883,78 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             ag2.msgs.last().unwrap()["content"],
             "python3 -c \"print(1)\""
         );
+    }
+
+    #[test]
+    fn nested_nib_folders_are_never_used_as_root_or_state_dir() {
+        let tmp = TempDir::new("nested-nib");
+        let base = tmp.0.canonicalize().unwrap();
+        let ws = base.join("workspace");
+        let nibdir = ws.join(".nib");
+        let agent_cwd = nibdir.join("agents/worker");
+        let nested = nibdir.join(".nib");
+        fs::create_dir_all(&agent_cwd).unwrap();
+        fs::create_dir_all(&nested).unwrap(); // simulate the shadow set that already exists
+
+        // A shell whose cwd is inside X/.nib/agents/<name> must resolve root=X, state=X/.nib,
+        // never root=X/.nib and state=X/.nib/.nib (the shadow-agent bug).
+        assert_eq!(find_root_with(&agent_cwd, &|_| None), ws);
+        let st = find_state_dir_with(&ws, &agent_cwd, &|_| None);
+        assert_eq!(st, nibdir);
+        assert!(!st.ends_with(".nib/.nib"));
+
+        // Even an explicit NIB_ROOT / NIB_STATE_DIR pointing at a nested .nib collapses outward.
+        assert_eq!(
+            find_root_with(&agent_cwd, &|k| (k == "NIB_ROOT").then(|| nibdir.to_string_lossy().into_owned())),
+            ws
+        );
+        assert_eq!(
+            find_root_with(&base, &|k| (k == "NIB_ROOT").then(|| agent_cwd.to_string_lossy().into_owned())),
+            ws
+        );
+        for bad in [
+            nested.clone(),
+            nested.join("agents/x"),
+            nibdir.join("foo").join(".nib"),
+            nested.join("agents/x/.nib"),
+        ] {
+            let got = find_state_dir_with(&ws, &base, &|k| (k == "NIB_STATE_DIR")
+                .then(|| bad.to_string_lossy().into_owned()));
+            assert_eq!(got, nibdir, "NIB_STATE_DIR={} must collapse to the outer .nib", bad.display());
+        }
+        // A relative NIB_STATE_DIR that lands inside another .nib collapses too.
+        assert_eq!(
+            find_state_dir_with(&ws, &ws, &|k| (k == "NIB_STATE_DIR").then(|| ".nib/.nib".to_string())),
+            nibdir
+        );
+        // Normal external state dirs are untouched.
+        let ext = base.join("ext_state");
+        assert_eq!(
+            find_state_dir_with(&ws, &base, &|k| (k == "NIB_STATE_DIR").then(|| ext.to_string_lossy().into_owned())),
+            ext
+        );
+    }
+
+    #[test]
+    fn agent_env_always_exports_state_dir() {
+        // Build paths with the platform separator so the test is identical on Windows.
+        let base = std::env::temp_dir().join("nib-apply-env");
+        let root = base.join("project");
+        let state = root.join(".nib");
+        let mut got: Vec<(String, String)> = Vec::new();
+        apply_agent_env(&root, &state, "main", |k, v| got.push((k.to_string(), v.to_string_lossy().into_owned())));
+        let map: std::collections::BTreeMap<String, String> = got.into_iter().collect();
+        assert_eq!(Path::new(map["NIB_ROOT"].as_str()), root.as_path());
+        // Default state dir must be exported too, so shells inside .nib inherit it.
+        assert_eq!(Path::new(map["NIB_STATE_DIR"].as_str()), state.as_path());
+        assert_eq!(map.get("NIB_AGENT").map(String::as_str), Some("main"));
+
+        let ext = base.join("nibstate");
+        let mut got: Vec<(String, String)> = Vec::new();
+        apply_agent_env(&root, &ext, "worker", |k, v| got.push((k.to_string(), v.to_string_lossy().into_owned())));
+        let map: std::collections::BTreeMap<String, String> = got.into_iter().collect();
+        assert_eq!(Path::new(map["NIB_STATE_DIR"].as_str()), ext.as_path());
+        assert_eq!(map.get("NIB_AGENT").map(String::as_str), Some("worker"));
     }
 
     #[test]
