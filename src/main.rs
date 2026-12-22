@@ -3505,7 +3505,8 @@ fn builtin_api_pricing(model: &str) -> Option<ModelPricing> {
     } else if slug.starts_with("gemini-4") || slug.starts_with("gemini-3") {
         Some(ModelPricing::flat(1.25, 0.125, 1.25, 1.25, 10.0))
     } else if slug.starts_with("deepseek-v4.1-flash") || slug.starts_with("deepseek-flash") {
-        Some(ModelPricing::flat(0.15, 0.003, 0.15, 0.15, 0.60))
+        // Sail flex price list for DeepSeek-V4.1-Flash (1017 and 1214): $0.05 in, $0 cached, $0.15 out per M.
+        Some(ModelPricing::flat(0.05, 0.0, 0.05, 0.05, 0.15))
     } else if slug.starts_with("deepseek-v4-pro") {
         Some(ModelPricing::flat(0.66, 0.022, 0.66, 0.66, 1.98))
     } else if slug.contains("deepseek") {
@@ -3717,6 +3718,79 @@ fn compute_turn_cost_with_basis(
 ) -> (f64, f64, &'static str) {
     let (cost, api_cost, _, basis) = compute_turn_cost_full(cfg, model, usage, pi, pc, po, None);
     (cost, api_cost, basis)
+}
+
+/// Output price per 1M tokens for `model`, mirroring the pricing compute_turn_cost_full uses.
+fn output_price_per_m(cfg: &Value, model: &str, pi: u64) -> Option<f64> {
+    if let Some(p) = builtin_api_pricing(model) {
+        let out = if p.long_threshold > 0 && pi > p.long_threshold {
+            p.long_output
+        } else {
+            p.output
+        };
+        if out > 0.0 {
+            return Some(out);
+        }
+    }
+    model_price_triple(cfg, model)
+        .map(|(_, _, out)| out)
+        .filter(|v| *v > 0.0)
+}
+
+/// Split a turn's total cost into (input dollars, output dollars).
+/// Output is priced from the model's list rate; input is the remainder of the total.
+fn cost_split_usd(cfg: &Value, model: &str, pi: u64, po: u64, total: f64) -> (f64, f64) {
+    if total <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let out = output_price_per_m(cfg, model, pi)
+        .map(|p| (po as f64) * p / 1e6)
+        .unwrap_or(0.0)
+        .min(total);
+    ((total - out).max(0.0), out)
+}
+
+/// One-line turn cost summary printed at turn/wake end:
+/// `cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)`
+fn format_turn_cost_line(
+    cost: f64,
+    in_usd: f64,
+    out_usd: f64,
+    cached_pct: f64,
+    history_free: bool,
+) -> String {
+    format!(
+        "cost ${cost:.4} ({in_usd:.4} in, {out_usd:.4} out, {cached_pct:.0}% cached, history still free: {})",
+        if history_free { "yes" } else { "no" }
+    )
+}
+
+/// The `last_turn` record written to meta.json (and printed as one line by the harness).
+/// Same numbers as the `assistant` event (in, cached, out, cost_usd) plus the split and the cache verdict.
+fn turn_cost_record(tu: &TurnUsage, cfg: &Value, model: &str) -> Value {
+    let cost = if tu.cost > 0.0 { tu.cost } else { tu.api_cost };
+    let (in_usd, out_usd) = cost_split_usd(cfg, model, tu.pi, tu.po, cost);
+    let cached_pct = if tu.pi > 0 {
+        (tu.pc as f64) * 100.0 / (tu.pi as f64)
+    } else {
+        0.0
+    };
+    // History was still free when the prompt cache supplied part of this call's prompt.
+    let history_free = tu.pc > 0;
+    let line = format_turn_cost_line(cost, in_usd, out_usd, cached_pct, history_free);
+    json!({
+        "line": line,
+        "cost_usd": cost,
+        "in_usd": in_usd,
+        "out_usd": out_usd,
+        "in": tu.pi,
+        "cached": tu.pc,
+        "cache_write": tu.cw,
+        "out": tu.po,
+        "cache_pct": cached_pct,
+        "history_free": history_free,
+        "cost_basis": tu.basis,
+    })
 }
 
 fn sanitize_tool_call_id(raw: &str, idx: usize) -> String {
@@ -6279,6 +6353,8 @@ struct Agent {
     edit_history: Vec<Value>,
     start: Instant,
     deadline_wrap_sent: bool,
+    /// Cost summary of the last model call in this run (meta.json `last_turn`).
+    last_turn: Value,
     bg: u64,
     quiet: bool,
     interactive: bool,
@@ -6929,6 +7005,9 @@ impl Agent {
         if !self.last_error.is_empty() {
             meta["error"] = json!(self.last_error);
         }
+        if !self.last_turn.is_null() {
+            meta["last_turn"] = self.last_turn.clone();
+        }
         write_atomic(&self.dir.join("meta.json"), &meta.to_string());
         if !self.registry.as_os_str().is_empty() {
             let name = self.name.as_str();
@@ -7073,6 +7152,18 @@ impl Agent {
             self.start.elapsed().as_secs(),
             left
         )
+    }
+
+    /// One-line cost summary of the last model call in this run (None before any call).
+    fn turn_cost_line(&self) -> Option<String> {
+        self.last_turn["line"].as_str().map(String::from)
+    }
+
+    /// Print the last turn's cost line to stderr (the harness log) at turn/wake end.
+    fn print_turn_cost(&self) {
+        if let Some(line) = self.turn_cost_line() {
+            eprintln!("nib: {line}");
+        }
     }
 
     /// Read an image through the same shell as bash (it may be a container) and return (mime, base64, note).
@@ -10072,6 +10163,7 @@ impl Agent {
     }
 
     fn run(&mut self) -> i32 {
+        self.last_turn = Value::Null;
         // Every limit counts from the start or the ping that woke this run. The meter keeps the agent's totals.
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
@@ -10135,11 +10227,13 @@ impl Agent {
                 if why == "step_turns" {
                     self.save("stopped", Some(why));
                     eprintln!("nib: paused at {why} {}", self.meter());
+                    self.print_turn_cost();
                     return 0;
                 }
                 self.save("stopped", Some(why));
                 self.auto_rearm_wake(why);
                 eprintln!("nib: stopped at {why} {}", self.meter());
+                self.print_turn_cost();
                 return 2;
             }
             self.turn += 1;
@@ -10255,6 +10349,7 @@ impl Agent {
             }
             let header_allowance = turn_oc_meta.as_ref().and_then(|m| m.allowance_usd);
             let tu = self.record_usage_with_allowance(&cur_model, u, header_allowance);
+            self.last_turn = turn_cost_record(&tu, &self.cfg, &cur_model);
             let billing_source = u["opencode"]["billing_source"].as_str().map(str::to_string);
             let is_go_budget_turn = parse_opencode_go_model(&cur_model).is_some()
                 || billing_source
@@ -10666,6 +10761,7 @@ impl Agent {
                 } else {
                     outln!("{final_content}");
                     eprintln!("nib: done {}", self.meter());
+                    self.print_turn_cost();
                 }
                 self.save("stopped", None);
                 return 0;
@@ -10809,6 +10905,10 @@ impl Agent {
                 if i + 1 == n {
                     out.push('\n');
                     out.push_str(&self.meter());
+                    if let Some(line) = self.turn_cost_line() {
+                        out.push('\n');
+                        out.push_str(&line);
+                    }
                 }
                 results.push((call["id"].clone(), out));
                 if (self.interactive || self.use_global_cancel) && self.cancelled() {
@@ -10860,6 +10960,7 @@ impl Agent {
             }
             if !self.quiet && !self.interactive {
                 eprintln!("{}", self.meter());
+                self.print_turn_cost();
                 if let Some(warn) = self.context_warning_text() {
                     eprintln!("{warn}");
                 }
@@ -12022,6 +12123,7 @@ fn open_agent_with_state(
         edit_history,
         start: Instant::now(),
         deadline_wrap_sent: false,
+        last_turn: Value::Null,
         bg: 0,
         quiet,
         interactive,
@@ -12140,6 +12242,7 @@ fn open_ephemeral_agent_with_state(
         edit_history: vec![],
         start: Instant::now(),
         deadline_wrap_sent: false,
+        last_turn: Value::Null,
         bg: 0,
         quiet,
         interactive: false,
@@ -15534,6 +15637,7 @@ mod tests {
             edit_history: vec![],
             start: Instant::now(),
             deadline_wrap_sent: false,
+            last_turn: Value::Null,
             bg: 0,
             quiet: true,
             interactive: false,
@@ -16348,6 +16452,141 @@ print(json.dumps(out))
             !transcript2.contains("write deliverables"),
             "no wrap-up before 75%: {transcript2}"
         );
+    }
+
+    #[test]
+    fn test_turn_cost_record_split_and_cache_verdict() {
+        let cfg = json!({"model_prices": {"cost-test": {"in": 1.0, "cached": 0.1, "out": 9.0}}});
+        let tu = TurnUsage {
+            pi: 10000,
+            pc: 9200,
+            cw: 0,
+            po: 500,
+            cost: 0.00622,
+            api_cost: 0.00622,
+            opencode_allowance: 0.0,
+            basis: "config",
+        };
+        let rec = turn_cost_record(&tu, &cfg, "cost-test");
+        assert_eq!(
+            rec["line"],
+            "cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)"
+        );
+        assert!((rec["out_usd"].as_f64().unwrap() - 0.0045).abs() < 1e-9);
+        assert!((rec["in_usd"].as_f64().unwrap() - 0.00172).abs() < 1e-9);
+        assert_eq!(rec["history_free"], true);
+        assert_eq!(rec["cache_pct"], 92.0);
+        assert_eq!(rec["in"], 10000);
+        assert_eq!(rec["cached"], 9200);
+        assert_eq!(rec["out"], 500);
+        // Cache miss (first call or expired prefix): history was not free.
+        let miss = TurnUsage {
+            pi: 10000,
+            pc: 0,
+            cw: 10000,
+            po: 500,
+            cost: 0.0145,
+            api_cost: 0.0145,
+            opencode_allowance: 0.0,
+            basis: "config",
+        };
+        let mrec = turn_cost_record(&miss, &cfg, "cost-test");
+        assert_eq!(mrec["history_free"], false);
+        assert_eq!(mrec["cache_pct"], 0.0);
+        assert!(mrec["line"]
+            .as_str()
+            .unwrap()
+            .contains("history still free: no"));
+        // Zero-cost turn keeps zero split.
+        let zero = TurnUsage {
+            pi: 100,
+            pc: 100,
+            cw: 0,
+            po: 0,
+            cost: 0.0,
+            api_cost: 0.0,
+            opencode_allowance: 0.0,
+            basis: "unknown",
+        };
+        let z = turn_cost_record(&zero, &cfg, "cost-test");
+        assert_eq!(z["cost_usd"], 0.0);
+        assert_eq!(z["in_usd"], 0.0);
+        assert_eq!(z["out_usd"], 0.0);
+    }
+
+    #[test]
+    fn test_turn_cost_line_shown_to_agent_and_written_to_meta() {
+        let tmp = TempDir::new("turn-cost-line");
+        let py = test_python();
+        let script = tmp.0.join("adapter.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+req = json.load(sys.stdin)
+msgs = req["messages"]
+ran = any(m.get("role") == "tool" for m in msgs)
+if not ran:
+    out = {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo hi\"}"}}]}}],
+        "usage": {"prompt_tokens": 10000, "completion_tokens": 500, "prompt_tokens_details": {"cached_tokens": 9200}}}
+else:
+    out = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+        "usage": {"prompt_tokens": 11000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 10000}}}
+print(json.dumps(out))
+"#,
+        )
+        .unwrap();
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        cfg["model"] = json!("h1-cost-test");
+        cfg["model_prices"] = json!({"h1-cost-test": {"in": 1.0, "cached": 0.1, "out": 9.0}});
+        cfg["model_cmd"] = json!([py, script.to_string_lossy()]);
+        let mut agent = test_agent(
+            dir.clone(),
+            cfg,
+            vec![json!({"role": "user", "content": "go"})],
+        );
+        assert_eq!(agent.run(), 0);
+        // The agent saw the first turn's line in the last tool result.
+        let transcript = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert!(
+            transcript.contains(
+                "cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)"
+            ),
+            "cost line missing from tool result: {transcript}"
+        );
+        // meta.json carries the last turn's numbers (second call: 11000 in, 10000 cached, 100 out).
+        let meta = read_meta(&dir);
+        let lt = &meta["last_turn"];
+        assert_eq!(lt["in"], 11000);
+        assert_eq!(lt["cached"], 10000);
+        assert_eq!(lt["out"], 100);
+        assert_eq!(lt["history_free"], true);
+        assert!((lt["out_usd"].as_f64().unwrap() - 0.0009).abs() < 1e-9);
+        assert!((lt["in_usd"].as_f64().unwrap() - 0.002).abs() < 1e-9);
+        assert!((lt["cost_usd"].as_f64().unwrap() - 0.0029).abs() < 1e-9);
+        assert!(lt["line"]
+            .as_str()
+            .unwrap()
+            .starts_with("cost $0.0029 (0.0020 in, 0.0009 out, 91% cached, history still free: yes)"));
+        // Same numbers as the assistant events.
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(events.contains("\"kind\":\"assistant\""));
+        let mut last_asst = Value::Null;
+        for l in events.lines() {
+            if let Ok(e) = serde_json::from_str::<Value>(l) {
+                if e["kind"] == "assistant" {
+                    last_asst = e;
+                }
+            }
+        }
+        assert_eq!(last_asst["kind"], "assistant");
+        assert_eq!(last_asst["in"], 11000);
+        assert_eq!(last_asst["cached"], 10000);
+        assert_eq!(last_asst["out"], 100);
+        assert!((last_asst["cost_usd"].as_f64().unwrap() - 0.0029).abs() < 1e-9);
+        assert_eq!(agent.turn_cost_line().unwrap(), lt["line"].as_str().unwrap());
     }
 
     #[test]
@@ -20712,8 +20951,17 @@ for raw in sys.stdin:
         assert_eq!(
             builtin_api_pricing("deepseek/deepseek-v4.1-flash-1017")
                 .map(|p| (p.input, p.cached, p.output)),
-            Some((0.15, 0.003, 0.60))
+            Some((0.05, 0.0, 0.15))
         );
+        // Sail flex price list: 1M in (600k uncached + 400k cached) + 100k out = $0.03 + $0 + $0.015 = $0.045
+        // for both DeepSeek-V4.1-Flash-1017 and -1214.
+        for m in [
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        ] {
+            let c = compute_api_list_cost(m, 1_000_000, 400_000, 100_000).unwrap();
+            assert!((c - 0.045).abs() < 1e-12, "deepseek price for {m}: {c}");
+        }
         assert_eq!(
             builtin_api_pricing("opencode-go/deepseek-v4-pro")
                 .map(|p| (p.input, p.cached, p.output)),

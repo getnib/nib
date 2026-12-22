@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Turn cost line (#132):** after every model call the harness appends one line to the last tool result (what the agent sees) and prints it at turn/wake end (`nib: cost $…` in the run log): `cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)`. Built from the same numbers as the `assistant` event (`in`, `cached`, `out`, `cost_usd`) and written to a new `meta.json` `last_turn` object (`line`, `cost_usd`, `in_usd`, `out_usd`, `in`, `cached`, `cache_write`, `out`, `cache_pct`, `history_free`, `cost_basis`). `history still free: yes` when the prompt cache supplied part of the call's prompt (`cached > 0`), `no` on a first call or cache miss. Input/output dollar split prices output at the model's list output rate (builtin or `model_prices`) and puts the rest of the turn total in input.
+- **DeepSeek-V4.1-Flash pricing fixed:** `deepseek-v4.1-flash-*` (1017 and 1214) now uses Sail's flex price list, $0.05 in / $0 cached / $0.15 out per M (was 0.15 / 0.003 / 0.60). Test asserts the price of a known token event for both names.
+- **Reaper verified for `running` agents on 0.3.13:** the v0.3.10/v0.3.11 reaper runs on every `nib -n NAME` start, every `nib wake`, and on demand via `nib __reap`; a registry `running` entry with a dead pid and no live `__wake-wait` timer is reaped to `stopped`/`reaped` and a short resume wake is armed (#119, #122; unit tests `test_reaper_reaps_dead_running_agent_and_delivers_overdue_wake`, `test_reaper_resumes_dead_running_turn_with_short_wake`, `test_cmd_task_on_start_reaps_stale_agent_and_delivers_message`, `test_cmd_wake_reaps_stale_agent_on_every_wake_and_cmd_reap_cli`).
+
 ## v0.3.13
 
 - **Meter passthrough (#126, #129):** when the session has a meter, `nib` runs `nib-meter` next to `eta`/`scaffold` (`Some("meter") => cmd_external("nib-meter")`), with help lines and unit + integration tests (`meter_passthrough` 3 pass, 149 unit pass).
