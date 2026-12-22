@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.3.12
+
+- **Auto-handoff keeps the first user message (task) verbatim (#127):** when a run with no `goal.md` hits the context window, the first user message is no longer dropped; it is kept (capped at `keep_chars/2`, head-only truncation with a pointer) and the full original task is stashed in `handoff.md`. Tails and budgets are sized so the post-handoff transcript stays within `keep_chars`; integration test covers a 14K task on Windows' 32K command-line limit.
+- **Docs honesty wording (#124):** "pre-registration" / "Pre-Agreed" renamed to the fixed task list in README, index and BENCHMARKS.
+
 ## v0.3.11
 
 - **Reaper resumes dead running turns:** a registry `running` entry with a dead pid and no live `__wake-wait` timer is still reaped to `stopped` / `reason: reaped`, but the reaper now also arms a 60s resume wake (`reason: "reaper: resumed dead running turn"`, `source: reap`) so an agent whose turn died mid-flight continues instead of sitting stopped with no wake. It skips the wake when the caller is starting that agent (`nib -n NAME ...`) or already has a queued `wake.json` (handled by pass 2). `nib __reap --json` adds `resumed`.
