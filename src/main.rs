@@ -266,6 +266,8 @@ const HELP: &str = r#"nib - a minimal agent loop
                                                ETA + predicted cost per work item (delegates to nib-eta on PATH)
   nib scaffold [--org ORG] [--print|--snapshot]
                                                print/snapshot the current scaffold (delegates to nib-scaffold on PATH)
+  nib meter [--json] [--strict]                shared account meter: used / left / reset / pace per account
+                                               (STALE / NOT TRACKED when missing; delegates to nib-meter on PATH)
   nib --acp                                    Agent Client Protocol server (JSON-RPC over stdio)
 
   -n, --name NAME    the agent, kept in .nib/agents/NAME (default: main)
@@ -14705,7 +14707,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     a.run()
 }
 
-/// `nib eta ...` / `nib scaffold ...`: hand off to the nib-eta / nib-scaffold helper on PATH
+/// `nib eta ...` / `nib scaffold ...` / `nib meter ...`: hand off to the nib-eta / nib-scaffold / nib-meter helper on PATH
 /// (ops/nibops/nib-eta.py + nib-scaffold.py shims in nib-orchestration). Exit code is passed through.
 fn cmd_external(bin: &str, args: &[String]) -> i32 {
     match Command::new(bin).args(args).status() {
@@ -15397,6 +15399,7 @@ fn main() {
         Some("wake") => cmd_wake(&root, &args[1..], parent),
         Some("eta") => cmd_external("nib-eta", &args[1..]),
         Some("scaffold") => cmd_external("nib-scaffold", &args[1..]),
+        Some("meter") => cmd_external("nib-meter", &args[1..]),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
         Some("__reap") | Some("reap") => cmd_reap(&root, &args[1..]),
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
@@ -16671,6 +16674,35 @@ print(json.dumps(out))
     #[test]
     fn cmd_external_missing_binary_returns_127() {
         assert_eq!(cmd_external("nib-definitely-not-installed-xyz", &["list".to_string()]), 127);
+    }
+
+    #[test]
+    fn help_lists_meter_passthrough() {
+        assert!(HELP.contains("nib meter [--json] [--strict]"));
+        assert!(HELP.contains("delegates to nib-meter on PATH"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_external_forwards_args_and_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("meter-passthrough");
+        let out = tmp.0.join("args.txt");
+        let helper = tmp.0.join("nib-meter-fake");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 2\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let code = cmd_external(
+            helper.to_str().unwrap(),
+            &["--json".to_string(), "--strict".to_string(), "show".to_string()],
+        );
+        // 2 is nib-meter --strict's STALE / NOT TRACKED exit code; it must pass through unchanged.
+        assert_eq!(code, 2);
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(got, "--json\n--strict\nshow\n");
     }
 
     #[test]
