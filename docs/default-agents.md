@@ -53,15 +53,3 @@ Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` margi
 - **Practical rule for transcript edits & self-wake:** Never mutate static prefix turns unnecessarily — editing turn `k` invalidates only suffix `>= k`. Wakes within TTL (`<5m`) reuse warm cache; longer self-wakes (`15m–2h`) cold-rebuild the prefix once, so compact noisy completed turns *before* a long sleep when context is large.
 
 `.nib/` is a free folder. `nib` owns `agents/` and `agents.jsonl`; add anything else you need.
-
-## Box rule · the owner, December 20, 2026 (3:35 AM PT) — REPLACES "one box per agent"
-
-- Each CEO gets **one box**, shared by the CEO and all its normal subagents (leads, engineers, advisors' callers).
-- Anything **scalable** (swarms, hunter fleets, bench/eval fan-outs, GPU or heavy jobs) goes in its **own box**: one box per swarm, shared by that swarm's workers.
-- **Autoscale**: grow the box as workers are added; spill to another box for that swarm when CPU is >85% sustained or memory >80%. Idle boxes sleep; a finished swarm box sleeps then is archived (never deleted).
-- Never pack a swarm onto a CEO box; never one box per agent.
-
-## Always use history · the owner, December 18, 2026 (10:5x PM PT)
-
-Before validating or picking ideas, search past work: the knowledge graph (`kg/<org>/`), post-mortems, past verdicts and refutations, dashboard iterations and previous reports and payouts. Ask "was this refuted before? fixed upstream? what worked and paid?" Cite the history you checked in every packet and iteration.
-
