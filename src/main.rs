@@ -10783,8 +10783,24 @@ fn agents_dir(root: &Path) -> PathBuf {
     agents_dir_in(&root.join(".nib"))
 }
 
+/// Linux: a zombie (`Z`) or dead (`X`) process still answers `kill(pid, 0)`, so a
+/// box sleep/crash can leave a `running` entry whose pid looks alive. Treat it as dead.
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: i64) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rfind(')')
+        .and_then(|i| stat[i + 1..].split_whitespace().next())
+        .is_some_and(|s| s == "Z" || s == "X")
+}
+
 fn alive(pid: i64) -> bool {
     if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if is_zombie(pid) {
         return false;
     }
     #[cfg(unix)]
@@ -10865,6 +10881,450 @@ fn registry_set(registry: &Path, entry: &Value) {
 /// True while the agent's process is alive.
 fn is_running(registry: &Path, name: &str) -> bool {
     registry_entry(registry, name).is_some_and(|v| v["status"] == "running")
+}
+
+/// Rewrite the lines for `updates` in `.nib/agents.jsonl` under `agents.lock`,
+/// keeping every other line (and any unparseable line) as-is.
+///
+/// Each update is `(name, expected_old, new_entry)`: the line is replaced only if,
+/// under the lock, it still has the expected `status` and `pid` (so a runner that
+/// started or was rewritten in the meantime is never clobbered). Returns the names
+/// that were actually replaced.
+fn registry_apply_updates(registry: &Path, updates: &[(String, Value, Value)]) -> Vec<String> {
+    if updates.is_empty() {
+        return Vec::new();
+    }
+    let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
+    let text = fs::read_to_string(registry).unwrap_or_default();
+    let mut done = vec![false; updates.len()];
+    let mut applied: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some(v) = serde_json::from_str::<Value>(line).ok() else {
+            out.push(line.to_string());
+            continue;
+        };
+        let mut replaced = false;
+        for (i, (name, expect, entry)) in updates.iter().enumerate() {
+            if !done[i]
+                && v["name"].as_str() == Some(name.as_str())
+                && v["status"] == expect["status"]
+                && v["pid"] == expect["pid"]
+            {
+                out.push(entry.to_string());
+                done[i] = true;
+                applied.push(name.clone());
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            out.push(v.to_string());
+        }
+    }
+    if !applied.is_empty() {
+        write_atomic(registry, &format!("{}\n", out.join("\n")));
+    }
+    applied
+}
+
+/// Command lines of every readable process, from `/proc/<pid>/cmdline` (Linux only).
+#[cfg(target_os = "linux")]
+fn proc_cmdlines() -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let fname = e.file_name();
+        let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == process::id() {
+            continue;
+        }
+        let Ok(raw) = fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        out.push(args);
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_cmdlines() -> Vec<Vec<String>> {
+    Vec::new()
+}
+
+/// True when `args` is a `nib __wake-wait ... -n NAME --dir STATE_DIR ...` timer for `name`
+/// on `state_dir`.
+fn cmdline_is_wake_wait_for(args: &[String], state_dir: &Path, name: &str) -> bool {
+    if !args.iter().any(|a| a == "__wake-wait") {
+        return false;
+    }
+    let same_dir = |p: &str| -> bool {
+        let got = fs::canonicalize(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
+        let want = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+        got == want
+    };
+    let mut name_ok = false;
+    let mut dir_ok = false;
+    let mut i = 1;
+    while i + 1 < args.len() {
+        if (args[i] == "-n" || args[i] == "--name") && args[i + 1] == name {
+            name_ok = true;
+        }
+        if (args[i] == "--dir" || args[i] == "--root") && same_dir(&args[i + 1]) {
+            dir_ok = true;
+        }
+        i += 1;
+    }
+    name_ok && dir_ok
+}
+
+fn wake_wait_alive_with(lines: &[Vec<String>], state_dir: &Path, name: &str) -> bool {
+    lines
+        .iter()
+        .any(|a| cmdline_is_wake_wait_for(a, state_dir, name))
+}
+
+/// True when a live `nib __wake-wait` timer process is waiting for `name` on `state_dir`.
+#[cfg(all(test, target_os = "linux"))]
+fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
+    wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
+}
+
+/// Start one wake firing in the background: `nib -n NAME "[self-wake] ..."` with
+/// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
+fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
+    let dir = agents_dir_in(state_dir).join(name);
+    let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
+    let mut cmd = Command::new(&exe);
+    cmd.arg("-n").arg(name);
+    let saved_model = read_meta(&dir)["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let cfg = load_config_in(root, state_dir, &[]);
+    if cfg["model"].as_str().unwrap_or("").is_empty()
+        && parse_model_cmd(&cfg["model_cmd"]).is_none()
+    {
+        if let Some(m) = saved_model.as_deref() {
+            cmd.arg("-m").arg(m);
+        }
+    }
+    cmd.arg(wake_msg)
+        .current_dir(root)
+        .env("NIB_ROOT", root)
+        .env("NIB_WAKE_FIRE", "1")
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::null());
+    if state_dir != root.join(".nib") {
+        cmd.env("NIB_STATE_DIR", state_dir);
+    } else {
+        cmd.env_remove("NIB_STATE_DIR");
+    }
+    let _ = fs::create_dir_all(dir.join("out"));
+    if let Ok(log) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("out").join("nib.log"))
+    {
+        if let Ok(log2) = log.try_clone() {
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    #[cfg(unix)]
+    {
+        cmd.group().spawn().is_ok()
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .spawn()
+            .is_ok()
+    }
+}
+
+/// What one reaper pass changed.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct ReapReport {
+    /// Agents whose stale `running` entry was set to `stopped`/`reaped`.
+    reaped: Vec<String>,
+    /// Agents whose overdue wake was cleared and fired now.
+    delivered: Vec<String>,
+    /// Agents whose future wake got a fresh `__wake-wait` timer.
+    rearmed: Vec<String>,
+}
+
+/// Missed-wake reaper (one pass).
+///
+/// 1. A registry entry with `status == "running"`, a dead pid, and no live
+///    `__wake-wait` process for the agent is stale: its registry line and
+///    `meta.json` become `status: "stopped"` (nib's idle), `reason: "reaped"`,
+///    `pid: null`, a `reaped` event is appended to `events.jsonl`, and
+///    `nib: reaped NAME (...)` is logged.
+/// 2. Any agent whose wake timer is gone is repaired: an overdue `wake.json`
+///    (`wake_at_ms <= now`) is cleared, logged as `wake_fire`, and delivered by
+///    `deliver(name, "[self-wake] reason")`; a future `wake.json` gets a new
+///    timer via `set_wake_state_in`.
+///
+/// `skip_deliver`: this agent's status is still reaped, but its wake is left
+/// alone because the caller (`cmd_task` / `cmd_wake`) is about to handle it.
+fn reap_stale_agents_with(
+    root: &Path,
+    state_dir: &Path,
+    now: u64,
+    skip_deliver: Option<&str>,
+    wake_wait: &dyn Fn(&Path, &str) -> bool,
+    deliver: &mut dyn FnMut(&str, &str),
+) -> ReapReport {
+    let mut report = ReapReport::default();
+    let registry = state_dir.join("agents.jsonl");
+    let Ok(text) = fs::read_to_string(&registry) else {
+        return report;
+    };
+    // Pass 1: reap stale `running` entries. Updates are applied under `agents.lock`
+    // only if the line still shows the same `running` + dead pid (registry_apply_updates).
+    let mut updates: Vec<(String, Value, Value)> = Vec::new();
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let name = entry["name"].as_str().unwrap_or("");
+        if name.is_empty() || validate_agent_name(name).is_err() {
+            continue;
+        }
+        if entry["status"] != "running" {
+            continue;
+        }
+        let pid = entry["pid"].as_i64().unwrap_or(0);
+        if alive(pid) || wake_wait(state_dir, name) {
+            continue;
+        }
+        let mut fixed = entry.clone();
+        fixed["status"] = json!("stopped");
+        fixed["pid"] = Value::Null;
+        fixed["reason"] = json!("reaped");
+        updates.push((name.to_string(), entry.clone(), fixed));
+    }
+    let applied = registry_apply_updates(&registry, &updates);
+    for (name, expect, _) in &updates {
+        if !applied.contains(name) {
+            continue; // line changed under us (runner started / rewritten): leave it
+        }
+        let pid = expect["pid"].as_i64().unwrap_or(0);
+        let dir = agents_dir_in(state_dir).join(name);
+        let mut meta = read_meta(&dir);
+        if meta.is_object()
+            && meta["status"] == "running"
+            && !alive(meta["pid"].as_i64().unwrap_or(0))
+        {
+            meta["status"] = json!("stopped");
+            meta["reason"] = json!("reaped");
+            meta["pid"] = Value::Null;
+            meta["updated_ms"] = json!(now);
+            write_atomic(&dir.join("meta.json"), &meta.to_string());
+        }
+        if let Ok(mut ev) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("events.jsonl"))
+        {
+            let _ = writeln!(
+                ev,
+                "{}",
+                json!({
+                    "t": now,
+                    "kind": "reaped",
+                    "pid": pid,
+                    "reason": "status=running with dead pid and no __wake-wait",
+                })
+            );
+        }
+        eprintln!("nib: reaped {name} (status=running, pid {pid} dead, no __wake-wait)");
+        report.reaped.push(name.to_string());
+    }
+
+    // Pass 2: deliver overdue wakes / re-arm timers whose `__wake-wait` process is gone.
+    if external_wake_scheduler_enabled() {
+        return report;
+    }
+    let Ok(text) = fs::read_to_string(&registry) else {
+        return report;
+    };
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let name = entry["name"].as_str().unwrap_or("");
+        if name.is_empty()
+            || validate_agent_name(name).is_err()
+            || skip_deliver == Some(name)
+        {
+            continue;
+        }
+        let dir = agents_dir_in(state_dir).join(name);
+        let Some(wake) = read_wake_state(&dir) else {
+            continue;
+        };
+        if wake_wait(state_dir, name) {
+            continue;
+        }
+        if wake.wake_at_ms <= now {
+            let msg = match wake.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(r) => format!("[self-wake] {r}"),
+                None => format!("[self-wake] scheduled wake reached ({})", wake.wake_at),
+            };
+            let mut cleared = false;
+            if let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) {
+                if let Some(cur) = read_wake_state(&dir) {
+                    if cur.token == wake.token {
+                        cleared = fs::remove_file(dir.join(WAKE_FILE)).is_ok();
+                    }
+                }
+            }
+            if !cleared {
+                continue;
+            }
+            sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
+            if let Ok(mut ev) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("events.jsonl"))
+            {
+                let _ = writeln!(
+                    ev,
+                    "{}",
+                    json!({
+                        "t": now,
+                        "kind": "wake_fire",
+                        "source": "reap",
+                        "wake_at": wake.wake_at,
+                        "wake_at_ms": wake.wake_at_ms,
+                        "reason": wake.reason,
+                        "token": wake.token,
+                    })
+                );
+            }
+            deliver(name, &msg);
+            report.delivered.push(name.to_string());
+        } else {
+            // Re-check under WAKE_LOCK that the same wake is still there (not cleared,
+            // fired, or re-armed by its owner in the meantime) before re-arming.
+            let unchanged = match Flock::acquire(&dir.join(WAKE_LOCK)) {
+                Ok(_lock) => read_wake_state(&dir).is_some_and(|cur| {
+                    cur.token == wake.token && cur.wake_at_ms == wake.wake_at_ms
+                }),
+                Err(_) => false,
+            };
+            if !unchanged {
+                continue;
+            }
+            match set_wake_state_in(
+                root,
+                state_dir,
+                name,
+                wake.wake_at_ms,
+                wake.reason.as_deref(),
+                true,
+                "reap",
+            ) {
+                Ok(_) => report.rearmed.push(name.to_string()),
+                Err(e) => eprintln!("nib: could not re-arm wake for {name}: {e}"),
+            }
+        }
+    }
+    report
+}
+
+/// Production reaper: `/proc` wake-wait check (computed lazily, once) and detached wake firing.
+fn reap_stale_agents(
+    root: &Path,
+    state_dir: &Path,
+    now: u64,
+    skip_deliver: Option<&str>,
+) -> ReapReport {
+    let cache: std::cell::RefCell<Option<Vec<Vec<String>>>> = std::cell::RefCell::new(None);
+    let wake_wait = |sd: &Path, n: &str| {
+        if cfg!(target_os = "linux") {
+            let mut c = cache.borrow_mut();
+            if c.is_none() {
+                *c = Some(proc_cmdlines());
+            }
+            return wake_wait_alive_with(c.as_deref().unwrap_or(&[]), sd, n);
+        }
+        // No /proc on macOS/Windows: a timer protects the agent while its persisted
+        // `timer_pid` is alive (`__wake-wait` stays alive until it fires or is killed).
+        read_wake_state(&agents_dir_in(sd).join(n))
+            .and_then(|w| w.timer_pid)
+            .is_some_and(|pid| alive(pid as i64))
+    };
+    let mut deliver = |n: &str, m: &str| {
+        if !spawn_wake_fire_detached(root, state_dir, n, m) {
+            eprintln!("nib: reaper could not start wake delivery for {n}");
+            let dir = agents_dir_in(state_dir).join(n);
+            if let Ok(mut ev) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("events.jsonl"))
+            {
+                let _ = writeln!(
+                    ev,
+                    "{}",
+                    json!({"t": now, "kind": "wake_fire_spawn_failed", "source": "reap"}),
+                );
+            }
+        }
+    };
+    reap_stale_agents_with(root, state_dir, now, skip_deliver, &wake_wait, &mut deliver)
+}
+
+/// `nib __reap [--json]`: run the missed-wake reaper once (boot / watchdog / on demand).
+fn cmd_reap(root: &Path, args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        outln!("usage: nib __reap [--json]");
+        outln!();
+        outln!("Reap stale agents: status=running with a dead pid and no __wake-wait timer become");
+        outln!("stopped/reaped, and any overdue wake whose timer died is delivered now.");
+        return 0;
+    }
+    let json_out = args.iter().any(|a| a == "--json");
+    let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = find_state_dir(root, &launch_cwd);
+    let rep = reap_stale_agents(root, &state_dir, now_ms() as u64, None);
+    if json_out {
+        println!(
+            "{}",
+            json!({"reaped": rep.reaped, "delivered": rep.delivered, "rearmed": rep.rearmed})
+        );
+    } else if rep.reaped.is_empty() && rep.delivered.is_empty() && rep.rearmed.is_empty() {
+        outln!("nib: no stale agents");
+    } else {
+        outln!(
+            "nib: reaped {} [{}]; delivered {} [{}]; rearmed {} [{}]",
+            rep.reaped.len(),
+            rep.reaped.join(", "),
+            rep.delivered.len(),
+            rep.delivered.join(", "),
+            rep.rearmed.len(),
+            rep.rearmed.join(", ")
+        );
+    }
+    0
 }
 
 fn expand_skill_dir(root: &Path, home: Option<&Path>, raw: &str) -> Option<PathBuf> {
@@ -14049,6 +14509,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let dir = agents_dir_in(&state_dir).join(&name);
     // Also refuse to wake a local dir copied from another box (meta.json box stamp, #85).
     local_meta_box_guard(&name, &dir);
+    // Missed-wake reaper on start: clear stale `running` entries (dead pid, no __wake-wait)
+    // and deliver overdue wakes for other agents before deciding whether `name` is running.
+    let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
@@ -14366,6 +14829,12 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
         return fail(&msg);
     }
+    // Missed-wake reaper on every wake call: clear stale `running` entries and deliver
+    // overdue wakes for other agents. When this call arms or clears a wake, `name`
+    // itself is handled by the command (skip_deliver); a plain status query heals it too.
+    let is_wake_query = !clear && at_arg.is_none() && in_arg.is_none();
+    let skip_self = if is_wake_query { None } else { Some(name.as_str()) };
+    let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, skip_self);
 
     if !clear && at_arg.is_none() && in_arg.is_none() {
         if reason.is_some() {
@@ -14796,6 +15265,7 @@ fn main() {
         Some("eta") => cmd_external("nib-eta", &args[1..]),
         Some("scaffold") => cmd_external("nib-scaffold", &args[1..]),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
+        Some("__reap") | Some("reap") => cmd_reap(&root, &args[1..]),
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
         Some("-V") | Some("--version") => {
@@ -24916,4 +25386,359 @@ Keep builds green.
         let _ = fs::remove_dir_all(&root);
     }
 
+
+    // ---- missed-wake reaper ----
+
+    /// A registry line + meta.json with a chosen pid/status, and a wake.json when `wake_ms` is set.
+    fn reaper_fixture(
+        tag: &str,
+        name: &str,
+        pid: i64,
+        status: &str,
+        wake_ms: Option<i64>,
+        wake_reason: Option<&str>,
+    ) -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let root = tmp.0.clone();
+        let state_dir = root.join(".nib");
+        let reg = state_dir.join("agents.jsonl");
+        let dir = state_dir.join("agents").join(name);
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        registry_set(
+            &reg,
+            &json!({
+                "name": name, "pid": pid, "parent": Value::Null, "task": "old",
+                "status": status, "reason": Value::Null, "started": 1,
+                "meter": format!(".nib/agents/{name}/meta.json"),
+            }),
+        );
+        write_atomic(
+            &dir.join("meta.json"),
+            &json!({"status": status, "pid": pid, "started": 1, "updated_ms": 1}).to_string(),
+        );
+        if let Some(ms) = wake_ms {
+            let w = WakeState {
+                wake_at: format_iso_utc(ms.max(0) as u64, true),
+                wake_at_ms: ms.max(0) as u64,
+                reason: wake_reason.map(String::from),
+                set_at_ms: 1,
+                token: "tok-old".into(),
+                timer_pid: None,
+            };
+            write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+        }
+        (tmp, root, reg, dir)
+    }
+
+    #[test]
+    fn test_reaper_reaps_dead_running_agent_and_delivers_overdue_wake() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) = reaper_fixture(
+            "reap-dead",
+            "stale",
+            99999991,
+            "running",
+            Some(now as i64 - 60_000),
+            Some("check build"),
+        );
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<(String, String)> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, m: &str| delivered.push((n.to_string(), m.to_string())),
+        );
+        // Stale running entry -> stopped/reaped in registry + meta, with a `reaped` event.
+        assert_eq!(rep.reaped, vec!["stale".to_string()]);
+        let e = registry_entry(&reg, "stale").unwrap();
+        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["reason"], "reaped");
+        assert!(e["pid"].is_null());
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "stopped");
+        assert_eq!(meta["reason"], "reaped");
+        assert!(meta["pid"].is_null());
+        // The overdue wake (no __wake-wait timer) is cleared, logged, and delivered once.
+        assert!(!dir.join(WAKE_FILE).exists());
+        assert_eq!(rep.delivered, vec!["stale".to_string()]);
+        assert_eq!(
+            delivered,
+            vec![("stale".to_string(), "[self-wake] check build".to_string())]
+        );
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        let kinds: Vec<(String, String)> = events
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .map(|v| {
+                (
+                    v["kind"].as_str().unwrap_or("").to_string(),
+                    v["source"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert!(kinds.contains(&("reaped".into(), "".into())), "{kinds:?}");
+        assert!(kinds.contains(&("wake_fire".into(), "reap".into())), "{kinds:?}");
+        // A second pass is a no-op (no duplicate wake).
+        delivered.clear();
+        let again = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, m: &str| delivered.push((n.to_string(), m.to_string())),
+        );
+        assert!(again == ReapReport::default() && delivered.is_empty());
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_leaves_live_runner_and_wake_wait_timer_alone() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, _) = reaper_fixture("reap-live", "live", process::id() as i64, "running", None, None);
+        let state_dir = root.join(".nib");
+        // A dead-pid running entry with a live __wake-wait timer is left for the timer to fire.
+        let dir2 = agents_dir_in(&state_dir).join("timed");
+        fs::create_dir_all(dir2.join("inbox")).unwrap();
+        registry_set(
+            &reg,
+            &json!({
+                "name": "timed", "pid": 99999992, "parent": Value::Null, "task": "old",
+                "status": "running", "reason": Value::Null, "started": 1,
+                "meter": ".nib/agents/timed/meta.json",
+            }),
+        );
+        write_atomic(
+            &dir2.join("meta.json"),
+            &json!({"status": "running", "pid": 99999992, "started": 1}).to_string(),
+        );
+        let w = WakeState {
+            wake_at: format_iso_utc(now - 1000, true),
+            wake_at_ms: now - 1000,
+            reason: Some("later".into()),
+            set_at_ms: 1,
+            token: "tok-live".into(),
+            timer_pid: None,
+        };
+        write_atomic(&dir2.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+        let mut delivered: Vec<String> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, n| n == "timed",
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        assert!(rep == ReapReport::default(), "{rep:?}");
+        assert!(delivered.is_empty());
+        assert_eq!(registry_entry(&reg, "live").unwrap()["status"], "running");
+        // The on-disk line for `timed` is untouched (the reader still shows it errored, not reaped).
+        let raw = fs::read_to_string(&reg).unwrap();
+        let timed_line = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["name"] == "timed")
+            .unwrap();
+        assert_eq!(timed_line["status"], "running");
+        assert_eq!(timed_line["pid"], 99999992);
+        assert!(dir2.join(WAKE_FILE).exists());
+        let ev = fs::read_to_string(dir2.join("events.jsonl")).unwrap_or_default();
+        assert!(!ev.contains("reaped") && !ev.contains("wake_fire"), "{ev}");
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_rearms_future_wake_without_delivering() {
+        let now = now_ms() as u64;
+        let future = now + 600_000;
+        let (tmp, root, reg, dir) = reaper_fixture(
+            "reap-future",
+            "later",
+            99999993,
+            "running",
+            Some(future as i64),
+            Some("follow up"),
+        );
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<String> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        assert_eq!(rep.reaped, vec!["later".to_string()]);
+        assert_eq!(rep.rearmed, vec!["later".to_string()]);
+        assert!(rep.delivered.is_empty() && delivered.is_empty());
+        // Wake survives with a fresh token; its timer is re-armed; registry says stopped+reaped.
+        let w = read_wake_state(&dir).expect("wake.json re-armed");
+        assert_eq!(w.wake_at_ms, future);
+        assert_eq!(w.reason.as_deref(), Some("follow up"));
+        assert_ne!(w.token, "tok-old");
+        let e = registry_entry(&reg, "later").unwrap();
+        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["reason"], "reaped");
+        assert_eq!(e["next_wake_at_ms"], future);
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_registry_apply_updates_skips_line_changed_under_lock() {
+        // A reaper snapshot saw `stale` as running/99999991; meanwhile another `nib -n stale`
+        // started a fresh runner (new pid). The stale update must not clobber that line.
+        let (tmp, _root, reg, _sd) = reaper_fixture("reap-toctou", "other", process::id() as i64, "running", None, None);
+        let stale = json!({"name": "stale", "pid": 99999991, "status": "running", "started": 1});
+        let fresh = json!({"name": "stale", "pid": process::id() as i64, "status": "running", "started": 2});
+        let mut new_entry = stale.clone();
+        new_entry["status"] = json!("stopped");
+        new_entry["pid"] = Value::Null;
+        new_entry["reason"] = json!("reaped");
+        // Snapshot expected pid 99999991, but the file already has the fresh runner.
+        registry_set(&reg, &fresh);
+        let applied = registry_apply_updates(
+            &reg,
+            &[("stale".to_string(), stale.clone(), new_entry.clone())],
+        );
+        assert!(applied.is_empty(), "must not replace a changed line: {applied:?}");
+        assert_eq!(registry_entry(&reg, "stale").unwrap()["status"], "running");
+        assert_eq!(registry_entry(&reg, "stale").unwrap()["pid"], process::id() as i64);
+        // With the expected (status, pid) matching, the update applies.
+        let applied = registry_apply_updates(
+            &reg,
+            &[("stale".to_string(), fresh.clone(), new_entry.clone())],
+        );
+        assert_eq!(applied, vec!["stale".to_string()]);
+        let raw = fs::read_to_string(&reg).unwrap();
+        assert!(raw.contains("\"reason\":\"reaped\""), "{raw}");
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_wake_wait_cmdline_matching() {
+        let lines = vec![
+            vec![
+                "/root/nibceo/bin/nib".to_string(),
+                "__wake-wait".to_string(),
+                "--dir".to_string(),
+                "/tmp/.nib".to_string(),
+                "--root".to_string(),
+                "/tmp".to_string(),
+                "-n".to_string(),
+                "alice".to_string(),
+                "--at-ms".to_string(),
+                "1".to_string(),
+                "--token".to_string(),
+                "t".to_string(),
+            ],
+            vec!["nib".to_string(), "-n".to_string(), "bob".to_string(), "hi".to_string()],
+        ];
+        assert!(wake_wait_alive_with(&lines, Path::new("/tmp/.nib"), "alice"));
+        assert!(!wake_wait_alive_with(&lines, Path::new("/tmp/.nib"), "bob"));
+        assert!(!wake_wait_alive_with(&lines, Path::new("/tmp/.nib"), "carol"));
+        assert!(!wake_wait_alive_with(&lines, Path::new("/other/.nib"), "alice"));
+        assert!(!wake_wait_alive_with(&[], Path::new("/tmp/.nib"), "alice"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wake_wait_alive_reads_proc() {
+        let tmp = TempDir::new("reap-proc");
+        let state_dir = tmp.0.join(".nib");
+        fs::create_dir_all(&state_dir).unwrap();
+        let Ok(mut child) = Command::new("python3")
+            .args([
+                "-c",
+                "import time; time.sleep(30)",
+                "__wake-wait",
+                "--dir",
+            ])
+            .arg(&state_dir)
+            .arg("--root")
+            .arg(&tmp.0)
+            .args(["-n", "probe-timer", "--at-ms", "1", "--token", "t"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return; // no python3 in this test environment
+        };
+        let mut found = false;
+        for _ in 0..50 {
+            if wake_wait_alive(&state_dir, "probe-timer") {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found, "wake_wait_alive should find the python __wake-wait process");
+        assert!(!wake_wait_alive(&state_dir, "someone-else"));
+    }
+
+    #[test]
+    fn test_cmd_task_on_start_reaps_stale_agent_and_delivers_message() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) = reaper_fixture(
+            "reap-start",
+            "stale",
+            99999994,
+            "running",
+            Some(now as i64 - 5000),
+            Some("old wake"),
+        );
+        let (base, _rx, handle) = spawn_mock_http(vec![(
+            200,
+            json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+        )]);
+        fs::write(
+            root.join(".nib/config.json"),
+            json!({"model": "test-model", "api_base": base, "api_format": "openai", "max_turns": 1, "require_wake_decision": false}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_task(&root, &["-n".into(), "stale".into(), "hello again".into()], None),
+            0
+        );
+        handle.join().unwrap();
+        // The ping was delivered (not treated as a running agent).
+        let transcript = fs::read_to_string(dir.join("transcript.jsonl")).unwrap_or_default();
+        assert!(transcript.contains("hello again"), "transcript: {transcript}");
+        // The stale entry was reaped on start: a `reaped` event is logged, status is no longer running.
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(
+            events.lines().any(|l| serde_json::from_str::<Value>(l).is_ok_and(|v| v["kind"] == "reaped" && v["pid"] == 99999994)),
+            "events: {events}"
+        );
+        assert!(!is_running(&reg, "stale"));
+        let _ = (tmp, root);
+    }
+
+    #[test]
+    fn test_cmd_wake_reaps_stale_agent_on_every_wake_and_cmd_reap_cli() {
+        let (tmp, root, reg, dir) = reaper_fixture("reap-wake", "old", 99999995, "running", None, None);
+        let state_dir = root.join(".nib");
+        // `nib wake -n other --in 5m` reaps the stale entry for another agent.
+        fs::create_dir_all(agents_dir_in(&state_dir).join("other")).unwrap();
+        assert_eq!(
+            cmd_wake(&root, &["-n".into(), "other".into(), "--in".into(), "5m".into(), "--reason".into(), "x".into()], None),
+            0
+        );
+        let e = registry_entry(&reg, "old").unwrap();
+        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["reason"], "reaped");
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(events.contains("\"reaped\""), "events: {events}");
+        // `nib __reap --json` also runs cleanly on a registry with nothing stale.
+        assert_eq!(cmd_reap(&root, &["--json".into()]), 0);
+        drop(tmp);
+    }
 }
