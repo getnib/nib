@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v0.3.9
+
+- **Built-in AGENTS.md is generic again:** removed the internal org rule sections from `docs/default-agents.md` (the embedded `NIB_AGENTS_MD` prompt). It now contains only the public docs (Primitives, Concepts, API Costs & Prompt Caching), guarded by `test_nib_agents_md_public_safe`.
+
 ## v0.3.8
 
 - **H1: soft `deadline_s`:** config `deadline_s` (also `NIB_DEADLINE_S`; `0` = off default) counts down from process start. The meter line appends `| <N>s left`; `bash` clamps `timeout_s` to the time left minus a reserve (20s after the nudge, else `max(20s, 10% of deadline)`), with a 10s floor, and says the run deadline limited it; at 75% of the deadline one user wrap-up message is delivered: `<N> s left: write deliverables to the required paths now, then verify` (logged as `deadline_wrap_up`). Runner side (nib-orchestration) passes `deadline_s=wall-45` and `max_minutes=0`; `NIB_AUTO_REARM=0` stays the default.
