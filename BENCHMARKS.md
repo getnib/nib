@@ -15,9 +15,9 @@
 Before trusting any challenger benchmark score, we run evaluation in two strict stages:
 
 1. **Stage 1 — Cheat Bench (Adversarial Integrity Suite First):** Generate synthetic cheating trajectories (verifier/reward-file tampering, oracle solution leaks, prompt/log escape attempts, and unlogged `transcript.jsonl` / `meta.json` forgery) alongside clean control trajectories, and verify our trajectory auditor achieves **100% detection** on synthetic cheats and **0% false positives** on clean controls.
-2. **Stage 2 — Pre-Agreed Honest Evaluations:** Run the locked Harbor benchmark cohort with the Stage 1 trajectory auditor active on every completed job, and require incumbent arms to land within ~5 points of published Harbor Hub baselines before challenger numbers are reported.
+2. **Stage 2 — Fixed-List Honest Evaluations:** Run the locked Harbor benchmark cohort with the Stage 1 trajectory auditor active on every completed job, and require incumbent arms to land within ~5 points of published Harbor Hub baselines before challenger numbers are reported.
 
-## Pre-Agreed Benchmarks
+## Fixed-List Benchmarks
 
 **SWE-bench Verified is excluded as saturated.** Our Harbor benchmarks focus strictly on unsaturated frontier tasks across the three official subscription harnesses:
 
