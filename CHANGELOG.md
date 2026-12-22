@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **A crashed agent is never left `running`; a message or due wake restarts it (P0, 2026-12-22):** `kill(pid, 0)`/`/proc` liveness now decides status. A `.nib/agents.jsonl` line (and `meta.json`) with `status: running` whose pid is not alive becomes `status: crashed` (distinct from `running`, `stopped`, `errored`) on every status read — persisted to disk plus one `crashed` event — and the reaper treats a dead pid as crashed even while a `__wake-wait` timer is alive. `nib -n NAME "msg"` for a dead-pid agent starts it instead of queueing into the void; a due/overdue wake fires through the launcher recorded when the agent last ran (`NIB_WAKE_BIN`/`root`/`state_dir` saved in the registry line), so a `model_cmd` agent such as `nib-opus-advisor` restarts via its own wrapper, never plain `nib`. `nib __reap --json` now also reports `crashed`. Tests: `test_crashed_status_on_read_and_page_data_is_distinct`, `test_dead_pid_message_starts_agent`, `test_dead_pid_armed_wake_restarts_via_recorded_launcher`.
+
 ## v0.3.18 (2026-12-22)
 
 - **Never create state inside a `.nib` folder; always export `NIB_STATE_DIR` (2026-12-22, shadow-agent incident):** `nib` no longer resolves a project root or state dir inside another `.nib` (`X/.nib/.nib` collapses to `X/.nib`; a cwd or `NIB_ROOT`/`AGENTS_ROOT` under `X/.nib/...` resolves root `X`). Every agent shell and child command now receives `NIB_STATE_DIR` set to the resolved state dir (even the default), so `nib -n` sent from an agent's shell inherits it instead of creating a hidden second set. Tests: `nested_nib_folders_are_never_used_as_root_or_state_dir`, `agent_env_always_exports_state_dir`.

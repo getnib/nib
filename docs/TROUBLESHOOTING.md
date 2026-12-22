@@ -82,7 +82,7 @@ Fixes:
 
 ## The registry says `running` but nothing is happening
 
-A `running` entry whose pid is dead is a crashed agent. Treat it as `errored`, check `.nib/agents/<name>/meta.json` and `events.jsonl`, fix the cause, and ping the agent to resume from its transcript. Stop a live agent with `kill <pid>` from `.nib/agents.jsonl`.
+A `running` entry whose pid is dead is a **crashed** agent (`status: crashed`, `reason: died` — distinct from `stopped` and `errored`). The next read repairs the registry line and `meta.json` to `crashed`; check `.nib/agents/<name>/meta.json` and `events.jsonl`, fix the cause, and ping the agent — a message or due wake restarts it (through its recorded launcher wrapper when it has one). Stop a live agent with `kill <pid>` from `.nib/agents.jsonl`.
 
 ## Skills are not in the system message
 

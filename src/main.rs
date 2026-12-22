@@ -7308,7 +7308,10 @@ impl Agent {
                     "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
                     "ctx_pct": self.ctx_pct(), "context_warning": self.context_warning_active(),
                     "queue_wait_s": self.last_queue_wait_s, "queued_s": (self.run_queued_ms + 500) / 1000,
-                    "box": reg_box
+                    "box": reg_box,
+                    "launcher": env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned()),
+                    "root": self.root.to_string_lossy(),
+                    "state_dir": self.state_dir.to_string_lossy()
                 }),
             );
         }
@@ -11330,16 +11333,94 @@ fn read_meta(dir: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The reader's rule for one registry line: `running` with a dead pid is `errored`.
+/// The reader's rule for one registry line: `running` with a dead pid is `crashed`
+/// (distinct from `running`, `stopped`, and `errored`: the process died, the agent did not error).
+pub(crate) const CRASHED_STATUS: &str = "crashed";
+const CRASHED_REASON: &str = "died";
+
 fn registry_fix(entry: &mut Value) {
-    if entry["status"] == "running" && !alive(entry["pid"].as_i64().unwrap_or(0)) {
-        entry["status"] = json!("errored");
-        entry["reason"] = json!("died");
+    let pid = entry["pid"].as_i64().unwrap_or(0);
+    if entry["status"] == "running" && !alive(pid) {
+        entry["status"] = json!(CRASHED_STATUS);
+        entry["reason"] = json!(CRASHED_REASON);
     }
+}
+
+/// Rewrite any `running` registry line whose pid is dead to `crashed`, and repair its
+/// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
+/// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
+fn registry_repair(registry: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(registry) else {
+        return false;
+    };
+    let has_dead = text.lines().any(|l| {
+        serde_json::from_str::<Value>(l).ok().is_some_and(|v| {
+            v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0))
+        })
+    });
+    if !has_dead {
+        return false;
+    }
+    let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
+    let Ok(text) = fs::read_to_string(registry) else {
+        return false;
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut crashed: Vec<(String, i64)> = Vec::new();
+    let mut changed = false;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut v) => {
+                if v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0)) {
+                    let pid = v["pid"].as_i64().unwrap_or(0);
+                    let name = v["name"].as_str().unwrap_or("").to_string();
+                    registry_fix(&mut v);
+                    if !name.is_empty() {
+                        crashed.push((name, pid));
+                    }
+                    changed = true;
+                }
+                out.push(v.to_string());
+            }
+            Err(_) => out.push(line.to_string()),
+        }
+    }
+    if !changed {
+        return false;
+    }
+    write_atomic(registry, &format!("{}
+", out.join("\n")));
+    let now = now_ms() as u64;
+    for (name, pid) in crashed {
+        let dir = agents_dir_in(registry.parent().unwrap_or(Path::new("."))).join(&name);
+        let mut meta = read_meta(&dir);
+        if meta.is_object()
+            && meta["status"] == "running"
+            && !alive(meta["pid"].as_i64().unwrap_or(0))
+        {
+            meta["status"] = json!(CRASHED_STATUS);
+            meta["reason"] = json!(CRASHED_REASON);
+            meta["updated_ms"] = json!(now);
+            write_atomic(&dir.join("meta.json"), &meta.to_string());
+        }
+        if let Ok(mut ev) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("events.jsonl"))
+        {
+            let _ = writeln!(
+                ev,
+                "{}",
+                json!({"t": now, "kind": "crashed", "pid": pid, "source": "repair", "reason": "process is not alive"})
+            );
+        }
+    }
+    true
 }
 
 /// The registry line for `name`, or none when the agent is not registered.
 fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
+    registry_repair(registry);
     let text = fs::read_to_string(registry).ok()?;
     text.lines().find_map(|l| {
         let mut v = serde_json::from_str::<Value>(l).ok()?;
@@ -11514,7 +11595,32 @@ fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
 /// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
 fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
     let dir = agents_dir_in(state_dir).join(name);
-    let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
+    // Prefer the launcher recorded when this agent last ran (e.g. nib-opus-advisor's
+    // nib-wake-opus wrapper) so a crashed model_cmd agent restarts via its own wrapper,
+    // never as a plain DeepSeek `nib`.
+    let ent = registry_entry(&state_dir.join("agents.jsonl"), name);
+    let recorded = ent
+        .as_ref()
+        .and_then(|e| e["launcher"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let rec_root = ent
+        .as_ref()
+        .filter(|_| recorded.is_some())
+        .and_then(|e| e["root"].as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let rec_state = ent
+        .as_ref()
+        .filter(|_| recorded.is_some())
+        .and_then(|e| e["state_dir"].as_str())
+        .map(PathBuf::from);
+    let exe = recorded
+        .clone()
+        .or_else(resolve_wake_timer_exe)
+        .unwrap_or_else(|| PathBuf::from("nib"));
     let mut cmd = Command::new(&exe);
     cmd.arg("-n").arg(name);
     let saved_model = read_meta(&dir)["model"]
@@ -11531,12 +11637,12 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
         }
     }
     cmd.arg(wake_msg)
-        .current_dir(root)
-        .env("NIB_ROOT", root)
+        .current_dir(rec_root.as_deref().unwrap_or(root))
+        .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    cmd.env("NIB_STATE_DIR", state_dir);
+    cmd.env("NIB_STATE_DIR", rec_state.as_deref().unwrap_or(state_dir));
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -11583,11 +11689,11 @@ struct ReapReport {
 
 /// Missed-wake reaper (one pass).
 ///
-/// 1. A registry entry with `status == "running"`, a dead pid, and no live
-///    `__wake-wait` process for the agent is stale: its registry line and
-///    `meta.json` become `status: "stopped"` (nib's idle), `reason: "reaped"`,
-///    `pid: null`, a `reaped` event is appended to `events.jsonl`, and
-///    `nib: reaped NAME (...)` is logged. A turn that died mid-flight must not
+/// 1. A registry entry with `status == "running"` and a dead pid is crashed: its
+///    registry line and `meta.json` become `status: "crashed"` (distinct from
+///    `running`, `stopped`, `errored`), `reason: "reaped"`, `pid: null`, a
+///    `reaped` event is appended to `events.jsonl`, and `nib: reaped NAME (...)`
+///    is logged (a live `__wake-wait` timer does not keep a dead pid "running"). A turn that died mid-flight must not
 ///    leave the agent idle forever, so unless the caller is about to start it
 ///    (`skip_deliver`) or it already has a queued wake (pass 2 delivers or
 ///    re-arms that), a short resume wake (`REAP_RESUME_DELAY_MS`) with reason
@@ -11627,11 +11733,11 @@ fn reap_stale_agents_with(
             continue;
         }
         let pid = entry["pid"].as_i64().unwrap_or(0);
-        if alive(pid) || wake_wait(state_dir, name) {
+        if alive(pid) {
             continue;
         }
         let mut fixed = entry.clone();
-        fixed["status"] = json!("stopped");
+        fixed["status"] = json!(CRASHED_STATUS);
         fixed["pid"] = Value::Null;
         fixed["reason"] = json!("reaped");
         updates.push((name.to_string(), entry.clone(), fixed));
@@ -11648,7 +11754,7 @@ fn reap_stale_agents_with(
             && meta["status"] == "running"
             && !alive(meta["pid"].as_i64().unwrap_or(0))
         {
-            meta["status"] = json!("stopped");
+            meta["status"] = json!(CRASHED_STATUS);
             meta["reason"] = json!("reaped");
             meta["pid"] = Value::Null;
             meta["updated_ms"] = json!(now);
@@ -11833,8 +11939,8 @@ fn cmd_reap(root: &Path, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         outln!("usage: nib __reap [--json]");
         outln!();
-        outln!("Reap stale agents: status=running with a dead pid and no __wake-wait timer become");
-        outln!("stopped/reaped and get a 60s resume wake (unless the caller starts them or they");
+        outln!("Reap stale agents: status=running with a dead pid become crashed/reaped");
+        outln!("and get a 60s resume wake (unless the caller starts them or they");
         outln!("already have a wake); any overdue wake whose timer died is delivered now.");
         return 0;
     }
@@ -11845,7 +11951,7 @@ fn cmd_reap(root: &Path, args: &[String]) -> i32 {
     if json_out {
         println!(
             "{}",
-            json!({"reaped": rep.reaped, "resumed": rep.resumed, "delivered": rep.delivered, "rearmed": rep.rearmed})
+            json!({"reaped": rep.reaped, "crashed": rep.reaped, "resumed": rep.resumed, "delivered": rep.delivered, "rearmed": rep.rearmed})
         );
     } else if rep.reaped.is_empty()
         && rep.resumed.is_empty()
@@ -15160,6 +15266,52 @@ fn local_meta_box_guard(name: &str, dir: &Path) {
     }
 }
 
+/// Spawn a detached restart of a dead agent through its recorded launcher wrapper
+/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path.
+/// Same env/root/state the wrapper expects. Returns false when the spawn failed.
+fn spawn_launcher_restart(
+    launcher: &Path,
+    root: &Path,
+    state_dir: &Path,
+    dir: &Path,
+    name: &str,
+    task_text: &str,
+) -> bool {
+    let _ = fs::create_dir_all(dir.join("out"));
+    let msg_file = dir.join("out").join(format!("restart-{}.txt", now_ms()));
+    write_atomic(&msg_file, task_text);
+    let mut cmd = Command::new(launcher);
+    cmd.arg("-n")
+        .arg(name)
+        .arg(format!("@{}", msg_file.display()))
+        .current_dir(root)
+        .env("NIB_ROOT", root)
+        .env("NIB_STATE_DIR", state_dir)
+        .env("NIB_RESTARTED", "1")
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::null());
+    let log_path = dir.join("out").join("nib.log");
+    if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        if let Ok(log2) = log.try_clone() {
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    #[cfg(unix)]
+    {
+        cmd.group().spawn().is_ok()
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .spawn()
+            .is_ok()
+    }
+}
+
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = find_state_dir(root, &launch_cwd);
@@ -15189,9 +15341,54 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if let Some(owner) = foreign {
         return deliver_to_owner_box(&state_dir, &name, &owner, &task_text, parent.as_deref(), &this_box);
     }
-    // Missed-wake reaper on start: clear stale `running` entries (dead pid, no __wake-wait)
-    // and deliver overdue wakes for other agents before deciding whether `name` is running.
+    // Missed-wake reaper on start: mark dead-pid `running` entries `crashed` and deliver
+    // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
+    // A message for a dead process restarts it. If it ran under its own launcher wrapper
+    // (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent), spawn through that wrapper
+    // rather than starting it here as a plain nib. Inside the wrapper the env matches, so
+    // the restarted process runs in-process and cannot loop.
+    {
+        let reg_path = state_dir.join("agents.jsonl");
+        let entry = registry_entry(&reg_path, &name);
+        let cur_wake_bin = env::var_os("NIB_WAKE_BIN")
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string_lossy().into_owned());
+        let recorded = entry
+            .as_ref()
+            .and_then(|e| e["launcher"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if !is_running(&reg_path, &name) {
+            if let Some(launcher) = recorded {
+                if cur_wake_bin.as_deref() != Some(launcher.as_str())
+                    && Path::new(&launcher).is_file()
+                {
+                    let rec_root = entry
+                        .as_ref()
+                        .and_then(|e| e["root"].as_str())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir());
+                    let rec_state = entry
+                        .as_ref()
+                        .and_then(|e| e["state_dir"].as_str())
+                        .map(PathBuf::from);
+                    if spawn_launcher_restart(
+                        Path::new(&launcher),
+                        rec_root.as_deref().unwrap_or(root),
+                        rec_state.as_deref().unwrap_or(&state_dir),
+                        &dir,
+                        &name,
+                        &task_text,
+                    ) {
+                        eprintln!("nib: restarted {name} via {launcher}");
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
@@ -20052,7 +20249,7 @@ print(json.dumps({{"result": "429 recovered ok", "usage": {{"input_tokens": 10, 
             &json!({"name": "ghost", "pid": 99999999, "parent": null, "task": "old", "status": "running", "reason": null, "started": 1, "meter": ".nib/agents/ghost/meta.json"}),
         );
         let ghost = registry_entry(&reg, "ghost").unwrap();
-        assert_eq!(ghost["status"], "errored");
+        assert_eq!(ghost["status"], "crashed");
         assert_eq!(ghost["reason"], "died");
         assert!(!is_running(&reg, "ghost"));
 
@@ -26569,11 +26766,11 @@ Keep builds green.
         // Stale running entry -> stopped/reaped in registry + meta, with a `reaped` event.
         assert_eq!(rep.reaped, vec!["stale".to_string()]);
         let e = registry_entry(&reg, "stale").unwrap();
-        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["status"], "crashed");
         assert_eq!(e["reason"], "reaped");
         assert!(e["pid"].is_null());
         let meta = read_meta(&dir);
-        assert_eq!(meta["status"], "stopped");
+        assert_eq!(meta["status"], "crashed");
         assert_eq!(meta["reason"], "reaped");
         assert!(meta["pid"].is_null());
         // The overdue wake (no __wake-wait timer) is cleared, logged, and delivered once.
@@ -26726,7 +26923,7 @@ Keep builds green.
         let now = now_ms() as u64;
         let (tmp, root, reg, _) = reaper_fixture("reap-live", "live", process::id() as i64, "running", None, None);
         let state_dir = root.join(".nib");
-        // A dead-pid running entry with a live __wake-wait timer is left for the timer to fire.
+        // A dead-pid running entry is crashed even while a __wake-wait timer is alive (a dead pid is never running).
         let dir2 = agents_dir_in(&state_dir).join("timed");
         fs::create_dir_all(dir2.join("inbox")).unwrap();
         registry_set(
@@ -26759,21 +26956,22 @@ Keep builds green.
             &|_, n| n == "timed",
             &mut |n: &str, _| delivered.push(n.to_string()),
         );
-        assert!(rep == ReapReport::default(), "{rep:?}");
+        // `timed` is marked crashed; its wake stays armed for the live timer to fire, so the
+        // reaper does not deliver it a second time.
+        assert_eq!(rep.reaped, vec!["timed".to_string()]);
         assert!(delivered.is_empty());
         assert_eq!(registry_entry(&reg, "live").unwrap()["status"], "running");
-        // The on-disk line for `timed` is untouched (the reader still shows it errored, not reaped).
         let raw = fs::read_to_string(&reg).unwrap();
         let timed_line = raw
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v["name"] == "timed")
             .unwrap();
-        assert_eq!(timed_line["status"], "running");
-        assert_eq!(timed_line["pid"], 99999992);
+        assert_eq!(timed_line["status"], "crashed");
+        assert!(timed_line["pid"].is_null());
         assert!(dir2.join(WAKE_FILE).exists());
         let ev = fs::read_to_string(dir2.join("events.jsonl")).unwrap_or_default();
-        assert!(!ev.contains("reaped") && !ev.contains("wake_fire"), "{ev}");
+        assert!(ev.contains("reaped") && !ev.contains("wake_fire"), "{ev}");
         drop(tmp);
     }
 
@@ -26808,7 +27006,7 @@ Keep builds green.
         assert_eq!(w.reason.as_deref(), Some("follow up"));
         assert_ne!(w.token, "tok-old");
         let e = registry_entry(&reg, "later").unwrap();
-        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["status"], "crashed");
         assert_eq!(e["reason"], "reaped");
         assert_eq!(e["next_wake_at_ms"], future);
         drop(tmp);
@@ -26958,7 +27156,7 @@ Keep builds green.
             0
         );
         let e = registry_entry(&reg, "old").unwrap();
-        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["status"], "crashed");
         assert_eq!(e["reason"], "reaped");
         let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(events.contains("\"reaped\""), "events: {events}");
@@ -26992,13 +27190,13 @@ Keep builds green.
         assert_eq!(w.wake_at_ms, resume_at);
         assert_eq!(w.reason.as_deref(), Some("reaper: resumed dead running turn"));
         let e = registry_entry(&reg, "midturn").unwrap();
-        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["status"], "crashed");
         assert_eq!(e["reason"], "reaped");
         assert!(e["pid"].is_null());
         assert_eq!(e["next_wake_at_ms"], resume_at);
         assert_eq!(e["next_wake_reason"], "reaper: resumed dead running turn");
         let meta = read_meta(&dir);
-        assert_eq!(meta["status"], "stopped");
+        assert_eq!(meta["status"], "crashed");
         assert_eq!(meta["next_wake_at_ms"], resume_at);
         assert_eq!(meta["next_wake_reason"], "reaper: resumed dead running turn");
         let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
@@ -27050,7 +27248,7 @@ Keep builds green.
         assert!(rep.resumed.is_empty(), "{rep:?}");
         assert!(!dir.join(WAKE_FILE).exists());
         let e = registry_entry(&reg, "boot").unwrap();
-        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["status"], "crashed");
         assert!(e["next_wake_at_ms"].is_null());
         assert!(delivered.is_empty(), "{delivered:?}");
         drop(tmp);
@@ -27083,6 +27281,152 @@ Keep builds green.
         assert_eq!(w.wake_at_ms, future);
         assert_eq!(w.reason.as_deref(), Some("follow up"));
         drop(tmp);
+    }
+
+    #[test]
+    fn test_crashed_status_on_read_and_page_data_is_distinct() {
+        let (_tmp, _root, reg, dir) = reaper_fixture(
+            "crashed-read",
+            "crashed-a",
+            99999981,
+            "running",
+            None,
+            None,
+        );
+        write_atomic(
+            &dir.join("meta.json"),
+            &json!({"status": "running", "pid": 99999981, "started": 1}).to_string(),
+        );
+        // Reading the registry repairs the dead-pid line to `crashed` (persisted on disk).
+        let e = registry_entry(&reg, "crashed-a").unwrap();
+        assert_eq!(e["status"], "crashed");
+        assert_eq!(e["reason"], "died");
+        assert!(!is_running(&reg, "crashed-a"));
+        assert_ne!(e["status"], "running");
+        assert_ne!(e["status"], "stopped");
+        assert_ne!(e["status"], "errored");
+        let raw = fs::read_to_string(&reg).unwrap();
+        let line = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["name"] == "crashed-a")
+            .unwrap();
+        assert_eq!(line["status"], "crashed", "page reads agents.jsonl: {raw}");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "crashed", "page reads meta.json: {meta}");
+        assert_eq!(meta["reason"], "died");
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(ev.contains("\"kind\":\"crashed\""), "events: {ev}");
+        // A cleanly stopped line stays stopped, not crashed.
+        registry_set(
+            &reg,
+            &json!({"name": "resting", "pid": 99999982, "status": "stopped", "reason": null}),
+        );
+        assert_eq!(registry_entry(&reg, "resting").unwrap()["status"], "stopped");
+    }
+
+    #[test]
+    fn test_dead_pid_message_starts_agent() {
+        let (_tmp, root, reg, dir) = reaper_fixture(
+            "dead-msg",
+            "dead-msg",
+            99999983,
+            "running",
+            None,
+            None,
+        );
+        let (base, _rx, handle) = spawn_mock_http(vec![(
+            200,
+            json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "awake"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+        )]);
+        fs::write(
+            root.join(".nib/config.json"),
+            json!({"model": "test-model", "api_base": base, "api_format": "openai", "max_turns": 1, "require_wake_decision": false}).to_string(),
+        )
+        .unwrap();
+        // The reader sees a crashed agent (dead pid), not a running one.
+        let before = registry_entry(&reg, "dead-msg").unwrap();
+        assert_eq!(before["status"], "crashed");
+        // Sending a message starts it instead of queueing into the void.
+        assert_eq!(
+            cmd_task(&root, &["-n".into(), "dead-msg".into(), "ping dead".into()], None),
+            0
+        );
+        handle.join().unwrap();
+        let transcript = fs::read_to_string(dir.join("transcript.jsonl")).unwrap_or_default();
+        assert!(transcript.contains("ping dead"), "transcript: {transcript}");
+        let after = registry_entry(&reg, "dead-msg").unwrap();
+        assert_ne!(after["status"], "running");
+        assert_ne!(after["status"], "crashed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dead_pid_armed_wake_restarts_via_recorded_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let now = now_ms() as u64;
+        let (_tmp, root, reg, _dir) = reaper_fixture(
+            "wake-restart",
+            "woken",
+            99999984,
+            "running",
+            Some(now as i64 - 1000),
+            Some("do thing"),
+        );
+        let state_dir = root.join(".nib");
+        let args_file = root.join("launcher-args.txt");
+        let launcher = root.join("fake-launcher.sh");
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", args_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        // Stamp the dead running line with the launcher it ran under, like Agent::save does.
+        let raw = fs::read_to_string(&reg).unwrap();
+        let mut out = String::new();
+        for l in raw.lines() {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            if v["name"] == "woken" {
+                v["launcher"] = json!(launcher.to_string_lossy());
+                v["root"] = json!(root.to_string_lossy());
+                v["state_dir"] = json!(state_dir.to_string_lossy());
+            }
+            out.push_str(&v.to_string());
+            out.push('\n');
+        }
+        fs::write(&reg, out).unwrap();
+        // Reaper marks the dead-pid agent crashed and delivers its overdue wake; the wake
+        // fires through the recorded launcher wrapper, not plain nib.
+        let mut delivered: Vec<String> = Vec::new();
+        let mut try_spawn = true;
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, m: &str| {
+                delivered.push(n.to_string());
+                if try_spawn {
+                    try_spawn = false;
+                    spawn_wake_fire_detached(&root, &state_dir, n, m);
+                }
+            },
+        );
+        assert_eq!(rep.reaped, vec!["woken".to_string()]);
+        assert_eq!(rep.delivered, vec!["woken".to_string()]);
+        assert_eq!(delivered, vec!["woken".to_string()]);
+        assert_eq!(registry_entry(&reg, "woken").unwrap()["status"], "crashed");
+        let mut fired = String::new();
+        for _ in 0..100 {
+            fired = fs::read_to_string(&args_file).unwrap_or_default();
+            if fired.contains("[self-wake] do thing") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fired.trim(), "-n woken [self-wake] do thing", "launcher args: {fired:?}");
     }
 
     #[test]
