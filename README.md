@@ -254,7 +254,7 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 | **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
 | **Cost meter & cache savings** | Opaque totals or cache savings assumed | Per-step `tok_in` / `tok_cached` / `tok_out` / `cost_usd` recomputed from live `/v1/models` prices; `examples/usage-meter/verify.py` rechecks any `meta.json` (diff `$0.0`); receipts in [docs/usage-meter.md](docs/usage-meter.md) |
 | **Transcript edit history** | Auto-compaction usually mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
-| **Benchmarks** | Unaudited summaries | Pre-agreed paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
+| **Benchmarks** | Unaudited summaries | Fixed-task-list paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 
