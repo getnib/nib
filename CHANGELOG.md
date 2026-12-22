@@ -2,8 +2,10 @@
 
 ## [Unreleased]
 
+## v0.3.18 (2026-12-22)
+
 - **Never create state inside a `.nib` folder; always export `NIB_STATE_DIR` (2026-12-22, shadow-agent incident):** `nib` no longer resolves a project root or state dir inside another `.nib` (`X/.nib/.nib` collapses to `X/.nib`; a cwd or `NIB_ROOT`/`AGENTS_ROOT` under `X/.nib/...` resolves root `X`). Every agent shell and child command now receives `NIB_STATE_DIR` set to the resolved state dir (even the default), so `nib -n` sent from an agent's shell inherits it instead of creating a hidden second set. Tests: `nested_nib_folders_are_never_used_as_root_or_state_dir`, `agent_env_always_exports_state_dir`.
-- **Per-step task heartbeat is now one local file write, not a `nib-task` subprocess (2026-12-22):** after every agent turn `nib` writes `.nib/agents/<name>/heartbeat` (one line of JSON: `agent`, `turn`, `ts_ms`, `task_id`, `text`) and nothing else — no `nib-task heartbeat --from-harness` child process and no HTTP request to the hub, which the per-step helper had been loading on every turn. `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0` still disables it; `task_heartbeat_bin` is ignored. Tests: `task_heartbeat_turn_writes_local_file_without_running_helper`, `task_heartbeat_turn_with_missing_dir_is_a_noop`, `task_heartbeat_turn_can_be_disabled`.
+- Tests: `nested_nib_folders_are_never_used_as_root_or_state_dir`, `agent_env_always_exports_state_dir` (ubuntu-latest + windows-latest CI pass on PR #142; 162 unit tests pass).
 
 ## v0.3.17 (2026-12-22)
 

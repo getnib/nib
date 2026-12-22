@@ -1,0 +1,4 @@
+bc6beab6731e1b63ccafcfe52c4bc10782e1d7f9961db1a345c93dbb95ba93b9  nib-v0.3.17-aarch64-unknown-linux-gnu.tar.gz
+930f72ca2b639a12c73562ae3ada5e10e3c8c9b69cc7d22d2936646fb47f6d27  nib-v0.3.17-x86_64-unknown-linux-gnu.tar.gz
+0ad7c0049ea95bf6c2a94b2bb751f311d0ba9319bbee778b7dbb0f59c0f72a77  nib-v0.3.17-aarch64-pc-windows-msvc.zip
+611df866f130f90cb83fde2ae709107642dcf6074db633cfe995eaa21faaf625  nib-v0.3.17-x86_64-pc-windows-msvc.zip
