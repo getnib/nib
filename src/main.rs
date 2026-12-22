@@ -15289,6 +15289,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
     }
 
+    /// The built-in `.nib/AGENTS.md` ships in the public repo and is written into every
+    /// user's `.nib/AGENTS.md`, so it must stay generic: no internal people/org/rule text.
+    #[test]
+    fn test_nib_agents_md_public_safe() {
+        for banned in ["Ram", "CEO", "cindersec", "CinderSec", "kg/", "reports and payouts"] {
+            assert!(
+                !NIB_AGENTS_MD.contains(banned),
+                "docs/default-agents.md (embedded NIB_AGENTS_MD) must not contain {banned:?}"
+            );
+        }
+        assert!(NIB_AGENTS_MD.contains("## API Costs & Prompt Caching"));
+    }
+
     #[test]
     fn test_transcript_edit_is_adopted_or_rejected() {
         let tmp = TempDir::new("transcript-edit");
