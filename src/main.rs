@@ -11059,11 +11059,18 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
     }
 }
 
+/// Delay before the reaper resumes an agent whose running turn died mid-flight.
+const REAP_RESUME_DELAY_MS: u64 = 60_000;
+/// Reason recorded on the resume wake armed for a dead running turn.
+const REAP_RESUME_REASON: &str = "reaper: resumed dead running turn";
+
 /// What one reaper pass changed.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct ReapReport {
     /// Agents whose stale `running` entry was set to `stopped`/`reaped`.
     reaped: Vec<String>,
+    /// Agents whose dead running turn got a short resume wake armed (also in `reaped`).
+    resumed: Vec<String>,
     /// Agents whose overdue wake was cleared and fired now.
     delivered: Vec<String>,
     /// Agents whose future wake got a fresh `__wake-wait` timer.
@@ -11076,7 +11083,11 @@ struct ReapReport {
 ///    `__wake-wait` process for the agent is stale: its registry line and
 ///    `meta.json` become `status: "stopped"` (nib's idle), `reason: "reaped"`,
 ///    `pid: null`, a `reaped` event is appended to `events.jsonl`, and
-///    `nib: reaped NAME (...)` is logged.
+///    `nib: reaped NAME (...)` is logged. A turn that died mid-flight must not
+///    leave the agent idle forever, so unless the caller is about to start it
+///    (`skip_deliver`) or it already has a queued wake (pass 2 delivers or
+///    re-arms that), a short resume wake (`REAP_RESUME_DELAY_MS`) with reason
+///    `REAP_RESUME_REASON` is armed so the agent continues.
 /// 2. Any agent whose wake timer is gone is repaired: an overdue `wake.json`
 ///    (`wake_at_ms <= now`) is cleared, logged as `wake_fire`, and delivered by
 ///    `deliver(name, "[self-wake] reason")`; a future `wake.json` gets a new
@@ -11157,6 +11168,24 @@ fn reap_stale_agents_with(
         }
         eprintln!("nib: reaped {name} (status=running, pid {pid} dead, no __wake-wait)");
         report.reaped.push(name.to_string());
+        // The turn died mid-flight: arm a short resume wake so it continues, instead of
+        // leaving the agent stopped with no wake. Leave an existing wake to pass 2, and
+        // never re-arm an agent the caller is about to start/arm itself (`skip_deliver`).
+        if skip_deliver != Some(name.as_str()) && read_wake_state(&dir).is_none() {
+            let resume_at = now.saturating_add(REAP_RESUME_DELAY_MS);
+            match set_wake_state_in(
+                root,
+                state_dir,
+                name,
+                resume_at,
+                Some(REAP_RESUME_REASON),
+                true,
+                "reap",
+            ) {
+                Ok(_) => report.resumed.push(name.to_string()),
+                Err(e) => eprintln!("nib: could not arm resume wake for {name}: {e}"),
+            }
+        }
     }
 
     // Pass 2: deliver overdue wakes / re-arm timers whose `__wake-wait` process is gone.
@@ -11299,7 +11328,8 @@ fn cmd_reap(root: &Path, args: &[String]) -> i32 {
         outln!("usage: nib __reap [--json]");
         outln!();
         outln!("Reap stale agents: status=running with a dead pid and no __wake-wait timer become");
-        outln!("stopped/reaped, and any overdue wake whose timer died is delivered now.");
+        outln!("stopped/reaped and get a 60s resume wake (unless the caller starts them or they");
+        outln!("already have a wake); any overdue wake whose timer died is delivered now.");
         return 0;
     }
     let json_out = args.iter().any(|a| a == "--json");
@@ -11309,15 +11339,21 @@ fn cmd_reap(root: &Path, args: &[String]) -> i32 {
     if json_out {
         println!(
             "{}",
-            json!({"reaped": rep.reaped, "delivered": rep.delivered, "rearmed": rep.rearmed})
+            json!({"reaped": rep.reaped, "resumed": rep.resumed, "delivered": rep.delivered, "rearmed": rep.rearmed})
         );
-    } else if rep.reaped.is_empty() && rep.delivered.is_empty() && rep.rearmed.is_empty() {
+    } else if rep.reaped.is_empty()
+        && rep.resumed.is_empty()
+        && rep.delivered.is_empty()
+        && rep.rearmed.is_empty()
+    {
         outln!("nib: no stale agents");
     } else {
         outln!(
-            "nib: reaped {} [{}]; delivered {} [{}]; rearmed {} [{}]",
+            "nib: reaped {} [{}]; resumed {} [{}]; delivered {} [{}]; rearmed {} [{}]",
             rep.reaped.len(),
             rep.reaped.join(", "),
+            rep.resumed.len(),
+            rep.resumed.join(", "),
             rep.delivered.len(),
             rep.delivered.join(", "),
             rep.rearmed.len(),
@@ -25739,6 +25775,124 @@ Keep builds green.
         assert!(events.contains("\"reaped\""), "events: {events}");
         // `nib __reap --json` also runs cleanly on a registry with nothing stale.
         assert_eq!(cmd_reap(&root, &["--json".into()]), 0);
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_resumes_dead_running_turn_with_short_wake() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) =
+            reaper_fixture("reap-resume", "midturn", 99999996, "running", None, None);
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<String> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        // Stale-running agent is reaped (not left running with a dead pid) AND armed a
+        // 60s resume wake so the dead turn continues instead of idling with no wake.
+        assert_eq!(rep.reaped, vec!["midturn".to_string()]);
+        assert_eq!(rep.resumed, vec!["midturn".to_string()]);
+        assert!(delivered.is_empty(), "{delivered:?}");
+        let resume_at = now + 60_000;
+        let w = read_wake_state(&dir).expect("resume wake.json armed");
+        assert_eq!(w.wake_at_ms, resume_at);
+        assert_eq!(w.reason.as_deref(), Some("reaper: resumed dead running turn"));
+        let e = registry_entry(&reg, "midturn").unwrap();
+        assert_eq!(e["status"], "stopped");
+        assert_eq!(e["reason"], "reaped");
+        assert!(e["pid"].is_null());
+        assert_eq!(e["next_wake_at_ms"], resume_at);
+        assert_eq!(e["next_wake_reason"], "reaper: resumed dead running turn");
+        let meta = read_meta(&dir);
+        assert_eq!(meta["status"], "stopped");
+        assert_eq!(meta["next_wake_at_ms"], resume_at);
+        assert_eq!(meta["next_wake_reason"], "reaper: resumed dead running turn");
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        let kinds: Vec<(String, String)> = events
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .map(|v| {
+                (
+                    v["kind"].as_str().unwrap_or("").to_string(),
+                    v["source"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert!(kinds.contains(&("reaped".into(), "".into())), "{kinds:?}");
+        assert!(kinds.contains(&("wake".into(), "reap".into())), "{kinds:?}");
+        // With the resume timer alive, a second pass is a no-op and keeps the same wake.
+        let token = w.token.clone();
+        let again = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, n| n == "midturn",
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        assert!(again == ReapReport::default(), "{again:?}");
+        assert_eq!(read_wake_state(&dir).unwrap().token, token);
+        assert!(delivered.is_empty(), "{delivered:?}");
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_skips_resume_wake_for_caller_handled_agent() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) =
+            reaper_fixture("reap-skip-self", "boot", 99999997, "running", None, None);
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<String> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            Some("boot"),
+            &|_, _| false,
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        // cmd_task is starting `boot` right now: reap the stale row but do not arm a wake.
+        assert_eq!(rep.reaped, vec!["boot".to_string()]);
+        assert!(rep.resumed.is_empty(), "{rep:?}");
+        assert!(!dir.join(WAKE_FILE).exists());
+        let e = registry_entry(&reg, "boot").unwrap();
+        assert_eq!(e["status"], "stopped");
+        assert!(e["next_wake_at_ms"].is_null());
+        assert!(delivered.is_empty(), "{delivered:?}");
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_resume_wake_keeps_existing_future_wake() {
+        let now = now_ms() as u64;
+        let future = now + 600_000;
+        let (tmp, root, _reg, dir) = reaper_fixture(
+            "reap-resume-keep",
+            "queued",
+            99999998,
+            "running",
+            Some(future as i64),
+            Some("follow up"),
+        );
+        let state_dir = root.join(".nib");
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |_: &str, _: &str| {},
+        );
+        assert_eq!(rep.reaped, vec!["queued".to_string()]);
+        assert!(rep.resumed.is_empty(), "must not clobber an existing wake: {rep:?}");
+        let w = read_wake_state(&dir).expect("existing wake kept");
+        assert_eq!(w.wake_at_ms, future);
+        assert_eq!(w.reason.as_deref(), Some("follow up"));
         drop(tmp);
     }
 }
