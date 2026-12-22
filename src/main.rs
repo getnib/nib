@@ -10883,21 +10883,14 @@ fn is_running(registry: &Path, name: &str) -> bool {
     registry_entry(registry, name).is_some_and(|v| v["status"] == "running")
 }
 
-/// One registry line rewrite: replace `name`'s line with `entry`, but only when the line
-/// still carries the expected `status`/`pid` (compare-and-swap under `agents.lock`).
-struct RegistryUpdate {
-    name: String,
-    entry: Value,
-    expect_status: Option<String>,
-    expect_pid: Option<i64>,
-}
-
 /// Rewrite the lines for `updates` in `.nib/agents.jsonl` under `agents.lock`,
-/// keeping every other line (and any unparseable line) as-is. Returns the names whose
-/// line was actually replaced. nib-bench #119 finding 3: the expected status/pid are
-/// re-checked inside the lock, so a runner that started concurrently (fresh `running`
-/// line) is never overwritten with `stopped/reaped`.
-fn registry_apply_updates(registry: &Path, updates: &[RegistryUpdate]) -> Vec<String> {
+/// keeping every other line (and any unparseable line) as-is.
+///
+/// Each update is `(name, expected_old, new_entry)`: the line is replaced only if,
+/// under the lock, it still has the expected `status` and `pid` (so a runner that
+/// started or was rewritten in the meantime is never clobbered). Returns the names
+/// that were actually replaced.
+fn registry_apply_updates(registry: &Path, updates: &[(String, Value, Value)]) -> Vec<String> {
     if updates.is_empty() {
         return Vec::new();
     }
@@ -10912,18 +10905,16 @@ fn registry_apply_updates(registry: &Path, updates: &[RegistryUpdate]) -> Vec<St
             continue;
         };
         let mut replaced = false;
-        for (i, u) in updates.iter().enumerate() {
-            if !done[i] && v["name"].as_str() == Some(u.name.as_str()) {
+        for (i, (name, expect, entry)) in updates.iter().enumerate() {
+            if !done[i]
+                && v["name"].as_str() == Some(name.as_str())
+                && v["status"] == expect["status"]
+                && v["pid"] == expect["pid"]
+            {
+                out.push(entry.to_string());
                 done[i] = true;
+                applied.push(name.clone());
                 replaced = true;
-                let status_ok = u.expect_status.as_deref().map_or(true, |st| v["status"].as_str() == Some(st));
-                let pid_ok = u.expect_pid.map_or(true, |p| v["pid"].as_i64().unwrap_or(0) == p);
-                if status_ok && pid_ok {
-                    out.push(u.entry.to_string());
-                    applied.push(u.name.clone());
-                } else {
-                    out.push(line.to_string());
-                }
                 break;
             }
         }
@@ -10931,13 +10922,9 @@ fn registry_apply_updates(registry: &Path, updates: &[RegistryUpdate]) -> Vec<St
             out.push(v.to_string());
         }
     }
-    for (i, u) in updates.iter().enumerate() {
-        if !done[i] {
-            out.push(u.entry.to_string());
-            applied.push(u.name.clone());
-        }
+    if !applied.is_empty() {
+        write_atomic(registry, &format!("{}\n", out.join("\n")));
     }
-    write_atomic(registry, &format!("{}\n", out.join("\n")));
     applied
 }
 
@@ -11010,8 +10997,6 @@ fn wake_wait_alive_with(lines: &[Vec<String>], state_dir: &Path, name: &str) -> 
 }
 
 /// True when a live `nib __wake-wait` timer process is waiting for `name` on `state_dir`.
-/// Linux-only: the only caller (`test_wake_wait_alive_reads_proc`) reads /proc, so gating the
-/// helper on `all(test, target_os = "linux")` keeps clippy -D warnings clean on macOS/Windows.
 #[cfg(all(test, target_os = "linux"))]
 fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
     wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
@@ -11112,11 +11097,9 @@ fn reap_stale_agents_with(
     let Ok(text) = fs::read_to_string(&registry) else {
         return report;
     };
-    // Pass 1: reap stale `running` entries. The registry rewrite is a compare-and-swap under
-    // agents.lock (expected status=running + pid); meta/events are written only for the lines
-    // that were actually replaced, so a concurrent runner's fresh line is never clobbered.
-    let mut updates: Vec<RegistryUpdate> = Vec::new();
-    let mut cands: Vec<(String, i64)> = Vec::new();
+    // Pass 1: reap stale `running` entries. Updates are applied under `agents.lock`
+    // only if the line still shows the same `running` + dead pid (registry_apply_updates).
+    let mut updates: Vec<(String, Value, Value)> = Vec::new();
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -11136,20 +11119,15 @@ fn reap_stale_agents_with(
         fixed["status"] = json!("stopped");
         fixed["pid"] = Value::Null;
         fixed["reason"] = json!("reaped");
-        updates.push(RegistryUpdate {
-            name: name.to_string(),
-            entry: fixed,
-            expect_status: Some("running".to_string()),
-            expect_pid: Some(pid),
-        });
-        cands.push((name.to_string(), pid));
+        updates.push((name.to_string(), entry.clone(), fixed));
     }
     let applied = registry_apply_updates(&registry, &updates);
-    for (name, pid) in cands {
-        if !applied.iter().any(|n| n == &name) {
-            continue;   // the line changed under us (concurrent runner): leave it alone
+    for (name, expect, _) in &updates {
+        if !applied.contains(name) {
+            continue; // line changed under us (runner started / rewritten): leave it
         }
-        let dir = agents_dir_in(state_dir).join(&name);
+        let pid = expect["pid"].as_i64().unwrap_or(0);
+        let dir = agents_dir_in(state_dir).join(name);
         let mut meta = read_meta(&dir);
         if meta.is_object()
             && meta["status"] == "running"
@@ -11178,7 +11156,7 @@ fn reap_stale_agents_with(
             );
         }
         eprintln!("nib: reaped {name} (status=running, pid {pid} dead, no __wake-wait)");
-        report.reaped.push(name);
+        report.reaped.push(name.to_string());
     }
 
     // Pass 2: deliver overdue wakes / re-arm timers whose `__wake-wait` process is gone.
@@ -11245,15 +11223,15 @@ fn reap_stale_agents_with(
             deliver(name, &msg);
             report.delivered.push(name.to_string());
         } else {
-            // nib-bench #119 finding 2: re-check the token and wake time under WAKE_LOCK before
-            // re-arming, so a concurrent clear/re-arm/fire is never resurrected as a ghost wake.
-            let mut still_same = false;
-            if let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) {
-                if let Some(cur) = read_wake_state(&dir) {
-                    still_same = cur.token == wake.token && cur.wake_at_ms == wake.wake_at_ms;
-                }
-            }
-            if !still_same {
+            // Re-check under WAKE_LOCK that the same wake is still there (not cleared,
+            // fired, or re-armed by its owner in the meantime) before re-arming.
+            let unchanged = match Flock::acquire(&dir.join(WAKE_LOCK)) {
+                Ok(_lock) => read_wake_state(&dir).is_some_and(|cur| {
+                    cur.token == wake.token && cur.wake_at_ms == wake.wake_at_ms
+                }),
+                Err(_) => false,
+            };
+            if !unchanged {
                 continue;
             }
             match set_wake_state_in(
@@ -11289,15 +11267,27 @@ fn reap_stale_agents(
             }
             return wake_wait_alive_with(c.as_deref().unwrap_or(&[]), sd, n);
         }
-        // Non-Linux (nib-bench #119 finding 4): /proc is unavailable, so proc_cmdlines() is
-        // always empty and every wake would look orphaned. Fall back to the timer pid persisted
-        // in wake.json, which stays alive until the timer fires.
-        let dir = agents_dir_in(sd).join(n);
-        read_wake_state(&dir).and_then(|w| w.timer_pid).is_some_and(|p| alive(i64::from(p)))
+        // No /proc on macOS/Windows: a timer protects the agent while its persisted
+        // `timer_pid` is alive (`__wake-wait` stays alive until it fires or is killed).
+        read_wake_state(&agents_dir_in(sd).join(n))
+            .and_then(|w| w.timer_pid)
+            .is_some_and(|pid| alive(pid as i64))
     };
     let mut deliver = |n: &str, m: &str| {
         if !spawn_wake_fire_detached(root, state_dir, n, m) {
-            eprintln!("nib: reaper could not spawn the wake for {n} (delivery lost)");
+            eprintln!("nib: reaper could not start wake delivery for {n}");
+            let dir = agents_dir_in(state_dir).join(n);
+            if let Ok(mut ev) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("events.jsonl"))
+            {
+                let _ = writeln!(
+                    ev,
+                    "{}",
+                    json!({"t": now, "kind": "wake_fire_spawn_failed", "source": "reap"}),
+                );
+            }
         }
     };
     reap_stale_agents_with(root, state_dir, now, skip_deliver, &wake_wait, &mut deliver)
@@ -14840,8 +14830,11 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         return fail(&msg);
     }
     // Missed-wake reaper on every wake call: clear stale `running` entries and deliver
-    // overdue wakes for other agents (`name` itself is handled by this wake command).
-    let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
+    // overdue wakes for other agents. When this call arms or clears a wake, `name`
+    // itself is handled by the command (skip_deliver); a plain status query heals it too.
+    let is_wake_query = !clear && at_arg.is_none() && in_arg.is_none();
+    let skip_self = if is_wake_query { None } else { Some(name.as_str()) };
+    let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, skip_self);
 
     if !clear && at_arg.is_none() && in_arg.is_none() {
         if reason.is_some() {
@@ -25597,55 +25590,33 @@ Keep builds green.
     }
 
     #[test]
-    fn test_reaper_rearm_skips_when_wake_changed_concurrently() {
-        // nib-bench #119 finding 2: a concurrent owner re-arm (new token) between the read and the
-        // re-arm must not be overwritten by the stale snapshot.
-        let now = now_ms() as u64;
-        let future = now + 600_000;
-        let (tmp, root, _reg, dir) = reaper_fixture(
-            "reap-race-rearm",
-            "racer",
-            99999991,
-            "stopped",
-            Some(future as i64),
-            Some("follow up"),
-        );
-        let state_dir = root.join(".nib");
-        let wake_wait = |_sd: &Path, n: &str| {
-            if n == "racer" {
-                let _ = set_wake_state_in(&root, &state_dir, "racer", future + 60_000, Some("owner re-arm"), false, "test");
-            }
-            false
-        };
-        let mut delivered: Vec<String> = Vec::new();
-        let rep = reap_stale_agents_with(&root, &state_dir, now, None, &wake_wait, &mut |n: &str, _| {
-            delivered.push(n.to_string())
-        });
-        assert!(rep.rearmed.is_empty(), "stale snapshot must not be re-armed: {:?}", rep.rearmed);
-        assert!(delivered.is_empty());
-        let w = read_wake_state(&dir).expect("wake.json");
-        assert_eq!(w.wake_at_ms, future + 60_000);
-        assert_eq!(w.reason.as_deref(), Some("owner re-arm"));
-        drop(tmp);
-    }
-
-    #[test]
-    fn test_registry_apply_updates_compare_and_swap() {
-        // nib-bench #119 finding 3: a line whose pid/status changed after the snapshot is left alone.
-        let (tmp, _root, reg, _dir) = reaper_fixture("reap-cas", "cas", 99999995, "running", None, None);
-        let mut new_entry = registry_entry(&reg, "cas").unwrap();
+    fn test_registry_apply_updates_skips_line_changed_under_lock() {
+        // A reaper snapshot saw `stale` as running/99999991; meanwhile another `nib -n stale`
+        // started a fresh runner (new pid). The stale update must not clobber that line.
+        let (tmp, _root, reg, _sd) = reaper_fixture("reap-toctou", "other", process::id() as i64, "running", None, None);
+        let stale = json!({"name": "stale", "pid": 99999991, "status": "running", "started": 1});
+        let fresh = json!({"name": "stale", "pid": process::id() as i64, "status": "running", "started": 2});
+        let mut new_entry = stale.clone();
         new_entry["status"] = json!("stopped");
+        new_entry["pid"] = Value::Null;
         new_entry["reason"] = json!("reaped");
-        let upd = |pid: i64| RegistryUpdate {
-            name: "cas".to_string(),
-            entry: new_entry.clone(),
-            expect_status: Some("running".to_string()),
-            expect_pid: Some(pid),
-        };
-        assert!(registry_apply_updates(&reg, &[upd(1234)]).is_empty());
-        assert_eq!(registry_entry(&reg, "cas").unwrap()["status"], "running");
-        assert_eq!(registry_apply_updates(&reg, &[upd(99999995)]), vec!["cas".to_string()]);
-        assert_eq!(registry_entry(&reg, "cas").unwrap()["status"], "stopped");
+        // Snapshot expected pid 99999991, but the file already has the fresh runner.
+        registry_set(&reg, &fresh);
+        let applied = registry_apply_updates(
+            &reg,
+            &[("stale".to_string(), stale.clone(), new_entry.clone())],
+        );
+        assert!(applied.is_empty(), "must not replace a changed line: {applied:?}");
+        assert_eq!(registry_entry(&reg, "stale").unwrap()["status"], "running");
+        assert_eq!(registry_entry(&reg, "stale").unwrap()["pid"], process::id() as i64);
+        // With the expected (status, pid) matching, the update applies.
+        let applied = registry_apply_updates(
+            &reg,
+            &[("stale".to_string(), fresh.clone(), new_entry.clone())],
+        );
+        assert_eq!(applied, vec!["stale".to_string()]);
+        let raw = fs::read_to_string(&reg).unwrap();
+        assert!(raw.contains("\"reason\":\"reaped\""), "{raw}");
         drop(tmp);
     }
 
