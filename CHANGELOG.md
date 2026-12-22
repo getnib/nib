@@ -4,7 +4,18 @@
 
 - **Per-step task heartbeat is now one local file write, not a `nib-task` subprocess (2026-12-22):** after every agent turn `nib` writes `.nib/agents/<name>/heartbeat` (one line of JSON: `agent`, `turn`, `ts_ms`, `task_id`, `text`) and nothing else — no `nib-task heartbeat --from-harness` child process and no HTTP request to the hub, which the per-step helper had been loading on every turn. `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0` still disables it; `task_heartbeat_bin` is ignored. Tests: `task_heartbeat_turn_writes_local_file_without_running_helper`, `task_heartbeat_turn_with_missing_dir_is_a_noop`, `task_heartbeat_turn_can_be_disabled`.
 
-## v0.3.16
+## v0.3.17 (2026-12-22)
+
+- **Per-turn task heartbeat is a local file write, not a `nib-task` subprocess (#139):** after every agent turn `nib` writes `.nib/agents/<name>/heartbeat` (one line of JSON: `agent`, `turn`, `ts_ms`, `task_id`, `text`) and nothing else — no `nib-task heartbeat --from-harness` child process and no HTTP request to the hub on every step. `task_heartbeat=false` / `NIB_TASK_HEARTBEAT=0` still disables it; `task_heartbeat_bin` is ignored.
+- Tests: `task_heartbeat_turn_writes_local_file_without_running_helper`, `task_heartbeat_turn_with_missing_dir_is_a_noop`, `task_heartbeat_turn_can_be_disabled` (ubuntu-latest + windows-latest CI pass on the PR; 160 unit tests pass).
+
+## v0.3.16 (2026-12-22)
+
+- **Control-token defuse:** `nib control-token --defuse` stops a leaked control token from being reused by an agent without stopping the agent's other tools (#137).
+- **Sail 1017 / LoRA support:** `flex` default model handling and LoRA adapter fields wired through Sail (#137).
+- **Orphan tool-pair repair:** the message sanitizer drops or repairs orphaned `tool_call` / `tool_result` pairs before the model call instead of failing the step (#137).
+- Release assets (published 2026-12-22, Release workflow 51157308018): `nib-v0.3.16-x86_64-unknown-linux-gnu.tar.gz`, `nib-v0.3.16-aarch64-unknown-linux-gnu.tar.gz`, `nib-v0.3.16-x86_64-pc-windows-msvc.zip`, `nib-v0.3.16-aarch64-pc-windows-msvc.zip`, `SHA256SUMS.txt`. macOS build (`macos-15-intel` runner) was still queued behind the runner backlog; no macOS asset or Homebrew bottle yet.
+
 
 - **Control tokens are defused and no longer reported as "context too long":** before a request is sent, text that came from tool output, a user message, an assistant history entry (content, reasoning, tool arguments) or a pasted page is scanned for model control tokens (`<|...|>`, DeepSeek's `<｜...｜>`/`<｜...▁...｜>` forms). Any hit gets a zero-width space (`U+200B`) after the `<`, so the text stays readable but the tokenizer cannot see a control token; text without them is unchanged. Sail errors that mention a control/special token are classified as `invalid_control_token` (not `context_overflow`), are not retried (a retry can never succeed), and carry a one-line `[nib]` hint telling the reader this is not a context-length problem. Tests: `control_tokens_are_defused_before_send`, `sail_request_carries_no_control_tokens`, `control_token_error_is_not_called_context_overflow`.
 - **Sail flex supports DeepSeek-V4.1-Flash-1017 and LoRA adapters natively:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (or `deepseek-1017`, any case) routes to Sail's flex endpoint by default like 1214. LoRA adapters are model ids of the form `<lora>@<base>`, `sail/<lora>@<base>` or `sail/<lora>` (default 1214 base), e.g. `sail/nib-ds1017-i001@deepseek-ai/DeepSeek-V4.1-Flash-1017`; nib sends the base model on `/responses` with `metadata.lora` set to the adapter name or uuid. A LoRA on a non-Sail base stays with its own provider unless prefixed `sail/`. No local proxy needed. Tests: `sail_routes_1017_and_lora_adapters`, `sail_request_sets_lora_metadata_and_1017_model`.
