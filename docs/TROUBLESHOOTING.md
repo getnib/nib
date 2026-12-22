@@ -57,9 +57,9 @@ export PATH="$HOME/.local/bin:$PATH"
 nib --version
 ```
 
-## `[nib] Stop blocked: ... decide ... when to wake up next`
+## `[nib] Stop reminder: end with one line: next wake: in 45m ...`
 
-By default (`require_wake_decision: true`) `nib` does not let an agent stop without saying whether it is done or should be woken later. End the final reply with one visible line:
+By default (`require_wake_decision: true`) `nib` reminds an agent once if it stops without saying whether it is done or should be woken later. If the next reply still has no valid line, nib arms a wake in 45 minutes. A wake later than 45 minutes needs the word `appointment` in its reason. End the final reply with one visible line:
 
 ```text
 next wake: none (reason: task complete)
@@ -67,7 +67,7 @@ next wake: in 15m (reason: re-run tests after the edit)
 next wake: 2026-12-18T09:00Z (reason: check CI)
 ```
 
-The same state is managed with `nib wake --in 15m --reason "..."`, `nib wake --clear`, or `/wake` in the interactive session. A `next wake:` timestamp that is already in the past is rejected and the stop is blocked again. For one-off scripted runs where you do not want this check, pass `require_wake_decision=false` as a setting or set `NIB_REQUIRE_WAKE_DECISION=0`.
+The same state is managed with `nib wake --in 15m --reason "..."`, `nib wake --clear`, or `/wake` in the interactive session. A `next wake:` timestamp that is already in the past gets the same single reminder. For one-off scripted runs where you do not want this check, pass `require_wake_decision=false` as a setting or set `NIB_REQUIRE_WAKE_DECISION=0`.
 
 ## Context warnings and `context_overflow`
 

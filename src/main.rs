@@ -6,7 +6,9 @@ use command_group::CommandGroup;
 use command_group::GroupChild;
 use fs4::fs_std::FileExt;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -230,10 +232,11 @@ Your context is the file {transcript}, one message per line. nib reads it again 
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
-Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. Whenever you stop, you MUST decide when to wake up next and end your final reply with a single visible line so the user can see it in chat:
+Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. When you stop, end with one line: `next wake: in 45m (reason: ...)`. 45 minutes is the most, because your memory is free to read again for one hour; sooner only if something is due. If you are finished: `next wake: none (reason: finished)` and short notes (e.g. `.nib/agents/<name>/notes.md`). A fixed appointment may be later: nib wakes you then and you start from your notes. Never use sleep loops, cron or outside timers. End your final reply with that single visible line so the user can see it in chat:
 - `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
 - `next wake: none (reason: <short reason>)` if you intentionally decide not to schedule a follow-up wake (e.g. task complete or waiting on human input).
 Say what was produced and where before that final line.
+Advisor reminders: if `.nib/agents/<name>/advise.json` exists (written by `advise plan`), nib keeps its re-call conditions and adds ONE `[advise] condition met: ...` line to a turn when one is met. Reminders never block; call `advise <hard|security|wide|model> \"<question>\"` when useful and `advise note <call_id> \"<what came of it>\"` afterwards.
 If you have a goal (`nib goal` prints it) and it is fully achieved, put `<!-- GOAL_COMPLETE -->` on its own line in that final reply and nib marks the goal done; `<!-- GOAL_CANCELLED -->` on its own line clears a goal that no longer applies. Goals marked `<!-- nib:ongoing -->` stay open.";
 
 const SINGLE_SHOT_PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends this conversation to you, runs the tool calls you make, and appends the results. Do the task accurately, efficiently, and completely. Verify your work with real checks before finishing.
@@ -6636,6 +6639,272 @@ fn append_context_warning_to_msg(msg: &mut Value, warn: &str) {
     }
 }
 
+/// Advisor plan + re-call conditions (the owner 2026-12-22 2:05 PM PT, spec by nib-opus-advisor):
+/// `advise plan` writes `<agent>/advise.json` with a short plan and 2-5 conditions. nib reads it and
+/// reminds the agent with ONE line when a condition is met; reminders never block a turn.
+const WAKE_RULE_SOFT_LINE: &str =
+    "[wake] last stop had neither a wake <=45m nor notes — pick one this time.";
+
+fn advise_load_doc(dir: &Path) -> Option<(Value, u64)> {
+    let raw = fs::read_to_string(dir.join("advise.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("conditions")?.as_array()?;
+    let mut h = DefaultHasher::new();
+    raw.hash(&mut h);
+    Some((v, h.finish()))
+}
+
+fn advise_load_state(dir: &Path) -> Value {
+    fs::read_to_string(dir.join("advise_state.json"))
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn advise_save_state(dir: &Path, st: &Value) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(dir.join("advise_state.json"), st.to_string());
+}
+
+/// "[advise] condition met: <text> — call: advise hard "<question>" (plan: <first plan line>)"
+fn advise_reminder_line(cond: &Value, doc: &Value) -> String {
+    let text = cond["text"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| cond["id"].as_str())
+        .unwrap_or("condition met")
+        .trim();
+    let plan = doc["plan"]
+        .as_str()
+        .unwrap_or("")
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim())
+        .unwrap_or("");
+    let mut line = format!("[advise] condition met: {text} — call: advise hard \"<question>\"");
+    if !plan.is_empty() {
+        line.push_str(&format!(" (plan: {})", truncate(plan, 120)));
+    }
+    line
+}
+
+/// Signals the harness can detect itself for the fixed condition menu.
+#[derive(Default, Clone, Copy)]
+struct AdviseSignals {
+    now_ms: u64,
+    first_read: bool,
+    steps_no_progress: u64,
+    lead_lines: usize,
+    before_close: bool,
+}
+
+fn advise_cond_n(cond: &Value) -> u64 {
+    if let Some(n) = cond["n"].as_u64() {
+        return n.max(1);
+    }
+    let id = cond["id"].as_str().unwrap_or("");
+    let digits: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|n| *n > 0).unwrap_or(20)
+}
+
+fn advise_lead_lines(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("advise_lead.marker"))
+        .map(|r| r.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// Advance the condition state; returns one reminder line per condition that just became due.
+/// Each condition fires once until the agent re-arms it (`advise rearm`) or rewrites advise.json.
+fn advise_due_lines(dir: &Path, doc: &Value, doc_hash: u64, sig: &AdviseSignals) -> Vec<String> {
+    let mut st = advise_load_state(dir);
+    let same_plan = st["advise_hash"].as_u64() == Some(doc_hash) || st["advise_hash"].is_null();
+    if !same_plan {
+        st["fired"] = json!({});
+        st["steps_no_progress"] = json!(0);
+        st["lead_lines"] = json!(0);
+    }
+    st["advise_hash"] = json!(doc_hash);
+    if !st["fired"].is_object() {
+        st["fired"] = json!({});
+    }
+    let Some(conds) = doc["conditions"].as_array() else {
+        advise_save_state(dir, &st);
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for cond in conds {
+        let id = cond["id"].as_str().unwrap_or("");
+        if id.is_empty()
+            || cond["custom"].as_bool() == Some(true)
+            || (id != "real_lead" && !st["fired"][id].is_null())
+        {
+            continue;
+        }
+        let met = if id == "first_read" {
+            sig.first_read
+        } else if id == "no_progress" || id.starts_with("no_progress") {
+            sig.steps_no_progress >= advise_cond_n(cond)
+        } else if id == "real_lead" {
+            sig.lead_lines > st["lead_lines"].as_u64().unwrap_or(0) as usize
+        } else if id == "before_close" {
+            sig.before_close
+        } else {
+            false // custom: text only, the agent checks it itself
+        };
+        if !met {
+            continue;
+        }
+        st["fired"][id] = json!(sig.now_ms);
+        if id == "real_lead" {
+            st["lead_lines"] = json!(sig.lead_lines);
+        }
+        lines.push(advise_reminder_line(cond, doc));
+    }
+    advise_save_state(dir, &st);
+    lines
+}
+
+/// A cheap fingerprint of files under `root` (depth <=3, 400 entries): a change means progress.
+fn workspace_fingerprint(root: &Path, max_depth: usize) -> u64 {
+    fn walk(dir: &Path, depth: usize, max_depth: usize, left: &mut usize, h: &mut DefaultHasher) {
+        if depth > max_depth || *left == 0 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut ents: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        ents.sort_by_key(|e| e.path());
+        for e in ents {
+            if *left == 0 {
+                break;
+            }
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == ".git" || name == ".nib" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if let Ok(md) = e.metadata() {
+                *left -= 1;
+                p.to_string_lossy().hash(h);
+                md.len().hash(h);
+                if let Ok(t) = md.modified() {
+                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                        d.as_secs().hash(h);
+                    }
+                }
+                if md.is_dir() {
+                    walk(&p, depth + 1, max_depth, left, h);
+                }
+            }
+        }
+    }
+    let mut h = DefaultHasher::new();
+    let mut left = 400usize;
+    walk(root, 0, max_depth, &mut left, &mut h);
+    h.finish()
+}
+
+fn advise_progress_fingerprint_in(agent_dir: &Path, work: &Path, state_dir: &Path) -> u64 {
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut h = DefaultHasher::new();
+    recent_notes_ms(agent_dir).hash(&mut h);
+    advise_lead_lines(agent_dir).hash(&mut h);
+    if !canon(state_dir).starts_with(canon(work)) {
+        workspace_fingerprint(work, 3).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// `before_close` is about ending the work, not about a nap: only `next wake: none`, a goal marker,
+/// or a run that cannot wake itself counts as closing.
+fn advise_is_closing(content: &str, decision: Option<&WakeDecision>, wake_enabled: bool) -> bool {
+    !wake_enabled
+        || matches!(decision, Some(WakeDecision::None { .. }))
+        || has_marker_line(content, "<!-- GOAL_COMPLETE -->")
+}
+
+/// Update the no-progress step counter after one tool round (only when a no_progress condition is
+/// armed). `progress` is true when a watched file changed. Returns the current count.
+fn advise_step(dir: &Path, progressed: bool) -> u64 {
+    let Some((doc, hash)) = advise_load_doc(dir) else {
+        return 0;
+    };
+    let armed = doc["conditions"].as_array().is_some_and(|cs| {
+        cs.iter().any(|c| {
+            let id = c["id"].as_str().unwrap_or("");
+            (id == "no_progress" || id.starts_with("no_progress")) && c.get("custom").and_then(|v| v.as_bool()) != Some(true)
+        })
+    });
+    if !armed {
+        return 0;
+    }
+    let mut st = advise_load_state(dir);
+    if st["advise_hash"].as_u64() != Some(hash) && !st["advise_hash"].is_null() {
+        st["fired"] = json!({});
+        st["steps_no_progress"] = json!(0);
+        st["advise_hash"] = json!(hash);
+    }
+    let n = if progressed {
+        0
+    } else {
+        st["steps_no_progress"].as_u64().unwrap_or(0) + 1
+    };
+    st["steps_no_progress"] = json!(n);
+    st["advise_hash"] = json!(hash);
+    advise_save_state(dir, &st);
+    n
+}
+
+/// Soft wake rule at stop: a wake <=45m or recent notes (or not mid-work) is fine. Otherwise flag
+/// one reminder line for the next wake; never blocks the stop.
+fn wake_stop_needs_reminder(now_ms: u64, wake_at_ms: Option<u64>, notes_ms: Option<u64>, mid_work: bool) -> bool {
+    if !mid_work {
+        return false;
+    }
+    let wake_ok = wake_at_ms.is_some_and(|w| w > now_ms && w <= now_ms.saturating_add(45 * 60 * 1000));
+    let notes_ok = notes_ms.is_some_and(|t| now_ms.saturating_sub(t) <= 45 * 60 * 1000);
+    !wake_ok && !notes_ok
+}
+
+/// Latest mtime (ms) of a notes file in the agent folder (`*notes*`, not a transcript) within 45m.
+fn recent_notes_ms(dir: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for sub in [dir.to_path_buf(), dir.join("out")] {
+        let Ok(rd) = fs::read_dir(&sub) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.contains("notes") || name.contains("transcript") {
+                continue;
+            }
+            if let Ok(md) = e.metadata() {
+                if let Ok(t) = md.modified() {
+                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                        let ms = d.as_millis() as u64;
+                        if best.is_none_or(|b| ms > b) {
+                            best = Some(ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Take (and clear) the pending one-line wake reminder, if any.
+fn take_wake_reminder(dir: &Path) -> Option<String> {
+    let mut st = advise_load_state(dir);
+    if st["wake_reminder"].as_bool() != Some(true) {
+        return None;
+    }
+    st["wake_reminder"] = json!(false);
+    advise_save_state(dir, &st);
+    Some(WAKE_RULE_SOFT_LINE.to_string())
+}
+
 struct Agent {
     /// This agent's folder, `<state_dir>/agents/<name>`.
     dir: PathBuf,
@@ -7007,6 +7276,95 @@ impl Agent {
                 "queue_wait",
                 json!({"queued_ms": ms, "queued_s": s, "threshold_s": QUEUE_NOTICE_THRESHOLD_MS / 1000}),
             );
+        }
+    }
+
+    /// What the harness can see for the advise conditions right now.
+    fn advise_signals(&self, before_close: bool, now_ms: u64) -> AdviseSignals {
+        let first_read = self.msgs.iter().any(|m| m["role"].as_str() == Some("tool"));
+        let st = advise_load_state(&self.dir);
+        AdviseSignals {
+            now_ms,
+            first_read,
+            steps_no_progress: st["steps_no_progress"].as_u64().unwrap_or(0),
+            lead_lines: advise_lead_lines(&self.dir),
+            before_close,
+        }
+    }
+
+    fn push_advise_lines(&mut self, lines: Vec<String>, before_close: bool) -> bool {
+        if lines.is_empty() {
+            return false;
+        }
+        for l in &lines {
+            self.event("advise_condition_met", json!({"line": l, "before_close": before_close}));
+            self.push_msg(json!({"role": "user", "content": l}));
+        }
+        true
+    }
+
+    /// Called at the top of every model step: one-line reminder for any condition just met, plus the
+    /// soft wake-rule reminder from the last stop. Never blocks, never fails the turn.
+    fn advise_tick(&mut self) {
+        let now = now_ms() as u64;
+        if let Some(line) = take_wake_reminder(&self.dir) {
+            self.event("wake_rule_reminder", json!({"line": line}));
+            self.push_msg(json!({"role": "user", "content": line}));
+        }
+        if let Some((doc, hash)) = advise_load_doc(&self.dir) {
+            let sig = self.advise_signals(false, now);
+            let lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+            self.push_advise_lines(lines, false);
+        }
+    }
+
+    /// Before closing: if a `before_close` condition is armed and not yet fired, add its one-line
+    /// reminder and let the model take one more step. Fires once; never loops.
+    fn advise_before_close(&mut self) -> bool {
+        let Some((doc, hash)) = advise_load_doc(&self.dir) else {
+            return false;
+        };
+        let now = now_ms() as u64;
+        let sig = self.advise_signals(true, now);
+        let lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+        self.push_advise_lines(lines, true)
+    }
+
+    /// What counts as progress for `no_progress`: this agent's own notes and lead marker, plus its
+    /// work folder when it has one to itself. A shared root (the folder that holds `.nib`, e.g. /tmp)
+    /// is not watched: other agents write there every few seconds, so the condition could never fire.
+    /// `edit_count` is not a signal either: it counts transcript edits over the agent's whole life.
+    fn advise_progress_fingerprint(&self) -> u64 {
+        let own = self.work_dir.as_ref().unwrap_or(&self.cwd);
+        advise_progress_fingerprint_in(&self.dir, own, &self.state_dir)
+    }
+
+    /// After a tool round: bump or reset the no-progress counter when a no_progress condition is armed.
+    fn advise_after_tools(&mut self, progressed: bool) {
+        let _ = advise_step(&self.dir, progressed);
+    }
+
+    /// Soft wake rule at stop (no block): flag the reminder line if the stop had neither a wake
+    /// <=45m nor recent notes while the agent was mid-work.
+    fn wake_soft_check_stop(&mut self, mid_work: bool) {
+        let now = now_ms() as u64;
+        let wake = read_wake_state(&self.dir);
+        if wake.as_ref().is_some_and(|w| {
+            w.wake_at_ms > now
+                && w.reason
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains("appointment"))
+        }) {
+            return;
+        }
+        let wake_at = wake.map(|w| w.wake_at_ms);
+        let notes = recent_notes_ms(&self.dir);
+        if wake_stop_needs_reminder(now, wake_at, notes, mid_work) {
+            let mut st = advise_load_state(&self.dir);
+            st["wake_reminder"] = json!(true);
+            st["wake_reminder_set_at_ms"] = json!(now);
+            advise_save_state(&self.dir, &st);
+            self.event("wake_rule_soft_check", json!({"flagged": true, "wake_at_ms": wake_at, "notes_ms": notes}));
         }
     }
 
@@ -10545,6 +10903,7 @@ impl Agent {
                 .unwrap_or(0)
         };
         let mut reverted_edit = false;
+        let mut run_had_tools = false;
         loop {
             if self.handle_interrupt() {
                 return 130;
@@ -10553,6 +10912,8 @@ impl Agent {
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
+            // Advisor plan conditions: one-line reminder when one is met, no block.
+            self.advise_tick();
             // Soft deadline: once at 75% of deadline_s, tell the model to write deliverables now.
             if !self.deadline_wrap_sent {
                 if let Some(rem) = self.deadline_remaining() {
@@ -10875,23 +11236,46 @@ impl Agent {
                 let explicit_wake = wake_enabled
                     && (wake_touched_explicitly_since(&self.dir, run_start_events_len)
                         || wake_changed_on_disk);
-                let parsed_decision = if !wake_enabled {
+                let mut parsed_decision = if !wake_enabled {
                     None
                 } else {
                     parse_wake_decision_at(&content, now_u64)
                 };
 
-                // Enforce explicit stop-time wake decision unless already satisfied or explicitly disabled.
+                if !no_tools
+                    && advise_is_closing(&content, parsed_decision.as_ref(), wake_enabled)
+                    && self.advise_before_close()
+                {
+                    emit_assistant_ev(self, &content);
+                    continue;
+                }
+
+                // 45-minute stop rule (the owner 2026-12-22 2:36 PM PT): a stop without the line gets ONE
+                // reminder; still nothing means wake in 45m; a longer wake needs the word "appointment".
                 if require_wake && !explicit_wake {
+                    let low_content = content.to_ascii_lowercase();
+                    let has_appointment = low_content.contains("appointment")
+                        || match &parsed_decision {
+                            Some(WakeDecision::At { reason: Some(r), .. }) => {
+                                r.to_ascii_lowercase().contains("appointment")
+                            }
+                            _ => false,
+                        };
+                    let max_wake = now_u64.saturating_add(45 * 60 * 1000);
                     let needs_nudge = match &parsed_decision {
                         None => Some("missing"),
                         Some(WakeDecision::At { wake_at_ms, .. }) if *wake_at_ms <= now_u64 => {
                             Some("past")
                         }
+                        Some(WakeDecision::At { wake_at_ms, .. })
+                            if *wake_at_ms > max_wake && !has_appointment =>
+                        {
+                            Some("long")
+                        }
                         _ => None,
                     };
                     if let Some(why) = needs_nudge {
-                        if self.wake_decision_nudges < 2 {
+                        if self.wake_decision_nudges < 1 {
                             emit_assistant_ev(self, &content);
                             self.wake_decision_nudges += 1;
                             let body_only = strip_trailing_wake_footer(&content, now_u64);
@@ -10915,21 +11299,41 @@ impl Agent {
                             );
                             let lead = if why == "past" {
                                 format!(
-                                    "[nib] Stop blocked: your `next wake:` timestamp is in the past (current UTC: {now_iso})."
+                                    "[nib] Stop reminder: your `next wake:` timestamp is in the past (current UTC: {now_iso})."
+                                )
+                            } else if why == "long" {
+                                format!(
+                                    "[nib] Stop reminder: a wake later than 45 minutes needs the word `appointment` in the line (current UTC: {now_iso})."
                                 )
                             } else {
                                 format!(
-                                    "[nib] Stop blocked: before ending your turn, decide whether to keep working now or when to wake up next (current UTC: {now_iso})."
+                                    "[nib] Stop reminder: end with one line: `next wake: in 45m (reason: ...)`. 45 minutes is the most, because your memory is free to read again for one hour; sooner only if something is due. If you are finished: `next wake: none (reason: finished)` and short notes. A fixed appointment may be later: nib wakes you then and you start from your notes. Never use sleep loops, cron or outside timers. (current UTC: {now_iso})"
                                 )
                             };
                             self.push_msg(json!({
                                 "role": "user",
                                 "content": format!(
-                                    "{lead}\n- If you can still make concrete progress toward your goal right now, do not stop yet — run your next bash tool call.\n- If you should pause and check back later, end your reply with a visible final line:\n  next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)\n  (or run `nib wake --in <dur> --reason \"...\"`).\n- If you intentionally decide not to wake up again (task complete or waiting on human input), end your reply with a visible final line:\n  next wake: none (reason: <short reason>)\nKeep your concise final update above that final line."
+                                    "{lead}\nIf you can still make concrete progress toward your goal right now, run your next bash tool call instead of stopping. Otherwise keep your concise final update above that final line."
                                 )
                             }));
                             continue;
                         }
+                        // One reminder already given and still nothing valid: default to a 45m wake.
+                        let def_ms = max_wake;
+                        let def_reason = if why == "long" {
+                            "45m default (long wake needs appointment)"
+                        } else {
+                            "45m default (no wake line)"
+                        };
+                        self.event(
+                            "wake_decision_default",
+                            json!({"reason": why, "wake_at_ms": def_ms, "wake_in_s": 2700}),
+                        );
+                        parsed_decision = Some(WakeDecision::At {
+                            wake_at_ms: def_ms,
+                            reason: Some(def_reason.to_string()),
+                            was_relative: true,
+                        });
                     }
                 }
 
@@ -11080,6 +11484,7 @@ impl Agent {
                     }
                 }
 
+                self.wake_soft_check_stop(run_had_tools);
                 self.apply_goal_marker(&final_content);
                 emit_assistant_ev(self, &final_content);
                 let mut stop_ev = json!({"reason": "done"});
@@ -11134,8 +11539,10 @@ impl Agent {
                 return self.stop_bad_transcript();
             }
             let n = calls.len();
+            run_had_tools = true;
             let mut results = Vec::with_capacity(n);
             let mut pending_images: Vec<(String, String)> = Vec::new();
+            let progress_before = self.advise_progress_fingerprint();
             for (i, call) in calls.iter().enumerate() {
                 let f = &call["function"];
                 let call_id = call["id"].as_str().unwrap_or("call_0").to_string();
@@ -11306,6 +11713,8 @@ impl Agent {
             for (id, out) in results {
                 self.push_msg(json!({"role": "tool", "tool_call_id": id, "content": out}));
             }
+            let progressed = self.advise_progress_fingerprint() != progress_before;
+            self.advise_after_tools(progressed);
             if !pending_images.is_empty() {
                 // tool messages carry text only, so images ride in a user message right after them
                 let mut parts =
@@ -12242,7 +12651,7 @@ fn sanitize_nib_agents_md_for_single_shot(body: &str) -> String {
     body.lines()
         .filter(|line| {
             let t = line.trim_start();
-            !t.starts_with("- **Self-Wake & Required Stop-Wake Decision**:")
+            !t.starts_with("- **Self-Wake & Required Stop-Wake Decision**")
                 && !t.starts_with("- **Idle is stopped**:")
                 && !t.starts_with("- **No repeatable crons (one-shot wake only)**:")
         })
@@ -24852,7 +25261,7 @@ next wake: in 45m (reason: accidental)"}, "finish_reason": "stop"}],
             "expected wait-for-jobs guidance: {sys_single}"
         );
         assert!(
-            !sys_single.contains("Whenever you stop, you MUST decide when to wake up next"),
+            !sys_single.contains("When you stop, end with one line: `next wake: in 45m"),
             "must omit mandatory wake prompt: {sys_single}"
         );
         assert!(
@@ -24907,7 +25316,7 @@ next wake: in 45m (reason: accidental)"}, "finish_reason": "stop"}],
         // Case C: persistent / daemon / interactive / external-scheduler mode keeps full Self-Wake instructions.
         ag1.single_shot = false;
         let sys_persistent = ag1.system_message();
-        assert!(sys_persistent.contains("Whenever you stop, you MUST decide when to wake up next"));
+        assert!(sys_persistent.contains("When you stop, end with one line: `next wake: in 45m"));
         assert!(sys_persistent.contains("**Self-Wake & Required Stop-Wake Decision**"));
         assert!(sys_persistent.contains("**Idle is stopped**"));
 
@@ -27691,4 +28100,177 @@ Keep builds green.
         assert!(note.contains("(original task kept)"), "handoff note mentions the original task: {note}");
         drop(tmp);
     }
+    fn adv_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nib-adv-{}-{}-{}", tag, now_ms(), std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn advise_condition_first_read_fires_once_and_custom_never() {
+        let dir = adv_tmp("firstread");
+        fs::write(dir.join("advise.json"), json!({
+            "plan": "1. read the code\n2. fix it",
+            "conditions": [
+                {"id": "first_read", "text": "after the first read"},
+                {"id": "custom_unsure", "text": "when unsure", "custom": true},
+                {"id": "before_close", "text": "before closing"}
+            ]
+        }).to_string()).unwrap();
+        let (doc, hash) = advise_load_doc(&dir).unwrap();
+        let sig = AdviseSignals { now_ms: 1000, first_read: false, ..Default::default() };
+        assert!(advise_due_lines(&dir, &doc, hash, &sig).is_empty(), "not before the first read");
+        let sig = AdviseSignals { now_ms: 2000, first_read: true, ..Default::default() };
+        let lines = advise_due_lines(&dir, &doc, hash, &sig);
+        assert_eq!(lines.len(), 1, "custom never fires; first_read fires: {lines:?}");
+        assert!(lines[0].starts_with("[advise] condition met: after the first read — call: advise hard \"<question>\""));
+        assert!(lines[0].contains("(plan: 1. read the code)"));
+        assert!(advise_due_lines(&dir, &doc, hash, &sig).is_empty(), "each condition fires once");
+        let sig2 = AdviseSignals { now_ms: 3000, first_read: true, before_close: true, ..Default::default() };
+        let l2 = advise_due_lines(&dir, &doc, hash, &sig2);
+        assert_eq!(l2.len(), 1);
+        assert!(l2[0].contains("before closing"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_no_progress_fires_at_n_and_resets_on_progress() {
+        let dir = adv_tmp("noprogress");
+        fs::write(dir.join("advise.json"), json!({
+            "plan": "keep going",
+            "conditions": [{"id": "no_progress_20", "text": "after 20 steps without progress", "n": 20}]
+        }).to_string()).unwrap();
+        let (doc, hash) = advise_load_doc(&dir).unwrap();
+        let st = json!({"advise_hash": hash, "fired": {}, "steps_no_progress": 19});
+        advise_save_state(&dir, &st);
+        let sig19 = AdviseSignals { now_ms: 1000, steps_no_progress: 19, ..Default::default() };
+        assert!(advise_due_lines(&dir, &doc, hash, &sig19).is_empty(), "19 < 20");
+        let sig20 = AdviseSignals { now_ms: 2000, steps_no_progress: 20, ..Default::default() };
+        let lines = advise_due_lines(&dir, &doc, hash, &sig20);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[advise] condition met: after 20 steps without progress"));
+        assert!(advise_due_lines(&dir, &doc, hash, &sig20).is_empty(), "fires once");
+        // advise_step increments while nothing changes and resets when a watched file changes
+        let dir2 = adv_tmp("steps");
+        fs::write(dir2.join("advise.json"), json!({
+            "plan": "keep going",
+            "conditions": [{"id": "no_progress_20", "text": "after 20 steps without progress", "n": 20}]
+        }).to_string()).unwrap();
+        let work = dir2.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "1").unwrap();
+        let fp1 = workspace_fingerprint(&work, 3);
+        assert_eq!(advise_step(&dir2, false), 1);
+        assert_eq!(advise_step(&dir2, false), 2);
+        assert_eq!(advise_step(&dir2, true), 0, "progress resets the counter");
+        fs::write(work.join("a.txt"), "22").unwrap();
+        assert_ne!(workspace_fingerprint(&work, 3), fp1, "a file change moves the fingerprint");
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_progress_ignores_shared_root_and_nib_state() {
+        // Agents run with cwd=/tmp and state in /tmp/.nib: writes by nib or by other agents there
+        // must not look like progress, otherwise no_progress can never fire.
+        let shared = adv_tmp("shared");
+        let state = shared.join(".nib");
+        let agent = state.join("agents/a");
+        fs::create_dir_all(&agent).unwrap();
+        let fp = || advise_progress_fingerprint_in(&agent, &shared, &state);
+        let before = fp();
+        fs::write(agent.join("events.jsonl"), "x").unwrap();
+        fs::write(shared.join("other-agent.log"), "x").unwrap();
+        assert_eq!(fp(), before, "noise in the shared root is not progress");
+        fs::write(agent.join("NOTES.md"), "found it").unwrap();
+        assert_ne!(fp(), before, "own notes are progress");
+        // a work folder of its own is watched, but never the .nib folder inside a tree
+        let work = adv_tmp("ownwork");
+        let fpw = || advise_progress_fingerprint_in(&agent, &work, &state);
+        let b = fpw();
+        fs::create_dir_all(work.join(".nib")).unwrap();
+        let wfp = workspace_fingerprint(&work, 3);
+        fs::write(work.join(".nib/x"), "1").unwrap();
+        assert_eq!(workspace_fingerprint(&work, 3), wfp);
+        fs::write(work.join("fix.rs"), "1").unwrap();
+        assert_ne!(fpw(), b, "a file in the own work folder is progress");
+        let _ = fs::remove_dir_all(&shared);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn advise_before_close_is_not_spent_on_a_nap() {
+        let now = 1_800_000_000_000u64;
+        let closing = |c: &str| advise_is_closing(c, parse_wake_decision_at(c, now).as_ref(), true);
+        assert!(!closing("Working.\n\nnext wake: in 45m (reason: check build)"));
+        assert!(!closing("Working."), "a missing line goes to the stop reminder, not to before_close");
+        assert!(closing("Done.\n\nnext wake: none (reason: finished)"));
+        assert!(closing("Done.\n<!-- GOAL_COMPLETE -->\nnext wake: in 45m (reason: x)"));
+        assert!(advise_is_closing("Done.", None, false), "a one-shot run closes at its only stop");
+    }
+
+    #[test]
+    fn advise_real_lead_fires_for_each_marker_line() {
+        let dir = adv_tmp("lead");
+        fs::write(dir.join("advise.json"), json!({
+            "plan": "p", "conditions": [{"id": "real_lead", "text": "at each real lead"}]
+        }).to_string()).unwrap();
+        let (doc, hash) = advise_load_doc(&dir).unwrap();
+        fs::write(dir.join("advise_lead.marker"), "2026-12-22T22:00:00Z lead-1\n").unwrap();
+        let sig = AdviseSignals { now_ms: 1000, lead_lines: advise_lead_lines(&dir), ..Default::default() };
+        assert_eq!(advise_due_lines(&dir, &doc, hash, &sig).len(), 1);
+        assert!(advise_due_lines(&dir, &doc, hash, &sig).is_empty(), "same lead line fires once");
+        fs::write(dir.join("advise_lead.marker"), "2026-12-22T22:00:00Z lead-1\n2026-12-22T22:05:00Z lead-2\n").unwrap();
+        let sig2 = AdviseSignals { now_ms: 2000, lead_lines: advise_lead_lines(&dir), ..Default::default() };
+        assert_eq!(advise_due_lines(&dir, &doc, hash, &sig2).len(), 1, "new lead line fires again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_plan_rewrite_rearms_conditions() {
+        let dir = adv_tmp("rearm");
+        fs::write(dir.join("advise.json"), json!({"plan": "one", "conditions": [{"id": "first_read", "text": "after the first read"}]}).to_string()).unwrap();
+        let (doc, hash) = advise_load_doc(&dir).unwrap();
+        let sig = AdviseSignals { now_ms: 1000, first_read: true, ..Default::default() };
+        assert_eq!(advise_due_lines(&dir, &doc, hash, &sig).len(), 1);
+        assert!(advise_due_lines(&dir, &doc, hash, &sig).is_empty());
+        // advise plan re-run writes a new advise.json -> new hash -> fired reset
+        fs::write(dir.join("advise.json"), json!({"plan": "two", "conditions": [{"id": "first_read", "text": "after the first read"}]}).to_string()).unwrap();
+        let (doc2, hash2) = advise_load_doc(&dir).unwrap();
+        assert_ne!(hash, hash2);
+        assert_eq!(advise_due_lines(&dir, &doc2, hash2, &sig).len(), 1, "rewritten plan re-arms");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_rule_soft_check_45m_boundary_and_reminder() {
+        let now = 1_000_000u64;
+        let min = 60_000u64;
+        assert!(!wake_stop_needs_reminder(now, Some(now + 20 * min), None, true), "wake within 45m is fine");
+        assert!(!wake_stop_needs_reminder(now, Some(now + 45 * min), None, true), "exactly 45m is fine");
+        assert!(wake_stop_needs_reminder(now, Some(now + 46 * min), None, true), "later than 45m needs notes/appointment");
+        assert!(wake_stop_needs_reminder(now, None, None, true), "no wake, no notes -> remind");
+        assert!(!wake_stop_needs_reminder(now, None, Some(now - 10 * min), true), "recent notes are fine");
+        assert!(!wake_stop_needs_reminder(now, None, None, false), "not mid-work -> no reminder");
+        let dir = adv_tmp("wake");
+        assert!(take_wake_reminder(&dir).is_none());
+        let mut st = advise_load_state(&dir);
+        st["wake_reminder"] = json!(true);
+        advise_save_state(&dir, &st);
+        let line = take_wake_reminder(&dir).unwrap();
+        assert_eq!(line, "[wake] last stop had neither a wake <=45m nor notes — pick one this time.");
+        assert!(take_wake_reminder(&dir).is_none(), "reminder shown once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_carries_wake_rule_and_advise_line() {
+        assert!(PROMPT.contains("When you stop, end with one line: `next wake: in 45m (reason: ...)`"));
+        assert!(PROMPT.contains("45 minutes is the most"));
+        assert!(PROMPT.contains("Never use sleep loops, cron or outside timers"));
+        assert!(PROMPT.contains("appointment"));
+        assert!(PROMPT.contains("[advise] condition met:"));
+    }
+
 }
