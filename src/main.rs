@@ -11218,36 +11218,38 @@ fn reap_stale_agents_with(
                 Some(r) => format!("[self-wake] {r}"),
                 None => format!("[self-wake] scheduled wake reached ({})", wake.wake_at),
             };
+            // Hold WAKE_LOCK across the clear + meta/registry sync (same as
+            // clear_wake_state_in) so a concurrent re-arm cannot slip between the
+            // file removal and the sync and get its new wake wiped from meta.
             let mut cleared = false;
             if let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) {
-                if let Some(cur) = read_wake_state(&dir) {
-                    if cur.token == wake.token {
-                        cleared = fs::remove_file(dir.join(WAKE_FILE)).is_ok();
+                let same = read_wake_state(&dir).is_some_and(|cur| cur.token == wake.token);
+                if same && fs::remove_file(dir.join(WAKE_FILE)).is_ok() {
+                    sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
+                    if let Ok(mut ev) = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("events.jsonl"))
+                    {
+                        let _ = writeln!(
+                            ev,
+                            "{}",
+                            json!({
+                                "t": now,
+                                "kind": "wake_fire",
+                                "source": "reap",
+                                "wake_at": wake.wake_at,
+                                "wake_at_ms": wake.wake_at_ms,
+                                "reason": wake.reason,
+                                "token": wake.token,
+                            })
+                        );
                     }
+                    cleared = true;
                 }
             }
             if !cleared {
                 continue;
-            }
-            sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
-            if let Ok(mut ev) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("events.jsonl"))
-            {
-                let _ = writeln!(
-                    ev,
-                    "{}",
-                    json!({
-                        "t": now,
-                        "kind": "wake_fire",
-                        "source": "reap",
-                        "wake_at": wake.wake_at,
-                        "wake_at_ms": wake.wake_at_ms,
-                        "reason": wake.reason,
-                        "token": wake.token,
-                    })
-                );
             }
             deliver(name, &msg);
             report.delivered.push(name.to_string());
@@ -25529,6 +25531,117 @@ Keep builds green.
             &mut |n: &str, m: &str| delivered.push((n.to_string(), m.to_string())),
         );
         assert!(again == ReapReport::default() && delivered.is_empty());
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_skips_delivery_when_wake_token_changed() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) = reaper_fixture(
+            "reap-token-deliver",
+            "rearmed",
+            0,
+            "stopped",
+            Some(now as i64 - 60_000),
+            Some("old wake"),
+        );
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<String> = Vec::new();
+        // Simulate the owner re-arming between the reaper's first read and the clear:
+        // wake_wait rewrites wake.json with a new token.
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|state_dir: &Path, name: &str| {
+                let d = agents_dir_in(state_dir).join(name);
+                let mut w = read_wake_state(&d).unwrap();
+                w.token = "tok-new".into();
+                w.reason = Some("new wake".into());
+                write_atomic(&d.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+                false
+            },
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        assert!(rep.delivered.is_empty() && rep.reaped.is_empty(), "{rep:?}");
+        assert!(delivered.is_empty(), "delivered: {delivered:?}");
+        // The new wake is untouched and no wake_fire event was logged.
+        let cur = read_wake_state(&dir).unwrap();
+        assert_eq!(cur.token, "tok-new");
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(!events.contains("wake_fire"), "{events}");
+        let _ = reg;
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_skips_rearm_when_wake_token_changed() {
+        let now = now_ms() as u64;
+        let (tmp, root, _reg, dir) = reaper_fixture(
+            "reap-token-rearm",
+            "moved",
+            0,
+            "stopped",
+            Some(now as i64 + 600_000),
+            Some("later wake"),
+        );
+        let state_dir = root.join(".nib");
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|state_dir: &Path, name: &str| {
+                let d = agents_dir_in(state_dir).join(name);
+                let mut w = read_wake_state(&d).unwrap();
+                w.token = "tok-new".into();
+                w.wake_at_ms += 600_000;
+                write_atomic(&d.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+                false
+            },
+            &mut |_: &str, _: &str| panic!("future wake must not be delivered"),
+        );
+        assert!(rep.rearmed.is_empty() && rep.delivered.is_empty(), "{rep:?}");
+        let cur = read_wake_state(&dir).unwrap();
+        assert_eq!(cur.token, "tok-new");
+        assert_eq!(cur.wake_at_ms, now + 1_200_000, "owner's newer wake must win");
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_reaper_overdue_delivery_clears_meta_and_registry_under_lock() {
+        let now = now_ms() as u64;
+        let (tmp, root, reg, dir) = reaper_fixture(
+            "reap-sync",
+            "overdue",
+            0,
+            "stopped",
+            Some(now as i64 - 60_000),
+            Some("ship it"),
+        );
+        // Put the stored wake fields into meta + registry, as a real armed wake has.
+        let w = read_wake_state(&dir).unwrap();
+        sync_wake_to_meta_and_registry(&root, &root.join(".nib"), &dir, "overdue", Some(&w), now);
+        assert!(registry_entry(&reg, "overdue").unwrap()["next_wake_at"].is_string());
+        let state_dir = root.join(".nib");
+        let mut delivered: Vec<String> = Vec::new();
+        let rep = reap_stale_agents_with(
+            &root,
+            &state_dir,
+            now,
+            None,
+            &|_, _| false,
+            &mut |n: &str, _| delivered.push(n.to_string()),
+        );
+        assert_eq!(rep.delivered, vec!["overdue".to_string()]);
+        assert_eq!(delivered, vec!["overdue".to_string()]);
+        assert!(!dir.join(WAKE_FILE).exists());
+        assert!(read_meta(&dir)["next_wake_at"].is_null(), "meta wake not cleared");
+        assert!(
+            registry_entry(&reg, "overdue").unwrap()["next_wake_at"].is_null(),
+            "registry wake not cleared"
+        );
         drop(tmp);
     }
 
