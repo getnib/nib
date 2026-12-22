@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v0.3.13
+
+- **Meter passthrough (#126, #129):** when the session has a meter, `nib` runs `nib-meter` next to `eta`/`scaffold` (`Some("meter") => cmd_external("nib-meter")`), with help lines and unit + integration tests (`meter_passthrough` 3 pass, 149 unit pass).
+
 ## v0.3.12
 
 - **Auto-handoff keeps the first user message (task) verbatim (#127):** when a run with no `goal.md` hits the context window, the first user message is no longer dropped; it is kept (capped at `keep_chars/2`, head-only truncation with a pointer) and the full original task is stashed in `handoff.md`. Tails and budgets are sized so the post-handoff transcript stays within `keep_chars`; integration test covers a 14K task on Windows' 32K command-line limit.
