@@ -3325,6 +3325,18 @@ fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -
     out
 }
 
+/// Head-only truncation on a char boundary (keeps no tail).
+fn truncate_head(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -9505,34 +9517,112 @@ impl Agent {
             .unwrap_or_default();
         let goal = fs::read_to_string(self.dir.join("goal.md")).unwrap_or_default();
         let wake_reason = self.cfg["next_wake_reason"].as_str().unwrap_or("").to_string();
-        let handoff = format!(
-            "# Handoff (auto, context {:.0}% full)\n\nGoal:\n{}\n\nNext wake reason: {}\n\nLast assistant message (tail):\n{}\n",
-            old_pct,
-            truncate(&goal, 2000),
-            wake_reason,
-            truncate(&last_assistant, 4000)
-        );
-        write_atomic(&self.dir.join("handoff.md"), &handoff);
         let mut start = 0usize;
         let mut new_msgs: Vec<Value> = Vec::new();
         while start < self.msgs.len() && self.msgs[start]["role"] == "system" {
             new_msgs.push(self.msgs[start].clone());
             start += 1;
         }
+        // The first user message is the task (bench / production runs may have no
+        // goal.md): keep it within budget when older turns are dropped. It may use
+        // at most half of keep_chars (truncated head beyond that); the tail fills
+        // only what is left, so the post-handoff size stays <= keep_chars (~win/2 tokens).
+        let first_user = self.msgs.iter().find(|m| m["role"] == "user").cloned();
+        let mut kept_fu: Option<Value> = None;
+        let mut fu_status = "none";
+        let mut fu_full_text: Option<String> = None;
+        if let Some(fu) = first_user.as_ref() {
+            let fu_budget = keep_chars / 2;
+            let fu_text = fu["content"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| fu["content"].to_string());
+            let full = fu.to_string().len();
+            if full <= fu_budget {
+                kept_fu = Some(fu.clone());
+                fu_status = "kept";
+            } else if fu_budget > 0 {
+                const MARK: &str = "\u{2026}[task truncated in handoff; full text in handoff.md]";
+                // Head-only truncation (not truncate()'s head+tail) so the kept
+                // message starts with the task head and stays within fu_budget.
+                let mut m = fu.clone();
+                let mut budget = fu_budget.saturating_sub(MARK.len() + 16).max(1);
+                loop {
+                    m["content"] = json!(format!("{}{}", truncate_head(&fu_text, budget), MARK));
+                    let got = m.to_string().len();
+                    if got <= fu_budget || budget <= 1 {
+                        break;
+                    }
+                    budget = budget.saturating_sub(got - fu_budget + 8).max(1);
+                }
+                kept_fu = Some(m);
+                fu_status = "truncated";
+                fu_full_text = Some(fu_text);
+            }
+        }
+        let handoff = {
+            let mut h = format!(
+                "# Handoff (auto, context {:.0}% full)\n\nGoal:\n{}\n\nNext wake reason: {}\n\nLast assistant message (tail):\n{}\n",
+                old_pct,
+                truncate(&goal, 2000),
+                wake_reason,
+                truncate(&last_assistant, 4000)
+            );
+            if let Some(full_task) = fu_full_text.as_ref() {
+                // The truncated first user message points here: keep the full original
+                // task on disk (capped at 200KB), before the transcript is compacted.
+                const ORIG_CAP: usize = 200_000;
+                let body = if full_task.len() > ORIG_CAP {
+                    format!(
+                        "{}\n[... original task truncated at 200KB in handoff.md ...]",
+                        truncate_head(full_task, ORIG_CAP)
+                    )
+                } else {
+                    full_task.clone()
+                };
+                h.push_str(&format!(
+                    "\n## Original task (full, captured at handoff)\n\n{}\n",
+                    body
+                ));
+            }
+            h
+        };
+        write_atomic(&self.dir.join("handoff.md"), &handoff);
+        let fu_chars = kept_fu.as_ref().map(|m| m.to_string().len()).unwrap_or(0);
+        let tail_budget = keep_chars.saturating_sub(fu_chars);
         let mut tail: Vec<Value> = Vec::new();
         let mut size = 0usize;
         for m in self.msgs[start..].iter().rev() {
             let s = m.to_string().len();
-            if !tail.is_empty() && size + s > keep_chars {
+            if !tail.is_empty() && size + s > tail_budget {
                 break;
             }
             tail.push(m.clone());
             size += s;
         }
         tail.reverse();
+        // If the original first user message is already in the kept tail, don't
+        // add a second copy (and the tail alone owns the budget).
+        if let (Some(fu), Some(orig)) = (kept_fu.as_ref(), first_user.as_ref()) {
+            if tail.iter().any(|m| m == orig || m == fu) {
+                kept_fu = None;
+                fu_status = "in_tail";
+            }
+        }
+        if let Some(fu) = kept_fu {
+            size += fu_chars;
+            new_msgs.push(fu);
+        }
+        let task_note = if fu_status == "kept" {
+            " (original task kept)"
+        } else if fu_status == "truncated" {
+            " (original task kept as truncated head)"
+        } else {
+            ""
+        };
         new_msgs.push(json!({"role": "user", "content": format!(
-            "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
-            old_pct, win, self.ctx, size / 4, self.dir.join("handoff.md").display(), self.dir.display())}));
+            "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
+            old_pct, win, self.ctx, size / 4, task_note, self.dir.join("handoff.md").display(), self.dir.display())}));
         new_msgs.extend(tail);
         self.msgs = new_msgs;
         self.disk = transcript_to_jsonl(&self.msgs);
@@ -9541,7 +9631,12 @@ impl Agent {
         self.compacted_since_usage = true;
         self.event(
             "auto_handoff",
-            json!({"from_pct": old_pct, "kept_tokens": size / 4, "window": win}),
+            json!({
+                "from_pct": old_pct,
+                "kept_tokens": size / 4,
+                "window": win,
+                "kept_first_user": fu_status
+            }),
         );
         true
     }
@@ -26006,6 +26101,145 @@ Keep builds green.
         let w = read_wake_state(&dir).expect("existing wake kept");
         assert_eq!(w.wake_at_ms, future);
         assert_eq!(w.reason.as_deref(), Some("follow up"));
+        drop(tmp);
+    }
+
+    #[test]
+    fn auto_handoff_keeps_first_user_message_without_goal_md() {
+        let tmp = TempDir::new("handoff-first-user");
+        let dir = tmp.0.join("agent");
+        let task = "TASK: build the widget exactly as specified in /tmp/spec-widget.md";
+        let mut msgs = vec![
+            json!({"role": "system", "content": "You are nib."}),
+            json!({"role": "user", "content": task}),
+        ];
+        for i in 0..40 {
+            msgs.push(json!({"role": "assistant", "content": format!("step {i} {}", "a".repeat(200))}));
+            msgs.push(json!({"role": "user", "content": format!("tool result {i} {}", "r".repeat(200))}));
+        }
+        msgs.push(json!({"role": "assistant", "content": "last assistant message"}));
+        let mut agent = test_agent(dir.clone(), json!({"context_window": 4000}), msgs);
+        agent.ctx = 4000;
+        assert!(!dir.join("goal.md").exists());
+        assert!(agent.auto_handoff_if_over_cap());
+        assert_eq!(agent.msgs[0]["role"], "system");
+        assert_eq!(agent.msgs[1]["role"], "user");
+        assert_eq!(agent.msgs[1]["content"], task, "first user message must survive verbatim");
+        assert!(
+            agent.msgs.iter().any(|m| m["content"] == "last assistant message"),
+            "recent tail must be kept"
+        );
+        assert!(
+            !agent.msgs.iter().any(|m| m["content"].as_str().is_some_and(|c| c.starts_with("tool result 0 "))),
+            "older turns must still be dropped"
+        );
+        assert!(dir.join("handoff.md").exists());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert!(disk.contains(task), "first user message must be written to the compacted transcript");
+        // Only the one verbatim copy is present.
+        assert_eq!(agent.msgs.iter().filter(|m| m["content"] == task).count(), 1);
+        // Compaction already happened: a second call is a no-op.
+        assert!(!agent.auto_handoff_if_over_cap());
+        drop(tmp);
+    }
+
+    #[test]
+    fn auto_handoff_does_not_duplicate_first_user_message_when_tail_keeps_it() {
+        let tmp = TempDir::new("handoff-first-user-nodup");
+        let dir = tmp.0.join("agent");
+        let task = "TASK: short transcript";
+        let msgs = vec![
+            json!({"role": "system", "content": "You are nib."}),
+            json!({"role": "user", "content": task}),
+            json!({"role": "assistant", "content": "working"}),
+        ];
+        let mut agent = test_agent(dir.clone(), json!({"context_window": 4000}), msgs);
+        agent.ctx = 4000;
+        assert!(agent.auto_handoff_if_over_cap());
+        assert_eq!(
+            agent.msgs.iter().filter(|m| m["content"] == task).count(),
+            1,
+            "first user message appears once when it is already in the kept tail"
+        );
+        drop(tmp);
+    }
+
+    #[test]
+    fn auto_handoff_truncates_oversized_first_user_message_within_budget() {
+        let tmp = TempDir::new("handoff-first-user-big");
+        let dir = tmp.0.join("agent");
+        let win: usize = 4000;
+        let keep_chars = (win / 2) * 4;
+        let head = "TASK-HEAD-MARKER: build the widget; ";
+        let task = format!("{}{}", head, "x".repeat(3 * keep_chars));
+        let mut msgs = vec![
+            json!({"role": "system", "content": "You are nib."}),
+            json!({"role": "user", "content": task}),
+        ];
+        for i in 0..5 {
+            msgs.push(json!({"role": "assistant", "content": format!("step {i} {}", "a".repeat(200))}));
+            msgs.push(json!({"role": "user", "content": format!("tool result {i} {}", "r".repeat(200))}));
+        }
+        msgs.push(json!({"role": "assistant", "content": "last assistant message"}));
+        let mut agent = test_agent(dir.clone(), json!({"context_window": win}), msgs);
+        agent.ctx = win as u64;
+        assert!(agent.auto_handoff_if_over_cap());
+        let total: usize = agent.msgs.iter().map(|m| m.to_string().len()).sum();
+        assert!(
+            total / 4 < win,
+            "post-handoff tokens must stay under the window (got {} tokens, win {win})",
+            total / 4
+        );
+        let fu = &agent.msgs[1];
+        assert_eq!(fu["role"], "user");
+        let c = fu["content"].as_str().unwrap();
+        assert!(c.starts_with(head), "truncated task must start with the task head: {:.60}", &c[..60.min(c.len())]);
+        assert!(c.contains("task truncated in handoff; full text in handoff.md"), "truncation marker present");
+        let handoff_md = fs::read_to_string(dir.join("handoff.md")).unwrap();
+        assert!(
+            handoff_md.contains("## Original task (full, captured at handoff)"),
+            "handoff.md records the original task heading"
+        );
+        assert!(handoff_md.contains(&task), "full original task text is preserved in handoff.md");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let ev: Value = evs
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v["kind"] == "auto_handoff")
+            .expect("auto_handoff event recorded");
+        assert_eq!(ev["kept_first_user"], "truncated", "handoff event reports the truncation");
+        // Full original text is still on disk in the pre-compaction transcript? It is in the handoff-compacted transcript only if kept; the task itself is truncated in msgs but the marker tells where the full text was.
+        assert!(!agent.auto_handoff_if_over_cap(), "second auto_handoff must be a no-op");
+        // Kept tail fits in what was left of keep_chars.
+        assert!(agent.msgs.iter().any(|m| m["content"] == "last assistant message"));
+        drop(tmp);
+    }
+
+    #[test]
+    fn auto_handoff_keeps_short_first_user_message_verbatim_and_sized_tail() {
+        let tmp = TempDir::new("handoff-first-user-short");
+        let dir = tmp.0.join("agent");
+        let win: usize = 4000;
+        let keep_chars = (win / 2) * 4;
+        let task = "TASK: short but present";
+        let mut msgs = vec![
+            json!({"role": "system", "content": "You are nib."}),
+            json!({"role": "user", "content": task}),
+        ];
+        for i in 0..40 {
+            msgs.push(json!({"role": "assistant", "content": format!("step {i} {}", "a".repeat(200))}));
+            msgs.push(json!({"role": "user", "content": format!("tool result {i} {}", "r".repeat(200))}));
+        }
+        msgs.push(json!({"role": "assistant", "content": "last assistant message"}));
+        let mut agent = test_agent(dir.clone(), json!({"context_window": win}), msgs);
+        agent.ctx = win as u64;
+        assert!(agent.auto_handoff_if_over_cap());
+        assert_eq!(agent.msgs[1]["content"], task, "short task kept verbatim");
+        let total: usize = agent.msgs.iter().map(|m| m.to_string().len()).sum();
+        assert!(total / 4 < win, "post-handoff tokens under the window");
+        assert!(total <= keep_chars + 4000, "tail budget respected");
+        let note = agent.msgs[2]["content"].as_str().unwrap().to_string();
+        assert!(note.contains("(original task kept)"), "handoff note mentions the original task: {note}");
         drop(tmp);
     }
 }
