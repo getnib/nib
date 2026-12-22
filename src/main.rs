@@ -1535,6 +1535,16 @@ fn die(msg: &str) -> ! {
     process::exit(1)
 }
 
+/// Stable short hash (fnv-1a 64-bit, hex) for local change detection.
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 fn write_atomic(path: &Path, data: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -2967,6 +2977,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "no_tools": false,
         "context_window": 150000,
         "context_warn_pct": 67,
+        // Freeze the system message per agent (system_prompt.json beside the transcript): rule or
+        // skill edits are appended once as a normal message and taken into the front only at a compaction.
+        "freeze_system_prompt": true,
         "require_wake_decision": get_env("NIB_REQUIRE_WAKE_DECISION")
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => Some(false),
@@ -6906,6 +6919,58 @@ fn recent_notes_ms(dir: &Path) -> Option<u64> {
     best
 }
 
+/// The provider keeps a prompt cached for one hour.
+const PROMPT_CACHE_MS: u64 = 60 * 60 * 1000;
+/// Below this a cold read costs well under a cent; shortening is not worth a lost detail.
+const COLD_WAKE_MIN_TOKENS: u64 = 40_000;
+const COLD_WAKE_KEEP_TOKENS: usize = 20_000;
+const COLD_WAKE_NOTES_CHARS: usize = 12_000;
+
+/// Time of the last model reply in events.jsonl (reads the tail only).
+fn last_model_turn_ms(dir: &Path) -> u64 {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(dir.join("events.jsonl")) else {
+        return 0;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(4_000_000)));
+    let mut raw = Vec::new();
+    if f.read_to_end(&mut raw).is_err() {
+        return 0;
+    }
+    String::from_utf8_lossy(&raw)
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"assistant\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|e| e["kind"] == "assistant")
+        .and_then(|e| e["t"].as_u64())
+        .unwrap_or(0)
+}
+
+/// Path and text of the agent's most recently changed notes file.
+fn newest_notes(dir: &Path) -> (String, String) {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.contains("notes") || name.contains("transcript") {
+            continue;
+        }
+        if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+            if best.as_ref().is_none_or(|(b, _)| t > *b) {
+                best = Some((t, e.path()));
+            }
+        }
+    }
+    match best {
+        Some((_, p)) => {
+            let text = fs::read_to_string(&p).unwrap_or_default();
+            (p.display().to_string(), text)
+        }
+        None => (String::new(), String::new()),
+    }
+}
+
 /// Take (and clear) the pending one-line wake reminder, if any.
 fn take_wake_reminder(dir: &Path) -> Option<String> {
     let mut st = advise_load_state(dir);
@@ -8199,6 +8264,168 @@ impl Agent {
         }
     }
 
+    /// File beside the transcript holding the frozen system message and pending rule change.
+    fn system_prompt_path(&self) -> PathBuf {
+        self.dir.join("system_prompt.json")
+    }
+
+    /// Hashes of every file that feeds system_message(): prompt.md, AGENTS.md/CLAUDE.md in the
+    /// roots agents_md_block reads, and every SKILL.md find_skills_in loads.
+    fn system_prompt_file_hashes(&self) -> BTreeMap<String, String> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        let push = |p: PathBuf, files: &mut Vec<PathBuf>| {
+            if p.is_file() && !files.contains(&p) {
+                files.push(p);
+            }
+        };
+        push(self.state_dir.join("prompt.md"), &mut files);
+        push(self.root.join(".nib/prompt.md"), &mut files);
+        let mut roots = vec![
+            self.root.clone(),
+            self.root.join(".agents"),
+            self.root.join(".nib"),
+            self.state_dir.clone(),
+            self.cwd.clone(),
+            self.dir.clone(),
+        ];
+        if let Some(wd) = self.work_dir.as_ref() {
+            roots.push(wd.clone());
+        }
+        if let Some(h) = home_dir() {
+            roots.push(h.clone());
+            roots.push(h.join(".agents"));
+            roots.push(h.join(".nib"));
+        }
+        for r in roots {
+            for n in ["AGENTS.md", "CLAUDE.md"] {
+                push(r.join(n), &mut files);
+            }
+        }
+        if self.cfg["skills"].as_str() != Some("off") {
+            for (_n, _d, p) in find_skills_in(
+                &self.root,
+                &self.state_dir,
+                home_dir().as_deref(),
+                &self.cfg["skills"],
+            ) {
+                push(p, &mut files);
+            }
+        }
+        let mut out = BTreeMap::new();
+        for p in files {
+            if let Ok(b) = fs::read(&p) {
+                out.insert(p.display().to_string(), fnv1a64_hex(&b));
+            }
+        }
+        out
+    }
+
+    /// The frozen system message for this agent, if one was saved.
+    fn frozen_system_prompt_text(&self) -> Option<String> {
+        let raw = fs::read_to_string(self.system_prompt_path()).ok()?;
+        let doc: Value = serde_json::from_str(&raw).ok()?;
+        doc["system"].as_str().map(String::from)
+    }
+
+    /// Freeze the system message on first use; when a rule or skill file changes, keep the frozen
+    /// system at the front, append the changed text ONCE as a normal user message at the end, and
+    /// log system_prompt_changed with the changed file name. The new text enters the front only
+    /// when a compaction adopts it (`adopt_current_system_prompt`), so the prompt-cache prefix
+    /// stays byte-identical across restarts inside the 1-hour cache window.
+    fn sync_system_prompt(&mut self) {
+        if self.ephemeral || self.cfg["freeze_system_prompt"].as_bool() == Some(false) {
+            return;
+        }
+        let fresh = self.system_message();
+        let fresh_hash = fnv1a64_hex(fresh.as_bytes());
+        let files = self.system_prompt_file_hashes();
+        let path = self.system_prompt_path();
+        let mut doc: Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        if !doc.is_object() || !doc["system"].is_string() {
+            let d = json!({"system": fresh, "hash": fresh_hash, "files": files, "frozen_at_ms": now_ms() as u64});
+            write_atomic(&path, &d.to_string());
+            return;
+        }
+        if doc["system"].as_str() == Some(fresh.as_str()) {
+            if !doc["pending_hash"].is_null() {
+                // The edit was taken back: the text at the front is right again.
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.retain(|k, _| !k.starts_with("pending"));
+                }
+                doc["files"] = json!(files);
+                write_atomic(&path, &doc.to_string());
+                self.event("system_prompt_changed", json!({"reverted": true, "new_hash": fresh_hash}));
+                self.push_msg(json!({"role": "user", "content":
+                    "[nib] The change to your system message was taken back. Follow the system message at the top again, not the later version shown in this conversation."}));
+                return;
+            }
+            if doc["files"] != json!(files) {
+                doc["files"] = json!(files);
+                write_atomic(&path, &doc.to_string());
+            }
+            return;
+        }
+        if doc["pending_hash"].as_str() == Some(fresh_hash.as_str()) {
+            return; // this change was already appended once
+        }
+        let old_files = doc["files"].as_object().cloned().unwrap_or_default();
+        let mut changed: Vec<String> = Vec::new();
+        for (k, v) in files.iter() {
+            if old_files.get(k).and_then(|x| x.as_str()) != Some(v.as_str()) {
+                changed.push(k.clone());
+            }
+        }
+        for k in old_files.keys() {
+            if !files.contains_key(k) {
+                changed.push(k.clone());
+            }
+        }
+        changed.sort();
+        changed.dedup();
+        let file = changed.first().cloned().unwrap_or_else(|| "unknown".to_string());
+        self.event(
+            "system_prompt_changed",
+            json!({"file": file, "files": changed, "old_hash": doc["hash"], "new_hash": fresh_hash, "frozen": true}),
+        );
+        let names = if changed.is_empty() { "unknown".to_string() } else { changed.join(", ") };
+        self.push_msg(json!({
+            "role": "user",
+            "content": format!(
+                "[nib] system prompt changed at {} (changed file: {}). Your system message stays frozen until your next compaction; the new text is below and takes effect in full then.
+
+{}",
+                format_iso_utc(now_ms() as u64, false), names, fresh
+            )
+        }));
+        doc["pending"] = json!(fresh);
+        doc["pending_hash"] = json!(fresh_hash);
+        doc["pending_files"] = json!(files);
+        doc["pending_at_ms"] = json!(now_ms() as u64);
+        write_atomic(&path, &doc.to_string());
+    }
+
+    /// A compaction makes the rest be read as new anyway, so the current rules and skills go to the front.
+    fn adopt_current_system_prompt(&mut self) {
+        let path = self.system_prompt_path();
+        let Some(old) = self.frozen_system_prompt_text() else {
+            return;
+        };
+        let fresh = self.system_message();
+        let hash = fnv1a64_hex(fresh.as_bytes());
+        let changed = old != fresh;
+        let doc = json!({
+            "system": fresh, "hash": hash, "files": self.system_prompt_file_hashes(),
+            "frozen_at_ms": now_ms() as u64
+        });
+        write_atomic(&path, &doc.to_string());
+        if changed {
+            self.event("system_prompt_adopted", json!({"hash": hash}));
+        }
+    }
+
     /// What goes to the model: the system message, then the conversation in
     /// the shape this provider takes. The transcript itself is not changed.
     fn request_messages(&self) -> Vec<Value> {
@@ -8227,10 +8454,10 @@ impl Agent {
                 }
             }
         }
-        msgs.insert(
-            0,
-            json!({"role": "system", "content": self.system_message()}),
-        );
+        let sys = self
+            .frozen_system_prompt_text()
+            .unwrap_or_else(|| self.system_message());
+        msgs.insert(0, json!({"role": "system", "content": sys}));
         msgs
     }
 
@@ -10321,8 +10548,55 @@ impl Agent {
         if win == 0 || self.ctx == 0 || (self.ctx as usize) < win {
             return false;
         }
+        self.handoff_transcript((win / 2).saturating_mul(4), None);
+        true
+    }
+
+    /// When this agent last had a turn, from its own events (0 = never).
+    fn last_turn_ms(&self) -> u64 {
+        last_model_turn_ms(&self.dir)
+    }
+
+    /// Coming back after more than an hour, the provider has dropped the cached prompt and the whole
+    /// memory is paid as new. So before the first paid read: keep the full transcript on disk, then
+    /// go on with the task, the agent's notes and its last turns. Agents with a small memory, agents
+    /// whose model runs through a command (their session lives there) and `cold_wake_compact: false`
+    /// are left alone.
+    fn compact_before_cold_read(&mut self, last_turn_ms: u64) -> bool {
+        if self.single_shot
+            || self.ephemeral
+            || self.cfg["cold_wake_compact"].as_bool() == Some(false)
+            || parse_model_cmd(&self.cfg["model_cmd"]).is_some()
+        {
+            return false;
+        }
+        let now = now_ms() as u64;
+        if last_turn_ms == 0 || now.saturating_sub(last_turn_ms) < PROMPT_CACHE_MS {
+            return false;
+        }
+        let min_ctx = self.cfg["cold_wake_min_tokens"].as_u64().unwrap_or(COLD_WAKE_MIN_TOKENS);
+        let chars: usize = self.msgs.iter().map(|m| m.to_string().len()).sum();
+        if ((chars / 4) as u64) < min_ctx {
+            return false;
+        }
+        let backup = self.dir.join(format!("transcript.pre_cold_{now}.jsonl"));
+        if fs::write(&backup, transcript_to_jsonl(&self.msgs)).is_err() {
+            return false; // never shorten what could not be saved first
+        }
+        self.ctx = (chars / 4) as u64;
+        let idle_min = now.saturating_sub(last_turn_ms) / 60_000;
+        self.handoff_transcript(
+            COLD_WAKE_KEEP_TOKENS * 4,
+            Some((idle_min, backup.display().to_string())),
+        );
+        true
+    }
+
+    /// Shorten the transcript to about `keep_chars`. `cold` = (idle minutes, backup path) for a late
+    /// wake; None = the context window is full.
+    fn handoff_transcript(&mut self, keep_chars: usize, cold: Option<(u64, String)>) {
+        let win = self.cfg["context_window"].as_u64().unwrap_or(0) as usize;
         let old_pct = self.ctx_pct();
-        let keep_chars = (win / 2).saturating_mul(4);
         let last_assistant = self
             .msgs
             .iter()
@@ -10440,9 +10714,21 @@ impl Agent {
         } else {
             ""
         };
+        if let Some((idle_min, backup)) = cold.as_ref() {
+            let (notes_path, notes) = newest_notes(&self.dir);
+            let notes_text = if notes.trim().is_empty() {
+                "You left no notes; look things up in the saved transcript before you repeat work.".to_string()
+            } else {
+                format!("Your notes ({notes_path}):\n{}", truncate(&notes, COLD_WAKE_NOTES_CHARS))
+            };
+            new_msgs.push(json!({"role": "user", "content": format!(
+                "[nib] You were away for {idle_min} minutes, so your memory was no longer free to read. nib shortened it from {} to about {} tokens before this turn{}. Nothing is lost: the full transcript is {backup}; search it with grep when you need a detail.\n\n{notes_text}",
+                self.ctx, size / 4, task_note)}));
+        } else {
         new_msgs.push(json!({"role": "user", "content": format!(
             "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
             old_pct, win, self.ctx, size / 4, task_note, self.dir.join("handoff.md").display(), self.dir.display())}));
+        }
         new_msgs.extend(tail);
         // The tail can start in the middle of a tool call pair; repair it
         // before it is persisted so transcript.jsonl itself is never orphaned.
@@ -10453,15 +10739,17 @@ impl Agent {
         self.ctx = (size / 4) as u64;
         self.compacted_since_usage = true;
         self.event(
-            "auto_handoff",
+            if cold.is_some() { "cold_wake_compact" } else { "auto_handoff" },
             json!({
                 "from_pct": old_pct,
                 "kept_tokens": size / 4,
                 "window": win,
-                "kept_first_user": fu_status
+                "kept_first_user": fu_status,
+                "idle_min": cold.as_ref().map(|c| c.0),
+                "backup": cold.as_ref().map(|c| c.1.clone())
             }),
         );
-        true
+        self.adopt_current_system_prompt();
     }
 
     fn call_model(&mut self) -> Result<(Value, bool), String> {
@@ -10916,6 +11204,8 @@ impl Agent {
         };
         let mut reverted_edit = false;
         let mut run_had_tools = false;
+        let mut cold_checked = false;
+        let last_turn_ms = self.last_turn_ms();
         loop {
             if self.handle_interrupt() {
                 return 130;
@@ -10924,6 +11214,12 @@ impl Agent {
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
             }
+            if !cold_checked {
+                cold_checked = true;
+                self.compact_before_cold_read(last_turn_ms);
+            }
+            // Frozen system message: freeze on first use; a rule/skill edit is appended once.
+            self.sync_system_prompt();
             // Advisor plan conditions: one-line reminder when one is met, no block.
             self.advise_tick();
             // Soft deadline: once at 75% of deadline_s, tell the model to write deliverables now.
@@ -27972,6 +28268,123 @@ Keep builds green.
             thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(fired.trim(), "-n woken [self-wake] do thing", "launcher args: {fired:?}");
+    }
+
+    fn cold_agent(tag: &str, cfg: Value, idle_ms: u64) -> (std::path::PathBuf, Agent) {
+        let dir = adv_tmp(tag);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "TASK: keep the books"}),
+        ];
+        for i in 0..200 {
+            msgs.push(json!({"role": "assistant", "content": format!("step {i} {}", "w ".repeat(600))}));
+        }
+        msgs.push(json!({"role": "user", "content": "NEW MESSAGE: what is the total?"}));
+        let now = now_ms() as u64;
+        let events = [
+            json!({"kind": "assistant", "t": now - idle_ms}),
+            json!({"kind": "stop", "t": now}),
+        ];
+        fs::write(dir.join("events.jsonl"), transcript_to_jsonl(&events)).unwrap();
+        let mut c = json!({"context_window": 1_000_000});
+        for (k, v) in cfg.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let agent = test_agent(dir.clone(), c, msgs);
+        (dir, agent)
+    }
+
+    #[test]
+    fn cold_wake_shortens_before_the_paid_read_and_loses_nothing() {
+        let (dir, mut a) = cold_agent("cold", json!({}), 61 * 60_000);
+        fs::write(dir.join("NOTES.md"), "total so far: 42 dollars").unwrap();
+        let before = a.msgs.clone();
+        let last = a.last_turn_ms();
+        assert!(a.compact_before_cold_read(last));
+        let text = transcript_to_jsonl(&a.msgs);
+        assert!(text.len() / 4 < 25_000, "{}", text.len() / 4);
+        assert_eq!(a.msgs[0]["content"], "sys");
+        assert!(text.contains("TASK: keep the books") && text.contains("total so far: 42 dollars"));
+        assert_eq!(
+            a.msgs.last().unwrap()["content"],
+            "NEW MESSAGE: what is the total?"
+        );
+        assert!(text.contains("away for 61 minutes"));
+        let backup = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("transcript.pre_cold_"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(backup.path()).unwrap(),
+            transcript_to_jsonl(&before)
+        );
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), text);
+        assert!(fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .contains("cold_wake_compact"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_wake_leaves_warm_small_command_and_disabled_agents_alone() {
+        for (tag, cfg, idle) in [
+            ("warm", json!({}), 59 * 60_000),
+            ("small", json!({"cold_wake_min_tokens": 1_000_000}), 90 * 60_000),
+            ("cmd", json!({"model_cmd": ["/bin/true"]}), 90 * 60_000),
+            ("off", json!({"cold_wake_compact": false}), 90 * 60_000),
+        ] {
+            let (dir, mut a) = cold_agent(tag, cfg, idle);
+            let before = a.msgs.clone();
+            let last = a.last_turn_ms();
+            assert!(!a.compact_before_cold_read(last), "{tag}");
+            assert_eq!(a.msgs, before, "{tag}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn system_prompt_is_frozen_and_a_rule_edit_is_appended_once_until_compaction() {
+        let tmp = TempDir::new("sys-freeze");
+        let root = &tmp.0;
+        let dir = root.join(".nib/agents/frz");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join(".nib/prompt.md"), "RULES v1").unwrap();
+        let mut ag = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "go"})]);
+        ag.registry = root.join(".nib/agents.jsonl");
+        ag.sync_system_prompt();
+        assert!(dir.join("system_prompt.json").is_file(), "system message frozen on first use");
+        let sys1 = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
+        assert!(sys1.contains("RULES v1"));
+        // a rule edit: the frozen front stays byte-identical; changed text is appended once at the end
+        fs::write(root.join(".nib/prompt.md"), "RULES v2").unwrap();
+        ag.sync_system_prompt();
+        let req = ag.request_messages();
+        assert_eq!(req[0]["content"].as_str().unwrap(), sys1.as_str(), "front must stay frozen");
+        let last = req.last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(last.contains("system prompt changed") && last.contains("RULES v2"), "{last}");
+        assert!(last.contains("prompt.md"), "changed file name in the message: {last}");
+        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(evs.contains("system_prompt_changed"), "evs={evs}");
+        assert!(evs.contains("prompt.md"), "evs={evs}");
+        let n_before = ag.msgs.len();
+        ag.sync_system_prompt();
+        assert_eq!(ag.msgs.len(), n_before, "the change is appended only once");
+        // taking the edit back is said once; editing again is appended again
+        fs::write(root.join(".nib/prompt.md"), "RULES v1").unwrap();
+        ag.sync_system_prompt();
+        ag.sync_system_prompt();
+        assert_eq!(ag.msgs.len(), n_before + 1);
+        assert!(ag.msgs.last().unwrap()["content"].as_str().unwrap().contains("taken back"));
+        fs::write(root.join(".nib/prompt.md"), "RULES v2").unwrap();
+        ag.sync_system_prompt();
+        assert_eq!(ag.msgs.len(), n_before + 2);
+        // a compaction puts the current text into the front
+        ag.adopt_current_system_prompt();
+        let sys2 = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
+        assert!(sys2.contains("RULES v2"), "{sys2}");
+        assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default().contains("system_prompt_adopted"));
     }
 
     #[test]

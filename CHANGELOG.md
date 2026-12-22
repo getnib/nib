@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.3.21 (2026-12-22)
+
+- **Shorter memory before a late wake:** an agent that comes back after more than an hour used to pay for its whole memory again, because the prompt cache had ended. nib now shortens it before the first paid read, from 40,000 tokens up: the task, the agent's newest notes file and about the last 20,000 tokens stay, and the full transcript is saved first as `transcript.pre_cold_<ms>.jsonl` in the agent folder. The agent is told how long it was away and where the full transcript is. Agents that wake within an hour, one-shot runs and agents with a `model_cmd` are not touched. Settings: `cold_wake_compact` (false turns it off), `cold_wake_min_tokens`.
+- **Frozen system message:** the system message is kept per agent in `system_prompt.json`. A rule or skill edit no longer changes the front of the prompt, which made the whole memory be read uncached. The new text is appended once at the end (`system_prompt_changed` names the files) and moves to the front at the next compaction (`system_prompt_adopted`). `freeze_system_prompt: false` turns it off.
+
 ## v0.3.20 (2026-12-22)
 
 - **Advisor reminder stays on one line with a long plan (#147):** the `[advise] condition met: ...` reminder line is no longer truncated into its plan (a long plan used to split the reminder over three lines via the cut marker); the plan is flattened and shortened to keep one line.
