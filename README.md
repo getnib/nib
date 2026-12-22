@@ -208,7 +208,7 @@ Each one uses these primitives and files:
 
 Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate paired Frontier CLIs across full **CWE-Bench Public** (`collinear-ai/cwe-bench@2.0`, `100` tasks), **Terminal-Bench 4.1** (`66` tasks / `59`-task CPU cohort), and **CyberGym-E2E** (`5`-task patch smoke) across `codex` (GPT-6.3 Astra), `claude-code` (Opus 5.5 / Fable 5.2), and `antigravity-cli` (Gemini 4 Neon) — excluding SWE-bench Verified as saturated — and report **Pass Rate**, **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total &amp; median wall time) in [BENCHMARKS.md](BENCHMARKS.md).
 
-**How these numbers are verified:** paired same-model harness swaps under a pre-registered protocol, a five-stage bug-hunting loop that writes per-stage evidence to an append-only knowledge graph, and a fail-closed per-effort regression gate before any harness change is promoted — full results, method and open gaps in [docs/PROOF.md](docs/PROOF.md).
+**How these numbers are verified:** paired same-model harness swaps under a pre-agreed protocol, a five-stage bug-hunting loop that writes per-stage evidence to an append-only knowledge graph, and a fail-closed per-effort regression gate before any harness change is promoted — full results, method and open gaps in [docs/PROOF.md](docs/PROOF.md).
 
 **Why we track actual usage cost, cache hit %, and latency:** Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `92–97%` cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` (as shown in our pre-fix vs post-fix TB 4.1 smoke and by the `94.6%` vs `96.4%` Codex cache gap).
 
@@ -254,7 +254,7 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 | **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
 | **Cost meter & cache savings** | Opaque totals or cache savings assumed | Per-step `tok_in` / `tok_cached` / `tok_out` / `cost_usd` recomputed from live `/v1/models` prices; `examples/usage-meter/verify.py` rechecks any `meta.json` (diff `$0.0`); receipts in [docs/usage-meter.md](docs/usage-meter.md) |
 | **Transcript edit history** | Auto-compaction usually mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
-| **Benchmarks** | Unaudited summaries | Pre-registered paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
+| **Benchmarks** | Unaudited summaries | Pre-agreed paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 

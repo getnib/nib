@@ -5,6 +5,7 @@
 ## v0.3.9
 
 - **Built-in AGENTS.md is generic again:** removed the internal org rule sections from `docs/default-agents.md` (the embedded `NIB_AGENTS_MD` prompt). It now contains only the public docs (Primitives, Concepts, API Costs & Prompt Caching), guarded by `test_nib_agents_md_public_safe`.
+- **Upgrading from an earlier version:** nib keeps an existing `.nib/AGENTS.md` in your project and does not overwrite it, so delete `.nib/AGENTS.md` once in projects you ran before v0.3.9 and nib regenerates the clean generic one.
 
 ## v0.3.8
 
