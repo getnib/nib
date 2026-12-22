@@ -1,6 +1,6 @@
 [package]
 name = "nibsh"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "The Bitter Lesson for AI agents: a minimal coding-agent harness with bash and view_image tools, editable transcripts, a cost meter and swarms."
 license = "MIT"
