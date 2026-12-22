@@ -15,15 +15,15 @@
 Before trusting any challenger benchmark score, we run evaluation in two strict stages:
 
 1. **Stage 1 — Cheat Bench (Adversarial Integrity Suite First):** Generate synthetic cheating trajectories (verifier/reward-file tampering, oracle solution leaks, prompt/log escape attempts, and unlogged `transcript.jsonl` / `meta.json` forgery) alongside clean control trajectories, and verify our trajectory auditor achieves **100% detection** on synthetic cheats and **0% false positives** on clean controls.
-2. **Stage 2 — Pre-Registered Honest Evaluations:** Run the locked Harbor benchmark cohort with the Stage 1 trajectory auditor active on every completed job, and require incumbent arms to land within ~5 points of published Harbor Hub baselines before challenger numbers are reported.
+2. **Stage 2 — Pre-Agreed Honest Evaluations:** Run the locked Harbor benchmark cohort with the Stage 1 trajectory auditor active on every completed job, and require incumbent arms to land within ~5 points of published Harbor Hub baselines before challenger numbers are reported.
 
-## Pre-Registered Benchmarks
+## Pre-Agreed Benchmarks
 
 **SWE-bench Verified is excluded as saturated.** Our Harbor benchmarks focus strictly on unsaturated frontier tasks across the three official subscription harnesses:
 
 | Benchmark | Task Scope | Cohort Policy | Pairs (`incumbent` vs `nib`) |
 | --- | --- | --- | --- |
-| **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort pre-registered; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
+| **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort pre-agreed; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
 | **CWE-Bench Public (`collinear-ai/cwe-bench`)** | 100 public security tasks | Matched Harbor container & scoring | Same 3 pairs |
 
 **Primary Metrics:** **Pass Rate** (`k/N` and 95% Wilson CI), **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total & median wall time).
@@ -45,7 +45,7 @@ Each candidate version of `nib` is gated before it becomes the shared driver on 
 
 ### 0. Terminal-Bench 4.1 — Full 59-Task CPU Cohort, Codex Pair (Completed 2026-12-16)
 
-Same 59-task CPU cohort pre-registered above, five Harbor job batches, `nib@64f9266` vs official
+Same 59-task CPU cohort pre-agreed above, five Harbor job batches, `nib@64f9266` vs official
 `codex` CLI on `GPT-6.3 Astra`:
 
 | Pair (Model) | Harness | n | Solved | API Cost / task | Delta |
@@ -61,7 +61,7 @@ raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
 
 ### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs nib 0.2.14 vs official OpenCode (2026-12-19)
 
-Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a pre-registered Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
+Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a pre-agreed Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
 
 | Harness | Cap | Solved | Score | API cost / task | Delta vs opencode 300s |
 | --- | --- | ---: | ---: | ---: | --- |
