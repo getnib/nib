@@ -226,7 +226,7 @@ const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends 
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%) — compact old completed turns promptly to avoid `context_overflow`.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
@@ -240,7 +240,7 @@ const SINGLE_SHOT_PROMPT: &str = "You are an agent running in nib, a minimal loo
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%) — compact old completed turns promptly to avoid `context_overflow`.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Everything nib stores is under {nibdir}.
 
@@ -293,6 +293,11 @@ agent reads the file when the work matches. skills=off disables them.
 State: NIB_STATE_DIR (default: <root>/.nib)/agents/NAME/{transcript.jsonl,goal.md,wake.json,events.jsonl,meta.json,inbox/,out/}
 Registry: NIB_STATE_DIR/agents.jsonl, one line per agent: name, pid, parent, task, status.
 Env: NIB_ROOT overrides project root; NIB_STATE_DIR overrides state/transcripts only.
+Memory & prompt cache:
+  You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful.
+  The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once.
+  The per-turn cost line shows your memory size and what a late wake-up costs:
+    memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)
 Stop an agent with: kill <pid>. Edit a transcript under its lock:
   flock .nib/agents/NAME/transcript.lock <command>"#;
 
@@ -3839,6 +3844,23 @@ fn output_price_per_m(cfg: &Value, model: &str, pi: u64) -> Option<f64> {
         .filter(|v| *v > 0.0)
 }
 
+/// Input price per 1M tokens for `model`, mirroring the pricing compute_turn_cost_full uses.
+fn input_price_per_m(cfg: &Value, model: &str, pi: u64) -> Option<f64> {
+    if let Some(p) = builtin_api_pricing(model) {
+        let inp = if p.long_threshold > 0 && pi > p.long_threshold {
+            p.long_input
+        } else {
+            p.input
+        };
+        if inp > 0.0 {
+            return Some(inp);
+        }
+    }
+    model_price_triple(cfg, model)
+        .map(|(inp, _, _)| inp)
+        .filter(|v| *v > 0.0)
+}
+
 /// Split a turn's total cost into (input dollars, output dollars).
 /// Output is priced from the model's list rate; input is the remainder of the total.
 fn cost_split_usd(cfg: &Value, model: &str, pi: u64, po: u64, total: f64) -> (f64, f64) {
@@ -3853,16 +3875,32 @@ fn cost_split_usd(cfg: &Value, model: &str, pi: u64, po: u64, total: f64) -> (f6
 }
 
 /// One-line turn cost summary printed at turn/wake end:
-/// `cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)`
+/// `cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes); memory 10000 tokens; wake within 1h ~ free; after 1h ~ $0.01 (10000 x $1.00/M input)`
 fn format_turn_cost_line(
     cost: f64,
     in_usd: f64,
     out_usd: f64,
     cached_pct: f64,
     history_free: bool,
+    memory_tokens: u64,
+    input_price_per_m: Option<f64>,
 ) -> String {
+    let late_wake = match input_price_per_m {
+        Some(p) => {
+            let usd = (memory_tokens as f64) * p / 1e6;
+            let amt = if usd >= 0.01 {
+                format!("{usd:.2}")
+            } else {
+                format!("{usd:.4}")
+            };
+            format!(
+                "after 1h ~ ${amt} ({memory_tokens} x ${p:.2}/M input)"
+            )
+        }
+        None => format!("after 1h ~ $? ({memory_tokens} x input price unknown)"),
+    };
     format!(
-        "cost ${cost:.4} ({in_usd:.4} in, {out_usd:.4} out, {cached_pct:.0}% cached, history still free: {})",
+        "cost ${cost:.4} ({in_usd:.4} in, {out_usd:.4} out, {cached_pct:.0}% cached, history still free: {}); memory {memory_tokens} tokens; wake within 1h ~ free; {late_wake}",
         if history_free { "yes" } else { "no" }
     )
 }
@@ -3879,7 +3917,16 @@ fn turn_cost_record(tu: &TurnUsage, cfg: &Value, model: &str) -> Value {
     };
     // History was still free when the prompt cache supplied part of this call's prompt.
     let history_free = tu.pc > 0;
-    let line = format_turn_cost_line(cost, in_usd, out_usd, cached_pct, history_free);
+    let input_price = input_price_per_m(cfg, model, tu.pi);
+    let line = format_turn_cost_line(
+        cost,
+        in_usd,
+        out_usd,
+        cached_pct,
+        history_free,
+        tu.pi,
+        input_price,
+    );
     json!({
         "line": line,
         "cost_usd": cost,
@@ -6984,7 +7031,7 @@ impl Agent {
         let tpath = self.dir.join(TRANSCRIPT);
         let lpath = self.dir.join("transcript.lock");
         Some(format!(
-            "[nib {level}] context is {pct:.0}% full ({}/{}, warn threshold {thr:.0}%). Compact now before hitting context_overflow: under `flock {}`, edit `{}` via temp-file + atomic rename to summarize/drop old completed turns while keeping your goal and recent state.",
+            "[nib {level}] context is {pct:.0}% full ({}/{}, warn threshold {thr:.0}%). You decide when to shorten your memory: do not cut in the middle of work; cut once, down to notes, when you rest for more than an hour, when the work changes, or when more than about 300,000 tokens make you slow or forgetful. To cut: under `flock {}`, edit `{}` via temp-file + atomic rename, keeping your goal and recent state. Auto-handoff compacts at context_window.",
             fmt_k(self.ctx),
             fmt_k(win),
             lpath.display(),
@@ -17234,7 +17281,7 @@ print(json.dumps(out))
         let rec = turn_cost_record(&tu, &cfg, "cost-test");
         assert_eq!(
             rec["line"],
-            "cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes)"
+            "cost $0.0062 (0.0017 in, 0.0045 out, 92% cached, history still free: yes); memory 10000 tokens; wake within 1h ~ free; after 1h ~ $0.01 (10000 x $1.00/M input)"
         );
         assert!((rec["out_usd"].as_f64().unwrap() - 0.0045).abs() < 1e-9);
         assert!((rec["in_usd"].as_f64().unwrap() - 0.00172).abs() < 1e-9);
@@ -17276,6 +17323,83 @@ print(json.dumps(out))
         assert_eq!(z["cost_usd"], 0.0);
         assert_eq!(z["in_usd"], 0.0);
         assert_eq!(z["out_usd"], 0.0);
+    }
+
+    #[test]
+    fn test_cost_line_shows_memory_and_late_wake_cost() {
+        let cfg = json!({"model_prices": {"x-test": {"in": 0.05, "cached": 0.0, "out": 0.15}}});
+        let tu = TurnUsage {
+            pi: 200_000,
+            pc: 0,
+            cw: 200_000,
+            po: 10,
+            cost: 0.0115,
+            api_cost: 0.0115,
+            opencode_allowance: 0.0,
+            basis: "config",
+        };
+        let rec = turn_cost_record(&tu, &cfg, "x-test");
+        let line = rec["line"].as_str().unwrap();
+        assert!(
+            line.contains(
+                "memory 200000 tokens; wake within 1h ~ free; after 1h ~ $0.01 (200000 x $0.05/M input)"
+            ),
+            "line: {line}"
+        );
+        // Unknown model/price still shows memory size and flags the unknown late-wake price.
+        let cfg_empty = json!({});
+        let unknown = turn_cost_record(&tu, &cfg_empty, "mystery-model");
+        let uline = unknown["line"].as_str().unwrap();
+        assert!(
+            uline.contains("memory 200000 tokens; wake within 1h ~ free; after 1h ~ $? (200000 x input price unknown)"),
+            "line: {uline}"
+        );
+        // Built-in list price is used when config has none (Sail DeepSeek V4.1 Flash = $0.05/M in).
+        let sail = turn_cost_record(&tu, &cfg_empty, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert!(sail["line"]
+            .as_str()
+            .unwrap()
+            .contains("after 1h ~ $0.01 (200000 x $0.05/M input)"));
+    }
+
+    #[test]
+    fn test_compact_memory_rule_and_one_hour_cache_text() {
+        let rule = "You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful.";
+        let cache = "The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once.";
+        for (name, text) in [
+            ("PROMPT", PROMPT),
+            ("SINGLE_SHOT_PROMPT", SINGLE_SHOT_PROMPT),
+            ("HELP", HELP),
+            ("NIB_AGENTS_MD", NIB_AGENTS_MD),
+        ] {
+            assert!(text.contains(rule), "{name} missing memory-cut rule");
+            assert!(
+                text.contains("prompt cache lasts 1 hour"),
+                "{name} missing 1-hour cache text"
+            );
+        }
+        assert!(PROMPT.contains(cache));
+        assert!(HELP.contains(cache));
+        assert!(HELP.contains("memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)"));
+        assert!(!PROMPT.contains("compact old completed turns promptly"));
+        assert!(!HELP.contains("5 minutes"));
+        assert!(!NIB_AGENTS_MD.contains("~5m implicit sliding"));
+        // Context warning is a signal, not an instruction to cut mid-work.
+        let tmp = TempDir::new("ctx-warn-text");
+        let dir = agents_dir(&tmp.0).join("cw");
+        fs::create_dir_all(dir.join("inbox")).unwrap();
+        let mut cfg = defaults();
+        cfg["context_window"] = json!(100_000);
+        cfg["context_warn_pct"] = json!(80);
+        let mut ag = test_agent(dir, cfg, vec![json!({"role": "user", "content": "go"})]);
+        ag.record_usage(
+            "gpt-6.3-astra",
+            &json!({"prompt_tokens": 85_000, "completion_tokens": 1_000}),
+        );
+        let warn = ag.context_warning_text().unwrap();
+        assert!(warn.contains("[nib WARNING]"));
+        assert!(warn.contains("You decide when to shorten your memory"));
+        assert!(!warn.contains("Compact now"));
     }
 
     #[test]

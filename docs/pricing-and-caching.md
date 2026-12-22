@@ -29,22 +29,22 @@ For Sail Research (`sail_flex`), prices are read live from `GET /v1/models` ever
 
 | Provider / Backend | Cache TTL | Cached Read Cost | Cache Write Surcharge | Affinity & Prefix Behavior |
 | --- | --- | --- | --- | --- |
-| **Claude (`claude/*`)** | `5m` default / `1h` extended (sliding, resets on hit) | `5%` of input (`95%` off) | `1.25x` (`5m`) / `2.0x` (`1h`) | Exact prefix match; rolling cache breakpoints protect earlier turns when editing tail turns |
-| **OpenAI / Codex (`codex/*`)** | `~5–10m` in-memory (up to `1h` off-peak / `24h` extended retention) | `5%–10%` of input | `0` (`1.0x` input) | Byte-identical prefix + persistent `session_id` / `prompt_cache_key` / `x-codex-turn-state` |
-| **Gemini / Antigravity (`agy/*`)** | `~3–5m` implicit sliding (up to `1h` explicit) | `5%` of input | `0` (`1.0x` input) | Reusing the backend conversation handle keeps `89%–96%` cache hit rates |
-| **GLM (`glm/*`)** | `~5m` implicit sliding prefix cache | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
-| **DeepSeek (`deepseek`)** | `~5m` implicit sliding prefix cache | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
+| **Claude (`claude/*`)** | `1 hour` (sliding, resets on hit) | `5%` of input (`95%` off) | `2.0x` (1h) | Exact prefix match; rolling cache breakpoints protect earlier turns when editing tail turns |
+| **OpenAI / Codex (`codex/*`)** | `1 hour` (up to `24h` extended retention) | `5%–10%` of input | `0` (`1.0x` input) | Byte-identical prefix + persistent `session_id` / `prompt_cache_key` / `x-codex-turn-state` |
+| **Gemini / Antigravity (`agy/*`)** | `1 hour` | `5%` of input | `0` (`1.0x` input) | Reusing the backend conversation handle keeps `89%–96%` cache hit rates |
+| **GLM (`glm/*`)** | `1 hour` | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
+| **DeepSeek (`deepseek`)** | `1 hour` | `10%` of input | `0` (`1.0x` input) | Implicit prefix matching across identical leading messages |
 
 1. **Prefix invariance comes first:** Keep the system message, tool schema, and early conversation messages identical byte-for-byte across turns. Any edit at turn `k` invalidates cached suffixes from turn `k` onward while preserving prefixes `< k`.
-2. **Claude (`5m` & `1h` TTL):** Sliding TTL resets on every hit. Cache reads cost `5%` of uncached input (`$0.20/M` vs `$4–$8/M`), while `1h` cache creation costs `2.0x` input. Keep static rules fixed; rolling cache breakpoints protect earlier turns when editing tail turns.
+2. **Claude (`1h` TTL):** Sliding TTL resets on every hit. Cache reads cost `5%` of uncached input (`$0.20/M` vs `$4–$8/M`), while `1h` cache creation costs `2.0x` input. Keep static rules fixed; rolling cache breakpoints protect earlier turns when editing tail turns.
 3. **OpenAI / Codex (`prompt_cache_key` + affinity):** Cached reads cost `5%–10%` of input (`$0.40/M` vs `$8/M`) with `0` write surcharge. Reusing a single `session_id`, `prompt_cache_key`, `instructions`, and sticky turn state (`x-codex-turn-state`) routes every turn to the same cache replica and avoids `~12.5K`-token wrapper prefixes.
-4. **Gemini / Antigravity & GLM / DeepSeek:** Gemini/Antigravity implicit sliding caches last `~3–5m` (up to `1h` explicit) at `5%` read cost; reusing the backend conversation handle keeps Turn-2+ hits at `89%–96%`. GLM and DeepSeek use `~5m` implicit sliding prefix caches at `10%` read cost with `0` write surcharge.
+4. **Gemini / Antigravity & GLM / DeepSeek:** Cached reads cost `5%`–`10%` of input with `0` write surcharge; reusing the conversation handle / identical leading messages keeps later turns cached. Plan with a `1 hour` prompt cache TTL.
 
 ## Compaction & Self-Wake Cache Tradeoff
 
 - **Never mutate static prefix turns unnecessarily:** Editing turn `k` in `transcript.jsonl` invalidates only suffix `>= k`, leaving earlier cached blocks intact.
-- **Short wakes (`<5m`, within TTL):** A one-shot self-wake or peer ping that lands within the provider's cache TTL reuses the warm prefix cache immediately.
-- **Longer self-wakes (`15m–2h`, past TTL):** The next wake cold-rebuilds the prefix once anyway. When context is large, compact noisy completed turns *before* going to sleep so the cold rebuild after wake is small and fast.
+- **The prompt cache lasts 1 hour.** Memory read again within an hour is free, however long it is: a one-shot self-wake or peer ping that lands within the hour reuses the warm prefix cache.
+- **Every cut makes the rest be read as new once.** A wake after more than an hour re-reads the remaining memory as new input tokens once. You decide when to shorten your memory: do not cut in the middle of work; cut once, down to notes and what is still needed, when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The per-turn cost line prints `memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)`.
 
 ## Reading the Meter
 
