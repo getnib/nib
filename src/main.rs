@@ -18897,7 +18897,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
         assert_eq!(ev("finish_check")[0]["checks_first"], json!({"lines": 2, "changed": false}));
 
         // A list that was changed on the way is run as it stands; the first version is kept.
-        let (msgs, events, dir, _tmp) = checks_first_run("cf-changed", true, "echo more >> CHECKS", on);
+        let (msgs, events, dir, _tmp) = checks_first_run("cf-changed", true, "echo more >> 'CHECKS'", on);
         assert!(starts(&msgs, "[nib] Before this run ends")[0].ends_with("newline\nmore\n"));
         let fc = events.iter().find(|e| e["kind"] == "finish_check").unwrap();
         assert_eq!(fc["checks_first"], json!({"lines": 3, "changed": true}));
