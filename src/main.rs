@@ -1599,10 +1599,12 @@ impl Flock {
 /// `is_running` alone leaves a gap: a process shows in the registry only after its first save, so
 /// two messages at the same moment used to start two processes. Waits while another process holds
 /// the lock but is not (or no longer) registered. `Running` = that process is registered now;
-/// `Unusable` = the lock cannot be used, and the caller goes on by the registry.
+/// `Unusable` = the lock cannot be used, and the caller goes on by the registry. `Busy` = held for
+/// five minutes by a process that never registered (MCP servers may take a minute each to start).
 enum RunLock {
     Held(#[allow(dead_code)] Flock),
     Running,
+    Busy,
     Unusable,
 }
 
@@ -1616,7 +1618,7 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
     else {
         return RunLock::Unusable;
     };
-    for _ in 0..200 {
+    for _ in 0..6000 {
         match f.try_lock_exclusive() {
             Ok(()) => return RunLock::Held(Flock(f)),
             Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
@@ -1627,7 +1629,7 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    RunLock::Unusable
+    RunLock::Busy
 }
 
 impl Drop for Flock {
@@ -2383,6 +2385,7 @@ const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
     "NIB_REQUIRE_WAKE_DECISION",
     "NIB_FINISH_CHECK",
     "NIB_WAKE_FIRE",
+    "NIB_WAKE_TOKEN",
     "NIB_EXTERNAL_WAKE_SCHEDULER",
     "NIB_QUIET",
     "NIB_WORKSPACE_CWD",
@@ -2514,7 +2517,12 @@ fn fire_wake(root: &Path, state_dir: &Path, name: &str, token: &str, source: &st
     let dir = agents_dir_in(state_dir).join(name);
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK)).ok()?;
     let mut w = read_wake_state(&dir).filter(|w| w.token == token || w.token == DAMAGED_WAKE)?;
-    w.token = token.to_string(); // a damaged file is written anew below
+    let now = now_ms() as u64;
+    if w.wake_at_ms > now {
+        return None; // another reaper was faster
+    }
+    // A damaged file is written anew below.
+    w.token = if token == DAMAGED_WAKE { new_uuid_v4(&dir) } else { token.to_string() };
     if w.tries > 0 && wake_retry_ms(w.tries).is_none() {
         give_up_wake(root, state_dir, &dir, name, &w);
         return None;
@@ -2523,7 +2531,6 @@ fn fire_wake(root: &Path, state_dir: &Path, name: &str, token: &str, source: &st
         Some(r) => format!("[self-wake] {r}"),
         None => format!("[self-wake] scheduled wake reached ({})", w.wake_at),
     };
-    let now = now_ms() as u64;
     w.tries += 1;
     append_event(
         &dir,
@@ -2556,11 +2563,12 @@ fn give_up_wake(root: &Path, state_dir: &Path, dir: &Path, name: &str, w: &WakeS
     );
 }
 
-/// The agent has the text of its fired wake: it started, or got it as a message while running, or
-/// the relay confirmed the delivery. A wake that was not fired yet stays.
-fn wake_answered(root: &Path, state_dir: &Path, name: &str) {
+/// The agent has the text of its fired wake `token`: it started, or got it as a message while
+/// running, or the relay confirmed the delivery. Any other wake stays: the agent may have set its
+/// next one long ago when a slow start program ends.
+fn wake_answered(root: &Path, state_dir: &Path, name: &str, token: &str) {
     let dir = agents_dir_in(state_dir).join(name);
-    let fired = || read_wake_state(&dir).is_some_and(|w| w.tries > 0);
+    let fired = || read_wake_state(&dir).is_some_and(|w| w.tries > 0 && w.token == token);
     if !fired() {
         return;
     }
@@ -2570,6 +2578,42 @@ fn wake_answered(root: &Path, state_dir: &Path, name: &str) {
             sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now_ms() as u64);
         }
     }
+}
+
+/// Give the wake `seen`, whose timer is gone, a new one. Check and change under one lock: another
+/// reaper may have done it, or the agent has just started and removed the wake, which must not come
+/// back. A wake that was fired keeps its token, by which a start on its way knows it.
+fn rearm_wake(root: &Path, state_dir: &Path, name: &str, seen: &WakeState) -> Result<bool, String> {
+    let dir = agents_dir_in(state_dir).join(name);
+    let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
+        .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    if read_wake_state(&dir).as_ref() != Some(seen) {
+        return Ok(false);
+    }
+    let mut w = seen.clone();
+    if w.tries == 0 {
+        w.token = new_uuid_v4(&dir);
+    }
+    // First the file, then the timer that looks for its token there.
+    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+    w.timer_pid = spawn_wake_timer(root, state_dir, name, w.wake_at_ms, &w.token)?;
+    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+    let now = now_ms() as u64;
+    sync_wake_to_meta_and_registry(root, state_dir, &dir, name, Some(&w), now);
+    append_event(
+        &dir,
+        &json!({
+            "t": now,
+            "kind": "wake",
+            "source": "reap",
+            "wake_at": w.wake_at,
+            "wake_at_ms": w.wake_at_ms,
+            "reason": w.reason,
+            "timer_pid": w.timer_pid,
+            "cleared": false,
+        }),
+    );
+    Ok(true)
 }
 
 fn apply_wake_fields_to_json(obj: &mut Value, wake: Option<&WakeState>) {
@@ -2726,14 +2770,9 @@ fn set_wake_state_in(
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let mut tries = 0;
     if let Some(prev) = read_wake_state(&dir) {
         if let Some(pid) = prev.timer_pid {
             kill_pid(pid);
-        }
-        // The reaper only gives the same wake a new timer.
-        if source == "reap" && prev.wake_at_ms == wake_at_ms {
-            tries = prev.tries;
         }
     }
     let now = now_ms() as u64;
@@ -2750,7 +2789,7 @@ fn set_wake_state_in(
         set_at_ms: now,
         token: token.clone(),
         timer_pid: None,
-        tries,
+        tries: 0,
     };
     write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
 
@@ -2866,6 +2905,8 @@ fn wake_touched_explicitly_since(dir: &Path, offset_bytes: u64) -> bool {
     for line in tail.lines() {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             match v["kind"].as_str() {
+                // A new timer for the same wake: nobody decided anything.
+                Some("wake") if v["source"] == "reap" => {}
                 Some("wake") => {
                     touched = !matches!(
                         v["source"].as_str(),
@@ -7963,8 +8004,19 @@ impl Agent {
         n
     }
 
-    /// Give out a reply after which the run goes on, because a message arrived meanwhile.
-    fn deliver_and_go_on(&mut self, reply: &str, streamed: bool, arrived: usize) {
+    /// Give out a reply after which the run goes on, because a message arrived meanwhile. `waiting`
+    /// is the answer given before a reminder (stop line, before_close): it belongs to this reply, not
+    /// to the answer to the new message. The next answer gets its own reminders.
+    fn deliver_and_go_on(&mut self, reply: &str, waiting: &str, streamed: bool, arrived: usize) {
+        self.wake_decision_nudges = 0;
+        self.last_pre_wake_nudge_content.clear();
+        let waiting = waiting.trim();
+        let whole = if waiting.is_empty() || reply.contains(waiting) {
+            reply.to_string()
+        } else {
+            format!("{waiting}\n\n{}", reply.trim_start())
+        };
+        let reply = whole.as_str();
         self.event("message_during_last_reply", json!({"n": arrived}));
         // The run goes on, but what this reply says about the goal counts.
         self.apply_goal_marker(reply);
@@ -11681,7 +11733,7 @@ impl Agent {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let start_turn = self.turn;
+        let mut start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let wake_enabled = self.self_wake_enabled();
@@ -12015,13 +12067,20 @@ impl Agent {
 
                 // A message sent while the model wrote this last reply is still unanswered. Stopping
                 // now would leave it so for good: deliver the reply and go on with the message.
+                // Like a run it had started itself, it gets all of `max_turns`; `step_turns` belongs to
+                // the host, which goes on by itself.
                 let used = self.turn.saturating_sub(start_turn);
-                let turn_left = (max_turns == 0 || used < max_turns)
-                    && step_turns.is_none_or(|st| used < st);
-                let arrived = if turn_left { self.take_arrived_messages() } else { 0 };
+                let may_go_on = step_turns.is_none_or(|st| used < st);
+                let arrived = if may_go_on { self.take_arrived_messages() } else { 0 };
                 if arrived > 0 {
                     emit_assistant_ev(self, &content);
-                    self.deliver_and_go_on(&content, streamed, arrived);
+                    let waiting = if closing_answer.trim().is_empty() {
+                        std::mem::take(&mut self.last_pre_wake_nudge_content)
+                    } else {
+                        std::mem::take(&mut closing_answer)
+                    };
+                    self.deliver_and_go_on(&content, &waiting, streamed, arrived);
+                    start_turn = self.turn;
                     continue;
                 }
                 let wake_changed_on_disk = if !wake_enabled {
@@ -12308,11 +12367,13 @@ impl Agent {
                 self.apply_goal_marker(&final_content);
                 // From here on a new message starts a new run. One that is already in the file is
                 // answered now, and it cancels the wake this reply has just armed.
-                if turn_left {
+                if may_go_on {
                     let arrived = self.stop_unless_message();
                     if arrived > 0 {
                         emit_assistant_ev(self, &final_content);
-                        self.deliver_and_go_on(&final_content, streamed, arrived);
+                        self.deliver_and_go_on(&final_content, "", streamed, arrived);
+                        closing_answer.clear();
+                        start_turn = self.turn;
                         if !explicit_wake && read_wake_state(&self.dir).is_some() {
                             let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "incoming_message");
                         }
@@ -13010,10 +13071,12 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
         Some(p) => format!("@{}", p.display()),
         None => wake_msg.to_string(), // better a visible reason than a lost wake
     };
+    let token = read_wake_state(&dir).map(|w| w.token).unwrap_or_default();
     cmd.arg(arg)
         .current_dir(rec_root.as_deref().unwrap_or(root))
         .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
         .env("NIB_WAKE_FIRE", "1")
+        .env("NIB_WAKE_TOKEN", token)
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
     cmd.env("NIB_STATE_DIR", rec_state.as_deref().unwrap_or(state_dir));
@@ -13200,36 +13263,17 @@ fn reap_stale_agents_with(
             };
             // A timer for the next try: nobody waits for the program started here. Before the
             // start, so that the agent finds and removes this very wake.
-            if let Some(w) = read_wake_state(&dir).filter(|w| w.token == wake.token) {
-                let at = w.wake_at_ms;
-                if let Err(e) = set_wake_state_in(root, state_dir, name, at, w.reason.as_deref(), true, "reap") {
+            if let Some(w) = read_wake_state(&dir).filter(|w| w.tries > 0) {
+                if let Err(e) = rearm_wake(root, state_dir, name, &w) {
                     eprintln!("nib: could not arm the next try of the wake for {name}: {e}");
                 }
             }
             deliver(name, &msg);
             report.delivered.push(name.to_string());
         } else {
-            // Re-check under WAKE_LOCK that the same wake is still there (not cleared,
-            // fired, or re-armed by its owner in the meantime) before re-arming.
-            let unchanged = match Flock::acquire(&dir.join(WAKE_LOCK)) {
-                Ok(_lock) => read_wake_state(&dir).is_some_and(|cur| {
-                    cur.token == wake.token && cur.wake_at_ms == wake.wake_at_ms
-                }),
-                Err(_) => false,
-            };
-            if !unchanged {
-                continue;
-            }
-            match set_wake_state_in(
-                root,
-                state_dir,
-                name,
-                wake.wake_at_ms,
-                wake.reason.as_deref(),
-                true,
-                "reap",
-            ) {
-                Ok(_) => report.rearmed.push(name.to_string()),
+            match rearm_wake(root, state_dir, name, &wake) {
+                Ok(true) => report.rearmed.push(name.to_string()),
+                Ok(false) => {} // cleared, fired or re-armed in the meantime
                 Err(e) => eprintln!("nib: could not re-arm wake for {name}: {e}"),
             }
         }
@@ -16684,8 +16728,8 @@ fn deliver_to_owner_box(
             outln!(
                 "nib: {name} lives on box {owner}, not this box ({this_box}); delivered the message to its home box via the ops relay [{fname}]: {txt}"
             );
-            if runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1") {
-                wake_answered(state_dir.parent().unwrap_or(state_dir), state_dir, name);
+            if let Some(token) = runtime_env_var("NIB_WAKE_TOKEN") {
+                wake_answered(state_dir.parent().unwrap_or(state_dir), state_dir, name, &token);
             }
             0
         }
@@ -16864,6 +16908,13 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
     }
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    // Empty when an older nib fired the wake: it has removed it already.
+    let wake_token = runtime_env_var("NIB_WAKE_TOKEN").unwrap_or_default();
+    // They say how this agent was started, not the agents it sends messages to.
+    if is_self_wake {
+        env::remove_var("NIB_WAKE_FIRE");
+        env::remove_var("NIB_WAKE_TOKEN");
+    }
     // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
     let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
     let running = || is_running(&state_dir.join("agents.jsonl"), &name);
@@ -16881,11 +16932,14 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             }
             if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
                 if is_self_wake {
-                    wake_answered(root, &state_dir, &name);
+                    wake_answered(root, &state_dir, &name, &wake_token);
                 }
                 eprintln!("nib: sent to {name} (running)");
                 return 0;
             }
+        }
+        if matches!(lock, RunLock::Busy) {
+            die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
         }
         // It stopped between the two looks: never start beside it without the lock.
         if !matches!(lock, RunLock::Running) {
@@ -16934,7 +16988,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
     if is_self_wake {
-        wake_answered(root, &state_dir, &name);
+        wake_answered(root, &state_dir, &name, &wake_token);
     }
     a.push_msg(json!({"role": "user", "content": task_text}));
     a.run()
@@ -17306,6 +17360,15 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     let (events, log) = (dir.join("events.jsonl"), dir.join("out/nib.log"));
     let size = |f: &Path| fs::metadata(f).map_or(0, |m| m.len());
     let mut at_ms = at_ms;
+    // Where to look for a start of the agent: from the first firing on. A launcher may have
+    // returned long before the agent started. A timer that takes over a fired wake starts here.
+    let mut since = read_wake_state(&dir).filter(|w| w.tries > 0).map(|_| size(&events));
+    let woke = |since: u64| {
+        tail_from(&events, since)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["kind"] == "start" || e["kind"] == "ping")
+    };
     loop {
         loop {
             let now = now_ms() as u64;
@@ -17320,20 +17383,21 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
             let rem = at_ms.saturating_sub(now);
             thread::sleep(Duration::from_millis(rem.min(2000)));
         }
-        let (events_len, log_len) = (size(&events), size(&log));
+        if since.is_some_and(woke) {
+            wake_answered(root, state_dir, name, token);
+            return 0;
+        }
+        let log_len = size(&log);
+        let since = *since.get_or_insert_with(|| size(&events));
         let Some(wake_msg) = fire_wake(root, state_dir, name, token, "timer") else {
             return 0;
         };
-        let code = start_for_wake(root, state_dir, name, &wake_msg);
+        let code = start_for_wake(root, state_dir, name, token, &wake_msg);
 
         // The exit code does not tell: a relay may take the message and refuse it later. Only the
         // agent's own folder does. (An older nib behind a launcher leaves removing the wake to us.)
-        let woke = tail_from(&events, events_len)
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .any(|e| e["kind"] == "start" || e["kind"] == "ping");
-        if woke {
-            wake_answered(root, state_dir, name);
+        if woke(since) {
+            wake_answered(root, state_dir, name, token);
             return code;
         }
         let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) else {
@@ -17375,7 +17439,7 @@ fn tail_from(path: &Path, from: u64) -> String {
 }
 
 /// Run the agent's start program with the text of its wake and wait for it. Returns its exit code.
-fn start_for_wake(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> i32 {
+fn start_for_wake(root: &Path, state_dir: &Path, name: &str, token: &str, wake_msg: &str) -> i32 {
     let dir = agents_dir_in(state_dir).join(name);
     let saved_model = read_meta(&dir)["model"]
         .as_str()
@@ -17407,6 +17471,7 @@ fn start_for_wake(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> 
     cmd.current_dir(root)
         .env("NIB_ROOT", root)
         .env("NIB_WAKE_FIRE", "1")
+        .env("NIB_WAKE_TOKEN", token)
         .env_remove("NIB_AGENT")
         .env("NIB_STATE_DIR", state_dir);
     let _ = fs::create_dir_all(dir.join("out"));
@@ -28882,7 +28947,9 @@ Keep builds green.
         let next = read_wake_state(&dir).unwrap().wake_at;
         assert_eq!(read_meta(&dir)["next_wake_at"], json!(next));
         assert_eq!(registry_entry(&reg, "overdue").unwrap()["next_wake_at"], json!(next));
-        wake_answered(&root, &state_dir, "overdue");
+        wake_answered(&root, &state_dir, "overdue", "another wake");
+        assert!(dir.join(WAKE_FILE).exists());
+        wake_answered(&root, &state_dir, "overdue", &read_wake_state(&dir).unwrap().token);
         assert!(!dir.join(WAKE_FILE).exists());
         assert!(read_meta(&dir)["next_wake_at"].is_null(), "meta wake not cleared");
         assert!(
@@ -29397,6 +29464,32 @@ Keep builds green.
         assert_eq!(fs::read_to_string(&path).unwrap(), typed);
         fs::write(&path, "\n").unwrap();
         assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
+    }
+
+    #[test]
+    fn a_wake_removed_by_the_start_does_not_come_back() {
+        let now = now_ms() as u64;
+        let (_tmp, root, _reg, dir) =
+            reaper_fixture("comes-back", "worker", 1, "stopped", Some(now as i64 - 1000), Some("check build"));
+        let state_dir = root.join(".nib");
+        assert!(fire_wake(&root, &state_dir, "worker", "tok-old", "reap").is_some());
+        let seen = read_wake_state(&dir).unwrap(); // a second reaper reads the wake that was put off
+        assert!(rearm_wake(&root, &state_dir, "worker", &seen).unwrap());
+        assert_eq!(read_wake_state(&dir).unwrap().token, "tok-old", "the start on its way knows this one");
+        wake_answered(&root, &state_dir, "worker", "tok-old");
+        assert!(!rearm_wake(&root, &state_dir, "worker", &seen).unwrap());
+        assert!(!dir.join(WAKE_FILE).exists() && read_meta(&dir)["next_wake_at"].is_null());
+    }
+
+    #[test]
+    fn x8_a_second_reaper_does_not_fire_the_wake_the_first_one_just_put_off() {
+        let now = now_ms() as u64;
+        let (_tmp, root, _reg, dir) =
+            reaper_fixture("two-reapers", "worker", 1, "stopped", Some(now as i64 - 1000), Some("check build"));
+        let token = read_wake_state(&dir).unwrap().token;
+        // Both reapers have read the due wake; the first fires it and has not given it a timer yet.
+        assert!(fire_wake(&root, &root.join(".nib"), "worker", &token, "reap").is_some());
+        assert!(fire_wake(&root, &root.join(".nib"), "worker", &token, "reap").is_none(), "fired twice in one moment");
     }
 
     #[test]

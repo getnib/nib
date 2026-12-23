@@ -288,3 +288,184 @@ fn a_damaged_wake_file_is_tried_again_too() {
     assert_eq!((h.count("calls"), h.told()), (1, 1));
     assert!(!h.agent("wake.json").exists());
 }
+
+// From the review of #177 (nib-opus-review): attacks on the promise "once, and only the start removes it".
+
+impl Home {
+    fn cmd(&self, retry: &str, args: &[&str]) -> Command {
+        let mut c = self.nib(args);
+        c.env("NIB_WAKE_RETRY_S", retry).stdout(Stdio::null()).stderr(Stdio::null());
+        c
+    }
+    /// A wake that is overdue and has no timer (its box was restarted).
+    fn overdue(&self, token: &str) {
+        fs::write(
+            self.agent("wake.json"),
+            format!(r#"{{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"look again","set_at_ms":1,"token":"{token}"}}"#),
+        )
+        .unwrap();
+    }
+    fn running(&self) -> bool {
+        fs::read_to_string(self.dir.join("home/.nib/agents.jsonl")).unwrap_or_default().contains("\"status\":\"running\"")
+    }
+    fn rest(&self) {
+        std::thread::sleep(Duration::from_millis(400));
+        self.wait("the agent to rest", || !self.running());
+    }
+    /// The model answers with this text; it notes how many of it run at once.
+    fn says(&self, text: &str) {
+        let d = self.dir.display();
+        script(
+            &self.dir.join("model.new"),
+            &format!(
+                "cat >/dev/null\necho call >>{d}/calls\nmkdir -p {d}/busy; touch {d}/busy/$$; ls {d}/busy | wc -l >>{d}/peak\nsleep $(cat {d}/slow)\nrm {d}/busy/$$\n\
+                 printf '%s' '{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"done\\n\\n{text}\"}}}}],\"usage\":{{}}}}'"
+            ),
+        );
+        fs::rename(self.dir.join("model.new"), self.dir.join("model")).unwrap();
+    }
+    fn peak(&self) -> u32 {
+        fs::read_to_string(self.dir.join("peak")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).max().unwrap_or(0)
+    }
+}
+
+#[test]
+fn x1_reapers_at_the_same_moment_fire_a_wake_once() {
+    let h = Home::new("x1");
+    h.says("next wake: none (reason: finished)");
+    let mut more = Vec::new();
+    for round in 1..=5 {
+        std::thread::sleep(Duration::from_millis(2500)); // the timer of the round before ends
+        h.overdue(&format!("tok{round}"));
+        let all: Vec<_> = (0..12).map(|_| h.cmd("60,60,60", &["__reap"]).spawn().unwrap()).collect();
+        for mut c in all {
+            c.wait().unwrap();
+        }
+        h.wait("the text of this round", || h.told() >= round);
+        h.rest();
+        let fired = h.events("wake_fire").iter().filter(|e| e["reason"] == "look again").count();
+        if fired > round + more.len() {
+            more.push(round);
+        }
+    }
+    let _ = h.cmd("60", &["wake", "-n", "a", "--clear"]).status();
+    assert!(more.is_empty() && h.told() == 5, "fired more than once in rounds {more:?}; the text reached the agent {} times in 5 rounds; model calls {}; at once {}", h.told(), h.count("calls"), h.peak());
+}
+
+#[test]
+fn x2_a_start_program_that_ends_late_does_not_remove_the_next_wake() {
+    let h = Home::new("x2");
+    let d = h.dir.display();
+    // 1st start: works, but the program stays for a while. 2nd: fails. 3rd: works.
+    script(
+        &h.dir.join("launcher"),
+        &format!(
+            "case \"$1\" in __*) exec {nib} \"$@\";; esac\necho start >>{d}/starts\ncase $(wc -l <{d}/starts) in 1) {nib} \"$@\"; sleep 5;; 2) exit 1;; *) exec {nib} \"$@\";; esac",
+            nib = env!("CARGO_BIN_EXE_nib")
+        ),
+    );
+    h.says("next wake: in 2s (reason: second look)");
+    assert!(h.cmd("7,7,7", &["wake", "-n", "a", "--in", "1s", "--reason", "look again"]).status().unwrap().success());
+    h.wait("the failed second start", || h.count("starts") == 2);
+    h.says("next wake: none (reason: finished)");
+    std::thread::sleep(Duration::from_secs(12));
+    let w = fs::read_to_string(h.agent("wake.json")).unwrap_or_default();
+    assert!(h.count("calls") == 2, "the second wake is gone: starts {}, turns {}, wake file {w:?}", h.count("starts"), h.count("calls"));
+}
+
+#[test]
+fn x3_a_launcher_that_returns_at_once_and_an_older_nib_get_one_start() {
+    let h = Home::new("x3");
+    let d = h.dir.display();
+    // Like `setsid nib ... &` in a wrapper; the older nib writes its start event, but leaves the wake.
+    script(
+        &h.dir.join("launcher"),
+        &format!(
+            "case \"$1\" in __*) exec {nib} \"$@\";; esac\n(sleep 1; echo '{{\"kind\":\"start\",\"t\":9999999999999}}' >>{d}/home/.nib/agents/a/events.jsonl; echo turn >>{d}/turns) >/dev/null 2>&1 &\nexit 0",
+            nib = env!("CARGO_BIN_EXE_nib")
+        ),
+    );
+    assert!(h.cmd("3,3,3", &["wake", "-n", "a", "--in", "1s", "--reason", "look again"]).status().unwrap().success());
+    std::thread::sleep(Duration::from_secs(13));
+    assert_eq!(h.count("turns"), 1, "turns for one wake");
+}
+
+fn next_wake_of_a_running_agent(tag: &str, by_reaper: bool) {
+    let h = Home::new(tag);
+    h.says("next wake: in 40m (reason: later)");
+    h.set("slow", "3");
+    let mut run = h.cmd("60,60,60", &["-n", "a", "long work"]).spawn().unwrap();
+    h.wait("the model call", || h.count("calls") == 1);
+    if by_reaper {
+        h.overdue("tok");
+        h.cmd("60,60,60", &["__reap"]).status().unwrap();
+    } else {
+        assert!(h.cmd("60,60,60", &["wake", "-n", "a", "--in", "1s", "--reason", "look again"]).status().unwrap().success());
+    }
+    h.wait("the wake as a message", || h.events("ping").len() == 1);
+    h.set("slow", "0");
+    run.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let w: Value = serde_json::from_str(&fs::read_to_string(h.agent("wake.json")).unwrap_or_default()).unwrap_or(Value::Null);
+    assert_eq!(w["reason"], "later", "the agent said `next wake: in 40m`, stored is: {w}");
+}
+
+#[test]
+fn x4_a_wake_fired_by_the_reaper_into_a_running_agent_does_not_cost_its_next_wake() {
+    next_wake_of_a_running_agent("x4", true);
+}
+
+#[test]
+fn x5_a_wake_fired_by_the_timer_into_a_running_agent_does_not_cost_its_next_wake() {
+    next_wake_of_a_running_agent("x5", false);
+}
+
+#[test]
+fn x6_a_message_and_the_wake_in_the_same_moment() {
+    let h = Home::new("x6");
+    h.says("next wake: none (reason: finished)");
+    h.set("slow", "0.2");
+    let mut twice = 0;
+    for round in 0..8u64 {
+        let before = h.told();
+        assert!(h.cmd("60,60,60", &["wake", "-n", "a", "--in", "1s", "--reason", "look again"]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(900 + round * 30));
+        let _ = h.cmd("60,60,60", &["-n", "a", &format!("MSG-{round}.")]).status();
+        h.rest();
+        twice += usize::from(h.told() > before + 1);
+        assert!(!h.agent("wake.json").exists(), "round {round}: a wake is left over: {}", fs::read_to_string(h.agent("wake.json")).unwrap());
+    }
+    let t = fs::read_to_string(h.agent("transcript.jsonl")).unwrap();
+    let lost: Vec<u64> = (0..8).filter(|r| t.matches(&format!("MSG-{r}.")).count() != 1).collect();
+    assert!(twice == 0 && lost.is_empty() && h.peak() == 1, "wake told twice {twice}, messages not once {lost:?}, turns at once {}", h.peak());
+}
+
+#[test]
+fn x7_a_wake_set_during_a_failed_try_replaces_it() {
+    let h = Home::new("x7");
+    let d = h.dir.display();
+    script(
+        &h.dir.join("launcher"),
+        &format!("case \"$1\" in __*) exec {nib} \"$@\";; esac\necho start >>{d}/starts\n[ $(wc -l <{d}/starts) = 1 ] && {{ sleep 3; exit 1; }}\nexec {nib} \"$@\"", nib = env!("CARGO_BIN_EXE_nib")),
+    );
+    h.wake_in("1s");
+    h.wait("the slow start program", || h.count("starts") == 1);
+    assert!(h.nib(&["wake", "-n", "a", "--in", "4s", "--reason", "the new one"]).output().unwrap().status.success());
+    std::thread::sleep(Duration::from_secs(9));
+    let t = fs::read_to_string(h.agent("transcript.jsonl")).unwrap();
+    assert_eq!((t.matches("the new one").count(), h.told(), h.count("calls")), (1, 0, 1), "(new, old, turns)");
+}
+
+/// How this agent was started is nobody else's business: a message it sends to another agent is
+/// not that agent's self-wake.
+#[test]
+fn a_woken_agent_does_not_pass_the_mark_of_its_wake_on() {
+    let h = Home::new("env");
+    let d = h.dir.display();
+    let model = fs::read_to_string(h.dir.join("model")).unwrap();
+    script(&h.dir.join("model.new"), &model.replacen("#!/bin/sh\n", &format!("echo \"[$NIB_WAKE_FIRE$NIB_WAKE_TOKEN]\" >>{d}/env\n"), 1));
+    fs::rename(h.dir.join("model.new"), h.dir.join("model")).unwrap();
+    h.wake_in("1s");
+    h.wait("the turn", || h.count("env") == 1);
+    assert_eq!(fs::read_to_string(h.dir.join("env")).unwrap(), "[]\n");
+}
