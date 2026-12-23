@@ -25,7 +25,7 @@ Set `context_window: 0` to disable auto-handoff (for example if your backend doe
 
 ## If an Edit Corrupts the Transcript
 
-`nib` snapshots the transcript to `transcript.last_good.jsonl` after every successful model call. If `transcript.jsonl` stops parsing (bad hand-edit or torn write), `nib` keeps it as `transcript.corrupt-<ms>.jsonl`, restores the last-known-good snapshot, logs `transcript_autorecovered`, and keeps the agent live. Only when the snapshot is missing or unparseable does it stop with `errored` / `invalid_transcript` — fix the file under `transcript.lock` and ping the agent.
+`nib` snapshots the transcript to `transcript.last_good.jsonl` after every successful model call. If `transcript.jsonl` stops parsing (bad hand-edit or torn write), `nib` keeps it as `transcript.corrupt-<ms>.jsonl`, goes on with the lines it can still read (or the last-known-good snapshot when that has more messages), logs `transcript_autorecovered`, and keeps the agent live. Only when neither has a readable message does it stop with `errored` / `invalid_transcript` — fix the file under `transcript.lock` and ping the agent.
 
 ## Safe Atomic Edit Pattern
 
