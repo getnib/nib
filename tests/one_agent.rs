@@ -664,7 +664,7 @@ fn a_crashed_agent_comes_back_on_its_own_root_launcher_and_model() {
         let b = Box_::new(if older { "back-old" } else { "back" });
         let (root, launcher) = advisor(&b);
         let text = fs::read_to_string(&launcher).unwrap();
-        fs::write(&launcher, text.replace("exec ", &format!("echo \"$NIB_ROOT\" >>{}/launched\nexec ", b.dir.display()))).unwrap();
+        fs::write(&launcher, text.replace("exec ", &format!("[ \"$1\" = __wake-wait ] || echo \"$NIB_ROOT\" >>{}/launched\nexec ", b.dir.display()))).unwrap();
         if older {
             let _ = fs::remove_file(b.agent("advisor").join("start.json")); // known from the registry only
         }
