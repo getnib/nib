@@ -6982,6 +6982,18 @@ fn take_wake_reminder(dir: &Path) -> Option<String> {
     Some(WAKE_RULE_SOFT_LINE.to_string())
 }
 
+/// Start of every message that tells an agent which version of its system prompt applies.
+const SYSTEM_PROMPT_NOTE: &str = "[nib system-prompt ";
+
+/// The version id in such a message.
+fn system_prompt_note_id(m: &Value) -> Option<&str> {
+    if m["role"] != "user" {
+        return None;
+    }
+    let rest = m["content"].as_str()?.strip_prefix(SYSTEM_PROMPT_NOTE)?;
+    rest.split_once(']').map(|(id, _)| id)
+}
+
 struct Agent {
     /// This agent's folder, `<state_dir>/agents/<name>`.
     dir: PathBuf,
@@ -8349,27 +8361,38 @@ impl Agent {
             write_atomic(&path, &d.to_string());
             return;
         }
+        // What the model knows is what stands in its conversation, not what system_prompt.json says:
+        // the agent may have cut that message out of its memory, or the process died before it was saved.
+        let told = self.msgs.iter().rev().find_map(system_prompt_note_id);
         if doc["system"].as_str() == Some(fresh.as_str()) {
-            if !doc["pending_hash"].is_null() {
-                // The edit was taken back: the text at the front is right again.
+            let stale_note = told.is_some_and(|id| id != fresh_hash);
+            if !doc["pending_hash"].is_null() || doc["files"] != json!(files) {
                 if let Some(obj) = doc.as_object_mut() {
                     obj.retain(|k, _| !k.starts_with("pending"));
                 }
                 doc["files"] = json!(files);
                 write_atomic(&path, &doc.to_string());
-                self.event("system_prompt_changed", json!({"reverted": true, "new_hash": fresh_hash}));
-                self.push_msg(json!({"role": "user", "content":
-                    "[nib] The change to your system message was taken back. Follow the system message at the top again, not the later version shown in this conversation."}));
-                return;
             }
-            if doc["files"] != json!(files) {
-                doc["files"] = json!(files);
-                write_atomic(&path, &doc.to_string());
+            if stale_note {
+                // The edit was taken back: the text at the front is right again.
+                self.event("system_prompt_changed", json!({"reverted": true, "new_hash": fresh_hash}));
+                self.push_msg(json!({"role": "user", "content": format!(
+                    "{SYSTEM_PROMPT_NOTE}{fresh_hash}] The change to your system message was taken back. Follow the system message at the top again, not the later version shown in this conversation.")}));
             }
             return;
         }
-        if doc["pending_hash"].as_str() == Some(fresh_hash.as_str()) {
-            return; // this change was already appended once
+        if told == Some(fresh_hash.as_str()) {
+            return; // the conversation already ends with this version
+        }
+        if self.msgs.iter().any(|m| {
+            system_prompt_note_id(m) == Some(fresh_hash.as_str())
+                && m["content"].as_str().is_some_and(|c| c.contains(fresh.as_str()))
+        }) {
+            // Two versions in turn (started from two folders, with and without -p): name it, do not repeat it.
+            self.event("system_prompt_changed", json!({"again": true, "new_hash": fresh_hash, "frozen": true}));
+            self.push_msg(json!({"role": "user", "content": format!(
+                "{SYSTEM_PROMPT_NOTE}{fresh_hash}] The system prompt with this id applies again; its text is above in this conversation.")}));
+            return;
         }
         let old_files = doc["files"].as_object().cloned().unwrap_or_default();
         let mut changed: Vec<String> = Vec::new();
@@ -8394,7 +8417,7 @@ impl Agent {
         self.push_msg(json!({
             "role": "user",
             "content": format!(
-                "[nib] system prompt changed at {} (changed file: {}). Your system message stays frozen until your next compaction; the new text is below and takes effect in full then.
+                "{SYSTEM_PROMPT_NOTE}{fresh_hash}] system prompt changed at {} (changed file: {}). Your system message stays frozen until your next compaction; the new text is below and takes effect in full then.
 
 {}",
                 format_iso_utc(now_ms() as u64, false), names, fresh
@@ -14977,7 +15000,7 @@ fn clear_agent_state(dir: &Path) -> Result<(), String> {
             kill_pid(pid);
         }
     }
-    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE] {
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, "system_prompt.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -28385,6 +28408,72 @@ Keep builds green.
         let sys2 = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
         assert!(sys2.contains("RULES v2"), "{sys2}");
         assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default().contains("system_prompt_adopted"));
+    }
+
+    /// An agent whose rules changed from v1 to v2 after its first turn, and what a request now says.
+    fn rule_agent(tag: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join(".nib/agents/frz");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v1").unwrap();
+        let mut ag = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "go"})]);
+        ag.sync_system_prompt();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v2").unwrap();
+        ag.sync_system_prompt();
+        assert!(ag.msgs.last().unwrap()["content"].as_str().unwrap().contains("RULES v2"));
+        (tmp, dir, ag)
+    }
+
+    #[test]
+    fn rule_change_is_told_again_when_it_left_the_conversation() {
+        // The agent cut its memory (or was killed before the message was saved).
+        let (_tmp, _dir, mut ag) = rule_agent("rule-cut");
+        ag.msgs = vec![json!({"role": "user", "content": "my notes"})];
+        ag.pending.clear();
+        ag.sync_system_prompt();
+        let req = json!(ag.request_messages()).to_string();
+        assert!(req.contains("RULES v2"), "the new rules must reach the model: {req}");
+        let n = ag.msgs.len();
+        ag.sync_system_prompt();
+        assert_eq!(ag.msgs.len(), n, "and only once");
+    }
+
+    #[test]
+    fn fresh_start_uses_the_current_rules_at_the_front() {
+        let (_tmp, dir, mut ag) = rule_agent("rule-fresh");
+        clear_agent_state(&dir).unwrap();
+        ag.msgs = vec![json!({"role": "user", "content": "new task"})];
+        ag.pending.clear();
+        ag.sync_system_prompt();
+        let front = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
+        assert!(front.contains("RULES v2") && !front.contains("RULES v1"), "{front}");
+    }
+
+    #[test]
+    fn rules_that_go_back_and_forth_are_not_repeated_in_full() {
+        let (tmp, _dir, mut ag) = rule_agent("rule-flip");
+        let big = "R ".repeat(5_000);
+        for i in 0..10 {
+            let v = if i % 2 == 0 { "v1" } else { "v2" };
+            fs::write(tmp.0.join(".nib/prompt.md"), format!("RULES {v} {big}")).unwrap();
+            ag.sync_system_prompt();
+            assert!(ag.msgs.last().unwrap()["content"].as_str().unwrap().starts_with(SYSTEM_PROMPT_NOTE));
+        }
+        let size: usize = ag.msgs.iter().map(|m| m.to_string().len()).sum();
+        assert!(size < 40_000, "each version once, then one line per change: {size} chars");
+    }
+
+    #[test]
+    fn rule_change_is_appended_once_when_its_file_cannot_be_written() {
+        let (tmp, dir, mut ag) = rule_agent("rule-nowrite");
+        // write_atomic writes this temporary file first: a folder in its place makes every write fail.
+        fs::create_dir_all(dir.join(format!("system_prompt.tmp{}", process::id()))).unwrap();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v3").unwrap();
+        let n = ag.msgs.len();
+        for _ in 0..5 {
+            ag.sync_system_prompt();
+        }
+        assert_eq!(ag.msgs.len(), n + 1);
     }
 
     #[test]
