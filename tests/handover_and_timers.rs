@@ -183,7 +183,8 @@ fn a_wake_carries_the_model_the_agent_was_started_with() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let b = Place::new("model");
     let bin = b.0.join("fake-nib");
-    script(&bin, r#"printf '%s\n' "$*" >> "$HOME/called""#);
+    // It says that the agent has started, or the timer tries again for an hour.
+    script(&bin, r#"printf '%s\n' "$*" >> "$HOME/called"; echo '{"kind":"start"}' >> "$HOME/.nib/agents/t/events.jsonl""#);
     fs::write(b.dir().join("meta.json"), r#"{"status":"stopped","model":"only-by-option"}"#).unwrap();
     b.register(serde_json::json!({}));
     let state = b.0.join(".nib");
@@ -194,8 +195,10 @@ fn a_wake_carries_the_model_the_agent_was_started_with() {
         b.wake(now_ms() - 1000);
         let out = b.nib(args).env("NIB_WAKE_BIN", &bin).output().unwrap();
         assert!(out.status.success(), "{}", text(&out));
-        until("the wake", || b.read("called").ends_with('\n'));
-        assert!(b.read("called").contains("-m only-by-option"), "{}: {}", args[0], b.read("called"));
+        // The reaper also starts the timer for a second try.
+        let woken = || b.read("called").lines().find(|l| l.starts_with("-n t ")).map(String::from);
+        until("the wake", || woken().is_some());
+        assert!(woken().unwrap().contains("-m only-by-option"), "{}: {}", args[0], b.read("called"));
     }
 }
 
