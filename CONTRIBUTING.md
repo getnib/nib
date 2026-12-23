@@ -29,7 +29,7 @@ cargo build --release --locked
 | `examples/` | Small stdlib reference pieces: `kg/kg.py` (append-only knowledge graph writer) and `lane-keys/` (age reader). |
 | `bench/` | Footprint and comparison helpers (`footprint.sh`, `compaction.py`, `compare.sh`). |
 | `tests/` | Integration tests (ACP goal and parent). |
-| `ops/` | Research helpers that are not part of the binary, e.g. `ops/replay/replay_activations.py` ([docs/ACTIVATION_REPLAY.md](docs/ACTIVATION_REPLAY.md)). |
+| `ops/` | Research helpers that are not part of the binary, e.g. `ops/replay/replay_activations.py` ([docs/ACTIVATION_REPLAY.md](docs/ACTIVATION_REPLAY.md)). `ops/check_words.py` keeps private words out of files, pictures and commits; a new picture needs a line in `ops/pictures.txt`. |
 | `install.sh`, `install.ps1` | Installers that verify `SHA256SUMS.txt` from the latest release. |
 | `.github/workflows/` | `ci.yml` (tests on Linux, macOS and Windows), `pages.yml` (deploys `docs/` to GitHub Pages on pushes to `main` that touch `docs/**`), `release.yml` (tag-triggered builds, archives and checksums). |
 
