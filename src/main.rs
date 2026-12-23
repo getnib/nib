@@ -6632,6 +6632,25 @@ fn head_of(text: &str) -> String {
     truncate_head(&line, 100).to_string()
 }
 
+fn in_one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Name the message `text` so that it cannot be taken for one of `all`: how it begins, and when others
+/// begin alike (a watcher, a script), also the words where it differs from the one most like it.
+fn name_of(text: &str, all: &[String]) -> String {
+    let (head, line) = (head_of(text), in_one_line(text));
+    let same = |o: &String| line.char_indices().zip(o.chars()).find(|((_, a), b)| a != b).map_or(line.len().min(o.len()), |((i, _), _)| i);
+    let alike = all.iter().filter(|o| head_of(o) == head).map(|o| in_one_line(o)).filter(|o| *o != line);
+    match alike.map(|o| same(&o)).max() {
+        Some(at) if at < line.len() => {
+            let word = line[..at].rfind(' ').map_or(0, |i| i + 1);
+            format!("{head}{AND_CONTAINS}{}", truncate_head(&line[word..], 100))
+        }
+        _ => head,
+    }
+}
+
 /// The messages of others in `msgs`, oldest first. The whole text: many senders always begin alike.
 fn texts_of_others(msgs: &[Value]) -> Vec<String> {
     msgs.iter().filter(|m| is_from_others(m)).map(|m| first_text(m).to_string()).collect()
@@ -6650,15 +6669,21 @@ fn behind_last_answer(msgs: &[Value]) -> Option<usize> {
 /// Said when messages came during a step, see `tell_unanswered`.
 const UNANSWERED_START: &str = "[nib] The message(s) just above came while you were working.";
 const NAMED_END: &str = " on.";
+const AND_CONTAINS: &str = "\" and contains \"";
 
 fn unanswered_line(first_open: &str) -> String {
     format!("{UNANSWERED_START} What you were asked before them is not answered yet either: answer that too, from the message that begins with \"{first_open}\"{NAMED_END} Everything older was dealt with in earlier turns: leave it. Only your final reply reaches anybody, not your steps or notes, so put all answers into one final reply.")
 }
 
-/// The message such a line names.
-fn named_first_open(m: &Value) -> Option<&str> {
-    let (_, named) = first_text(m).strip_prefix(UNANSWERED_START)?.split_once('"')?;
-    named.rsplit_once(NAMED_END).and_then(|(h, _)| h.strip_suffix('"'))
+/// Does such a line name the message `m`?
+fn names(line: &Value, m: &Value) -> bool {
+    let named = || {
+        let (_, named) = first_text(line).strip_prefix(UNANSWERED_START)?.split_once('"')?;
+        named.rsplit_once(NAMED_END).and_then(|(n, _)| n.strip_suffix('"'))
+    };
+    let text = first_text(m);
+    let rest = named().and_then(|n| n.strip_prefix(head_of(text).as_str()));
+    rest.is_some_and(|r| r.is_empty() || r.strip_prefix(AND_CONTAINS).is_some_and(|w| in_one_line(text).contains(w)))
 }
 
 /// The messages of others among `dropped`, newest first until the room is used, given back oldest
@@ -7198,10 +7223,8 @@ impl Agent {
         let Some(i) = self.msgs[..newest].iter().rposition(is_from_others) else {
             return newest;
         };
-        let named = self.msgs[i..newest].iter().find_map(named_first_open);
-        named
-            .and_then(|h| self.msgs[..i].iter().rposition(|m| is_from_others(m) && head_of(first_text(m)) == h))
-            .unwrap_or(i)
+        let line = self.msgs[i..newest].iter().find(|m| first_text(m).starts_with(UNANSWERED_START));
+        line.and_then(|l| self.msgs[..i].iter().rposition(|m| is_from_others(m) && names(l, m))).unwrap_or(i)
     }
 
     /// Messages that came during a step stand after it. A model then answers only them and takes what it
@@ -7226,7 +7249,8 @@ impl Agent {
             }
         }
         if let Some(h) = first_open {
-            self.push_msg(json!({"role": "user", "content": unanswered_line(&head_of(&h))}));
+            let name = name_of(&h, &texts_of_others(&self.msgs));
+            self.push_msg(json!({"role": "user", "content": unanswered_line(&name)}));
         }
     }
 
@@ -28023,6 +28047,18 @@ Keep builds green.
         let (_d, mut a) = un_agent("un-same", m);
         a.note_open(); a.tell_unanswered();
         assert_eq!(un_lines(&a), 1, "build 1 is still open");
+        let line = a.msgs.last().unwrap().clone();
+        assert!(first_text(&line).contains("\" and contains \"1 right?\" on."), "{}", first_text(&line));
+        assert!(names(&line, &a.msgs[0]) && !names(&line, &a.msgs[3]), "the line fits only build 1");
+        // Broken off after the line: build 1 is found again, not the last message that begins alike.
+        a.msgs.extend(un_step("c2"));
+        a.msgs.push(un_user("C"));
+        fs::write(a.dir.join("events.jsonl"), transcript_to_jsonl(&[json!({"kind": "assistant", "calls": 0, "t": 1}), json!({"kind": "assistant", "calls": 1, "t": 2})])).unwrap();
+        a.note_open();
+        assert_eq!(a.open.len(), 3, "{:?}", a.open);
+        // One text is the beginning of the other; letters of more than one byte.
+        assert_eq!(name_of(&format!("{long}\u{e4}\u{f6}"), &[format!("{long}\u{e4}\u{f6} \u{fc}")]), head_of(&long));
+        assert!(name_of(&format!("{long}x\u{e4} y"), &[format!("{long}x\u{f6} y")]).ends_with("contains \"x\u{e4} y"));
     }
 
     #[test]
@@ -28048,6 +28084,7 @@ Keep builds green.
         m.push(un_user("B"));
         m.push(un_user(&unanswered_line(&head_of(first_text(&one[3])))));
         m.extend(un_step("c3"));
+        let named = one[3].clone();
         for (msgs, want) in [(&mut m, vec!["A \"quoted\" on. it", "B", "C"]), (&mut one, vec!["A \"quoted\" on. it", "C"])] {
             msgs.push(un_user("[self-wake] auto-rearm after model_error stop"));
             msgs.push(un_user("C"));
@@ -28056,7 +28093,7 @@ Keep builds green.
             a.note_open();
             assert_eq!(a.open, want);
             a.tell_unanswered();
-            assert_eq!(named_first_open(a.msgs.last().unwrap()), Some("A \"quoted\" on. it"));
+            assert!(names(a.msgs.last().unwrap(), &named), "{}", first_text(a.msgs.last().unwrap()));
             fs::write(dir.join("events.jsonl"), events(0)).unwrap();
             a.note_open();
             assert_eq!(a.open, ["C"], "the last turn ended with an answer");
