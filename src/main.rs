@@ -2479,6 +2479,7 @@ fn own_exe() -> Option<PathBuf> {
 /// How a timer or a wake starts nib. A box may have a start script under the name nib that calls this
 /// program with its own full path as the name (`exec -a`): it gives an agent its tokens and chooses
 /// the version, so the next start goes through it again.
+#[cfg(not(test))] // the unit tests must not start themselves
 fn called_as() -> Option<PathBuf> {
     let name = env::args_os().next().map(PathBuf::from);
     name.filter(|p| p.is_absolute() && p.is_file()).or_else(own_exe)
