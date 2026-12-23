@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Two false statements in the texts for agents:** the memory warning comes at 67%, not 80%, and the price list no longer names the claude, codex and agy backends that were removed in v0.3.6.
 - **Restart loop:** a message to a stopped or crashed agent whose launcher does not name itself in `NIB_WAKE_BIN` started that launcher again and again (hundreds of processes in seconds) and was never delivered. It is now handed over once (#153). The sender gets the reply and the exit code again, and `--fresh`, `-m`, `-p` and `key=value` reach the agent; before, they were dropped (#159). A launcher that still starts nib 0.3.18 to 0.3.21 can loop: replace every nib binary.
 - **Every message is answered once:** a message that arrives while the model writes its last reply is answered in the same run instead of never (#160). Messages that reach a stopped agent at the same moment start one process, not several; it holds `run.lock` in the agent's folder (#163). The agent stops only after a last look at its transcript under `transcript.lock`, and senders check under the same lock.
 - **Crashed agents come back:** the reaper also resumes an agent whose crash another agent saw first, up to one hour after the crash (#161). On Linux a dead agent no longer counts as running because another program got its process id (#162).
