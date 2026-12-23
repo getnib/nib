@@ -12155,7 +12155,20 @@ fn registry_fix(entry: &mut Value) {
     if entry["status"] == "running" && !record_alive(entry) {
         entry["status"] = json!(CRASHED_STATUS);
         entry["reason"] = json!(CRASHED_REASON);
+        entry["crashed_ms"] = json!(now_ms() as u64);
     }
+}
+
+/// How long after a crash was first seen the reaper still resumes the agent by itself.
+const CRASH_RESUME_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// A crash that some reader or another agent's save has already marked, and no reaper has handled.
+fn crash_not_handled(entry: &Value, now: u64) -> bool {
+    entry["status"] == CRASHED_STATUS
+        && entry["reason"] == CRASHED_REASON
+        && entry["crashed_ms"]
+            .as_u64()
+            .is_some_and(|t| now.saturating_sub(t) <= CRASH_RESUME_WINDOW_MS)
 }
 
 /// Rewrite any `running` registry line whose pid is dead to `crashed`, and repair its
@@ -12546,10 +12559,8 @@ fn reap_stale_agents_with(
         if name.is_empty() || validate_agent_name(name).is_err() {
             continue;
         }
-        if entry["status"] != "running" {
-            continue;
-        }
-        if record_alive(&entry) {
+        let died = entry["status"] == "running" && !record_alive(&entry);
+        if !died && !crash_not_handled(&entry, now) {
             continue;
         }
         let mut fixed = entry.clone();
@@ -12567,7 +12578,7 @@ fn reap_stale_agents_with(
         let dir = agents_dir_in(state_dir).join(name);
         let mut meta = read_meta(&dir);
         if meta.is_object()
-            && meta["status"] == "running"
+            && (meta["status"] == "running" || meta["status"] == CRASHED_STATUS)
             && !record_alive(&meta)
         {
             meta["status"] = json!(CRASHED_STATUS);
@@ -28388,6 +28399,28 @@ Keep builds green.
         assert!(is_running(&reg, "gone"), "the same process is alive");
         registry_set(&reg, &line(Value::Null));
         assert!(is_running(&reg, "gone"), "a line from an older nib is judged by the pid");
+    }
+
+    #[test]
+    fn test_reaper_resumes_a_crash_that_another_agent_saw_first() {
+        let now = now_ms() as u64;
+        let (_tmp, root, reg, dir) =
+            reaper_fixture("crash-seen", "worker", 99999980, "running", None, None);
+        // Any other agent's step rewrites the registry and marks the dead line.
+        registry_set(&reg, &json!({"name": "other", "pid": process::id(), "status": "running"}));
+        let state_dir = root.join(".nib");
+        let reap = |t: u64| {
+            reap_stale_agents_with(&root, &state_dir, t, None, &|_, _| true, &mut |_: &str, _: &str| {})
+        };
+        let rep = reap(now);
+        assert_eq!(rep.resumed, vec!["worker".to_string()], "{rep:?}");
+        assert!(read_wake_state(&dir).is_some(), "a wake is armed");
+        assert!(reap(now).reaped.is_empty(), "handled once");
+        // An old crash nobody handled is left alone: no crowd of agents after an update.
+        for crashed_ms in [json!(now - 2 * CRASH_RESUME_WINDOW_MS), Value::Null] {
+            registry_set(&reg, &json!({"name": "old", "pid": 99999979, "status": "crashed", "reason": "died", "crashed_ms": crashed_ms}));
+            assert!(reap(now).reaped.is_empty());
+        }
     }
 
     #[test]
