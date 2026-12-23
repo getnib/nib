@@ -11051,8 +11051,11 @@ impl Agent {
         // The file may have grown since it was last read: a message sent meanwhile is kept, and an
         // edit by someone else wins over the cut (it is adopted at the next step).
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
-        let now_on_disk = fs::read_to_string(self.dir.join(TRANSCRIPT)).unwrap_or_default();
-        if !now_on_disk.is_empty() && now_on_disk != self.disk {
+        let now_on_disk = match fs::read_to_string(self.dir.join(TRANSCRIPT)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.disk.clone(),
+            read => read.unwrap_or_default(), // unreadable: like an edit, the next step repairs it
+        };
+        if now_on_disk != self.disk {
             match now_on_disk.strip_prefix(self.disk.as_str()).map(parse_transcript) {
                 Some(Ok(arrived)) => new_msgs.extend(arrived),
                 _ => {
@@ -29512,6 +29515,20 @@ Keep builds green.
         let disk = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
         let said: Vec<&str> = disk.iter().map(|m| m["content"].as_str().unwrap()).collect();
         assert_eq!(said, ["one", "reply to one", "two", "reply to two"]);
+    }
+
+    #[test]
+    fn the_cut_does_not_overwrite_a_file_it_cannot_read() {
+        let (dir, mut a) = cold_agent("cut-byte", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        let mut raw = fs::read(dir.join(TRANSCRIPT)).unwrap();
+        raw.extend(b"{\"role\":\"user\",\"content\":\"new \xff message\"}\n");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        a.compact_before_cold_read(last);
+        assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "repaired at the next step, not lost");
+        assert!(a.save("running", None));
+        assert!(transcript_to_jsonl(&a.msgs).contains("message"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
