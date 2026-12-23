@@ -289,7 +289,7 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
           (<code>active</code>, <code>done</code>, <code>paused</code>) in <code>meta.json</code> and
           <code>.nib/agents.jsonl</code>, and exposes <code>session/get_goal</code>, <code>session/set_goal</code>, and
           <code>goal_update</code> over ACP (alongside <code>nib goal</code> in the CLI and <code>/goal</code> in the
-          REPL). Unlike other harnesses, it never sends automated reminder messages or checks completion — when updated
+          REPL). It never sends automated reminder messages or checks completion — when updated
           externally it delivers one plain user message into <code>transcript.jsonl</code>, and the agent manages it in
           <code>transcript.jsonl</code> and <code>goal.md</code>.
         </p>

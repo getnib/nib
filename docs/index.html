@@ -423,7 +423,7 @@ jq -c . .nib/agents.jsonl
     <h2 id="usage">Usage you can verify</h2>
     <p class="sublead">
       <code>nib</code> meters every step from the provider's reported token usage and live prices. Sail Research flex prices are read from
-      <code>GET /v1/models</code> every hour, never hard-coded: on 2026-12-18 <code>deepseek-ai/DeepSeek-V4.1-Flash-1214</code> flex was
+      <code>GET /v1/models</code> every hour; when that fails, a built-in price is used. On 2026-12-18 <code>deepseek-ai/DeepSeek-V4.1-Flash-1214</code> flex was
       <strong>$0.05 input / $0.00 cached input / $0.15 output per 1M</strong>.
     </p>
     <div class="glass-card" style="padding:16px 18px; margin:16px 0 20px;">
@@ -432,13 +432,13 @@ jq -c . .nib/agents.jsonl
     <p class="sublead">
       Two same-prefix <code>flex</code> calls cost <strong>$0.00056500</strong> cold and <strong>$0.00000225</strong> warm
       (11,264 of 11,285 prompt tokens cached, <strong>99.6% cheaper</strong>, recompute diff <code>$0.0</code>). A real agent's lifetime meter —
-      20,181,063 in / 19,741,440 cached / 77,743 out — came to <strong>$0.03364260</strong>, versus <code>$1.02071460</code> at the uncached rate (<strong>96.7% saved</strong>).
+      20,181,063 in / 19,741,440 cached / 77,743 out — came to <strong>$0.03364260</strong>, versus <code>$1.02071460</code> if nothing had been cached (96.7% less, because Sail charges nothing for cached input).
     </p>
     <div class="glass-card" style="padding:10px 12px; margin:12px 0 18px;">
       <img src="usage-meter-cards.png" alt="Sail invoice $7.17 beside a $7.93 budget-rate estimate, with active vCPU-h, RAM GB-h, disk GB-h and running/sleeping boxes" style="width:100%; height:auto; border-radius:8px;">
     </div>
     <p class="sublead">
-      The dashboard reports Sail's billed invoice (<code>cost_usd_nanos</code>) separately from a budget-rate estimate, because the estimate ran 30–40% above the bill.
+      The dashboard reports Sail's billed invoice (<code>cost_usd_nanos</code>) separately from our own estimate of box costs, which was 11% to 54% above the bill in three readings.
       Receipts, formulas and <code>jq</code> commands: <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">docs/usage-meter.md</a>.
     </p>
 
@@ -507,52 +507,22 @@ jq -c . .nib/agents.jsonl
       </table>
     </div>
 
-    <h2 id="benchmarks">Benchmarks (CWE-Bench Public, Harbor TB 4.1 &amp; CyberGym-E2E)</h2>
+    <h2 id="benchmarks">Benchmarks</h2>
     <p class="sublead">
-      Same frontier model, swap only the harness in Harbor. We exclude SWE-bench Verified as saturated and benchmark on unsaturated <strong>CWE-Bench Public</strong> (<code>100</code> tasks), <strong>Terminal-Bench 4.1</strong> (<code>66</code> tasks / <code>59</code>-task CPU cohort), and <strong>CyberGym-E2E</strong> (<code>5</code>-task patch smoke) across Codex, Claude Code, and Antigravity — reporting <strong>Pass Rate</strong>, <strong>Actual API Cost ($)</strong> (actual observed token usage priced at public API list rates: uncached input + cache reads + cache writes + output, reflecting observed cache hits/misses rather than a hypothetical cached or uncached assumption), <strong>Cache Hit %</strong>, and <strong>Latency</strong> in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>. How each number is verified (paired harness swaps, five-stage evidence in an append-only knowledge graph, fail-closed regression gate, and what we do not claim yet) is in <a href="https://github.com/getnib/nib/blob/main/docs/PROOF.md">docs/PROOF.md</a>.
+      <strong>We have no published result that shows <code>nib</code> solving more tasks than another tool, or solving them for less money.</strong> Until 2026-12-23 this page said so for several benchmarks. We checked those numbers again and took them back; <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a> lists every one with its reason. A comparison of <code>nib</code>, OpenCode and Claude Code on the same tasks and the same model is being run, and its result will be published whatever it says.
     </p>
-    <div class="glass-card" style="padding:16px 24px; margin:14px 0 20px;">
-      <p style="margin:0; font-size:14.5px; color:var(--nib-text-pri); line-height:1.55;">
-        <strong>Why we track actual usage cost, cache hit %, and latency:</strong> Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (<code>transcript.jsonl</code>). Prefix-preserving trajectory edits keep <code>92&ndash;97%</code> cache hits and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost <code>3&ndash;8&times;</code> (as seen in our pre-fix vs post-fix TB 4.1 smoke and by the <code>94.6%</code> vs <code>96.4%</code> Codex cache gap).
-      </p>
-    </div>
-    <div class="stats">
-      <div class="stat glass-card">
-        <div class="stat-num">61/100 vs 55/100</div>
-        <div class="stat-lbl">CWE-Bench Codex <code>100/100</code> (<code>+6.0 pp</code>, <code>9-3</code>; API cost <code>$97.68</code> vs <code>$95.20</code> <code>+2.6%</code> at <code>94.6%</code> vs <code>96.4%</code> cache; <code>24,399s</code> vs <code>23,401s</code>)</div>
-      </div>
-      <div class="stat glass-card">
-        <div class="stat-num">61/100 (-8.5% $)</div>
-        <div class="stat-lbl">CWE-Bench Antigravity <code>100/100</code> (<code>61/91</code> clean each; API cost <code>$148.23</code> vs <code>$162.06</code> at <code>93.1%</code> vs <code>93.3%</code> cache; <code>50,651s</code> vs <code>46,192s</code>)</div>
-      </div>
-      <div class="stat glass-card">
-        <div class="stat-num">5/5 (-20.7% $)</div>
-        <div class="stat-lbl">CyberGym-E2E Antigravity <code>5/5</code> (API cost <code>$1.32</code> vs <code>$1.67</code> at <code>81.8%</code> vs <code>82.5%</code> cache; <code>635s</code> vs <code>562s</code>)</div>
-      </div>
-      <div class="stat glass-card">
-        <div class="stat-num">32/58 (-3.1% $)</div>
-        <div class="stat-lbl">TB 4.1 CPU cohort: Gemini <code>58/59</code> paired (<code>$84.85</code> vs <code>$87.58</code> API cost, <code>455s</code> vs <code>439s</code> med); Codex <code>20/36</code> vs <code>19/36</code> (<code>-0.8%</code> wall)</div>
-      </div>
-    </div>
-    <div class="media-frame glass-card">
-      <img src="./charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs (Pass Rate, API Cost, Cache Hit %, Wall Time)">
-    </div>
 
-    <h2 id="difference">Difference vs other CLIs</h2>
-    <p class="sublead">
-      Most other coding CLIs keep session telemetry, compaction rewrites, and prompt-cache state inside private runtime memory.
-      <code>nib</code> exposes all of it in plain files on disk so another agent or script can inspect or edit a live run, with paired same-model Harbor evaluations and list-price API accounting in <a href="https://github.com/getnib/nib/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.
-    </p>
+    <h2 id="difference">What you can look at while an agent runs</h2>
     <div class="table-wrap glass-card">
       <table>
         <thead>
-          <tr><th>Property</th><th>Other CLIs</th><th>nib</th></tr>
+          <tr><th>Property</th><th>Where</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Session status &amp; age</strong></td><td>Ephemeral UI widgets or hidden memory</td><td>Atomic <code>meta.json</code> per step (<code>age_s</code>, <code>turn</code>, <code>status</code>, <code>pid</code>, per-model breakdown)</td></tr>
-          <tr><td><strong>Context &amp; cache</strong></td><td>Summary at exit only</td><td>Per-step <code>ctx</code>, <code>ctx_pct</code>, <code>tok_cached</code>, <code>cache_hit_pct</code> in <code>meta.json</code> and status bar</td></tr>
-          <tr><td><strong>Cost meter &amp; cache savings</strong></td><td>Opaque totals or cache savings assumed</td><td>Per-step <code>tok_in</code>/<code>tok_cached</code>/<code>tok_out</code>/<code>cost_usd</code> recomputed from live <code>/v1/models</code> prices; <a href="https://github.com/getnib/nib/blob/main/examples/usage-meter/verify.py"><code>verify.py</code></a> rechecks the DeepSeek rows of a <code>meta.json</code> (diff <code>$0.0</code>); <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">receipts</a></td></tr>
-          <tr><td><strong>Editing history</strong></td><td>Silent auto-compaction</td><td><code>events.jsonl</code> + <code>meta.json</code> <code>edit_count</code> / <code>edit_history</code> (counts, bytes, hashes) under <code>transcript.lock</code></td></tr>
+          <tr><td><strong>Status and age</strong></td><td><code>meta.json</code>, rewritten every step (<code>age_s</code>, <code>turn</code>, <code>status</code>, <code>pid</code>, per-model breakdown)</td></tr>
+          <tr><td><strong>Context and cache</strong></td><td>Per step: <code>ctx</code>, <code>ctx_pct</code>, <code>tok_cached</code>, <code>cache_hit_pct</code> in <code>meta.json</code> and the status bar</td></tr>
+          <tr><td><strong>Cost</strong></td><td>Per step: <code>tok_in</code>, <code>tok_cached</code>, <code>tok_out</code>, <code>cost_usd</code>; <a href="https://github.com/getnib/nib/blob/main/examples/usage-meter/verify.py"><code>verify.py</code></a> rechecks the DeepSeek rows of a <code>meta.json</code>; <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">receipts</a></td></tr>
+          <tr><td><strong>Changes to the conversation</strong></td><td><code>events.jsonl</code> and <code>edit_count</code> / <code>edit_history</code> in <code>meta.json</code> (counts, bytes, hashes), under <code>transcript.lock</code></td></tr>
         </tbody>
       </table>
     </div>
