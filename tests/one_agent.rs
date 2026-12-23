@@ -745,8 +745,13 @@ fn the_senders_key_does_not_reach_the_agents_server_on_any_way() {
     b.wait("the wake", || requests() == 3);
     b.wait("the stop", || fs::read_to_string(b.home().join(".nib/agents.jsonl")).unwrap().contains(r#""status":"stopped""#));
     fs::write(b.agent("w").join("wake.json"), r#"{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"y","set_at_ms":1,"token":"t"}"#).unwrap();
-    call(false, &["__reap"]);
-    b.wait("the reaped wake", || requests() == 4);
+    // The timer program of the last wake ends a moment after the turn; until then the reaper leaves
+    // the agent to it. So reap again, as a supervisor does.
+    b.wait("the reaped wake", || {
+        call(false, &["__reap"]);
+        std::thread::sleep(Duration::from_millis(200));
+        requests() == 4
+    });
     let seen = seen.lock().unwrap();
     assert!(seen[0].contains("key-of-the-agent"), "the agent's own shell still uses its key");
     assert!(!seen.iter().any(|r| r.contains("key-of-the-sender")), "leaked in request {:?}", seen.iter().position(|r| r.contains("key-of-the-sender")));
