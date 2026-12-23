@@ -10603,6 +10603,18 @@ impl Agent {
         if last_turn_ms == 0 || now.saturating_sub(last_turn_ms) < PROMPT_CACHE_MS {
             return false;
         }
+        // One cut per absence: when the start after it failed (provider down), the next start must
+        // not cut again, or the message that is still waiting for an answer would be the next to go.
+        let cut_since = fs::read_dir(&self.dir).into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_prefix("transcript.pre_cold_")
+                .and_then(|r| r.strip_suffix(".jsonl"))
+                .and_then(|t| t.parse::<u64>().ok())
+                .is_some_and(|t| t > last_turn_ms)
+        });
+        if cut_since {
+            return false;
+        }
         let min_ctx = self.cfg["cold_wake_min_tokens"].as_u64().unwrap_or(COLD_WAKE_MIN_TOKENS);
         let chars: usize = self.msgs.iter().map(|m| m.to_string().len()).sum();
         if ((chars / 4) as u64) < min_ctx {
@@ -10715,9 +10727,14 @@ impl Agent {
         let tail_budget = keep_chars.saturating_sub(fu_chars);
         let mut tail: Vec<Value> = Vec::new();
         let mut size = 0usize;
-        for m in self.msgs[start..].iter().rev() {
+        // After an absence, what came in since the last reply is still unanswered: keep all of it.
+        let unanswered = match (&cold, self.msgs.iter().rposition(|m| m["role"] == "assistant")) {
+            (Some(_), Some(i)) => i + 1,
+            _ => self.msgs.len(),
+        };
+        for (i, m) in self.msgs.iter().enumerate().skip(start).rev() {
             let s = m.to_string().len();
-            if !tail.is_empty() && size + s > tail_budget {
+            if i < unanswered && !tail.is_empty() && size + s > tail_budget {
                 break;
             }
             tail.push(m.clone());
@@ -28694,6 +28711,37 @@ Keep builds green.
             assert_eq!(a.msgs, before, "{tag}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_waiting_message_survives_failed_starts_after_a_late_wake() {
+        let (dir, mut a) = cold_agent("cut-failed", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        let cuts = |d: &Path| {
+            fs::read_dir(d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("transcript.pre_cold_")).count()
+        };
+        // A long message, then the wake nib arms itself after the provider failed.
+        a.push_msg(json!({"role": "user", "content": format!("LONG QUESTION {}", "q ".repeat(110_000))}));
+        assert!(a.sync_transcript());
+        assert!(a.compact_before_cold_read(last));
+        a.push_msg(json!({"role": "user", "content": "[self-wake] auto-rearm after model_error stop"}));
+        assert!(a.sync_transcript());
+        thread::sleep(Duration::from_millis(5));
+        a.compact_before_cold_read(last);
+        assert!(transcript_to_jsonl(&a.msgs).contains("LONG QUESTION"), "not answered yet");
+        assert_eq!(cuts(&dir), 1, "one cut and one saved copy per absence");
+        let _ = fs::remove_dir_all(&dir);
+
+        // The first cut comes only at the second start: the first one failed within the hour.
+        let (dir, mut a) = cold_agent("cut-failed2", json!({}), 61 * 60_000);
+        a.push_msg(json!({"role": "user", "content": format!("LONG QUESTION {}", "q ".repeat(110_000))}));
+        a.push_msg(json!({"role": "user", "content": "[self-wake] auto-rearm after model_error stop"}));
+        assert!(a.sync_transcript());
+        assert!(a.compact_before_cold_read(last));
+        let text = transcript_to_jsonl(&a.msgs);
+        assert!(text.contains("LONG QUESTION") && text.contains("NEW MESSAGE"), "both unanswered");
+        assert!(!text.contains("step 0 "), "older turns still go");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
