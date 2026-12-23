@@ -188,3 +188,113 @@ fn print_mode_still_ends_with_its_caller() {
     assert_eq!((count(&root, "b", "start"), count(&root, "b", "stop")), (1, 0), "(started, finished)");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The files `run_turn_apart` left in the agent's folder.
+fn left(root: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(root.join(".nib/agents/b/out")).unwrap();
+    files.map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("restart-")).collect()
+}
+
+#[test]
+fn ended_senders_do_not_fill_the_folder() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("files", 1);
+    for i in 1..4 {
+        let _ = std::fs::remove_file(root.join("model.calls"));
+        sender_ended(&root, &["-n", "b", "work"], rustix::process::Signal::Kill);
+        assert!(until(10, || count(&root, "b", "stop") == i), "turn {i} ends");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!left(&root).iter().any(|n| n.ends_with(".txt")), "the message was taken: {:?}", left(&root));
+    }
+    assert!(cmd(&root, BIN).args(["-n", "b", "last"]).output().unwrap().status.success());
+    assert!(left(&root).is_empty(), "{:?}", left(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `nib -n b SECOND` where no file can grow over 20 KB (`ulimit -f`), as on a nearly full disk.
+#[cfg(target_os = "linux")]
+fn without_room(root: &Path, launcher: Option<&Path>) -> std::process::Output {
+    let mut first = cmd(root, BIN);
+    if let Some(l) = launcher {
+        first.env("NIB_WAKE_BIN", l);
+    }
+    assert!(first.args(["-n", "b", "first"]).output().unwrap().status.success());
+    cmd(root, "sh").args(["-c", "trap '' XFSZ; ulimit -f 40; exec \"$0\" -n b SECOND", BIN]).output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_does_not_lose_the_message() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("full", 0);
+    let out = without_room(&root, None);
+    let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("THE ANSWER"), "{text} {err}");
+    assert!(!err.contains("goes on"), "the turn ran in this process, so it does not: {err}");
+    assert!(std::fs::read_to_string(root.join(".nib/agents/b/transcript.jsonl")).unwrap().contains("SECOND"));
+    assert!(left(&root).is_empty(), "{:?}", left(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_never_starts_an_agent_without_its_launcher() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("full-launcher", 0);
+    let launcher = root.join("launcher");
+    script(&launcher, &format!("exec {BIN} \"$@\""));
+    let out = without_room(&root, Some(&launcher));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("was not delivered"), "{err}");
+    assert_eq!(count(&root, "b", "start"), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_that_cannot_be_written_does_not_end_the_turn() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("devfull", 0);
+    let full = || std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    // As the turn's own process, and as its sender.
+    for (n, restarted) in [(1, "b"), (2, "")] {
+        let mut c = cmd(&root, BIN);
+        c.args(["-n", "b", "work"]).env("NIB_RESTARTED", restarted).stdout(full()).stderr(full());
+        let status = c.status().unwrap();
+        assert!(status.success(), "{status}");
+        assert_eq!(count(&root, "b", "stop"), n);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_message_that_was_not_taken_is_kept_and_the_sender_hears_where() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("refused", 0);
+    let launcher = root.join("launcher");
+    script(&launcher, &format!("[ -e \"$NIB_ROOT/broken\" ] && exit 3; exec {BIN} \"$@\""));
+    assert!(cmd(&root, BIN).args(["-n", "b", "first"]).env("NIB_WAKE_BIN", &launcher).output().unwrap().status.success());
+    std::fs::write(root.join("broken"), "").unwrap();
+    let out = cmd(&root, BIN).args(["-n", "b", "SECOND"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    let file = err.lines().find_map(|l| l.split_once("kept in ")).expect("says where").1.to_string();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "SECOND");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_turn_keeps_the_name_nib_was_called_by() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("name", 2);
+    let mut sender = cmd(&root, BIN).arg0("/somewhere/nib.harness").args(["-n", "b", "work"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    assert!(until(20, || root.join("model.calls").exists()), "the model was asked");
+    let meta = std::fs::read_to_string(root.join(".nib/agents/b/meta.json")).unwrap();
+    let pid = serde_json::from_str::<serde_json::Value>(&meta).unwrap()["pid"].as_u64().unwrap();
+    assert_ne!(pid, u64::from(sender.id()), "a process of its own");
+    let called = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap().replace('\0', " ");
+    assert!(called.starts_with("/somewhere/nib.harness -n b "), "{called}");
+    assert!(sender.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
+}
