@@ -136,6 +136,8 @@ fn install_ps1_keeps_the_old_nib_when_the_new_one_cannot_run() {
             .env("NIB_INSTALL_DIR", &dest)
             .env("PROCESSOR_ARCHITECTURE", "AMD64")
             .env_remove("NIB_VERSION")
+            // Set by PowerShell 7 on CI: Windows PowerShell then does not find its own modules.
+            .env_remove("PSModulePath")
             .output()
             .unwrap()
     };

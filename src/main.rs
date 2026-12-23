@@ -3961,7 +3961,7 @@ fn turn_cost_record(tu: &TurnUsage, cfg: &Value, model: &str) -> Value {
     // History was still free when the prompt cache supplied part of this call's prompt.
     let history_free = tu.pc > 0;
     let input_price = input_price_per_m(cfg, model, tu.pi);
-    let line = format_turn_cost_line(
+    let mut line = format_turn_cost_line(
         cost,
         in_usd,
         out_usd,
@@ -3970,8 +3970,13 @@ fn turn_cost_record(tu: &TurnUsage, cfg: &Value, model: &str) -> Value {
         tu.pi,
         input_price,
     );
+    // nib 2026-12-23: every paid retry (a resend after a failed generation) is counted and shown.
+    if tu.retries > 0 {
+        line.push_str(&format!("; retries {}", tu.retries));
+    }
     json!({
         "line": line,
+        "retries": tu.retries,
         "cost_usd": cost,
         "in_usd": in_usd,
         "out_usd": out_usd,
@@ -5634,6 +5639,7 @@ struct TurnUsage {
     api_cost: f64,
     opencode_allowance: f64,
     basis: &'static str,
+    retries: u64,
 }
 
 fn append_context_warning_to_msg(msg: &mut Value, warn: &str) {
@@ -8218,7 +8224,13 @@ impl Agent {
             .filter(|s| !s.is_empty())
             .unwrap_or("flex")
             .to_string();
+        // sail_max_attempts (default 8): transport tries for one request. A retry before a reply
+        // exists (connection lost, 429, 5xx) keeps the SAME Idempotency-Key, so Sail replays the
+        // generation and never bills it twice -> free, logged only in events.
         let max_attempts = self.cfg["sail_max_attempts"].as_u64().unwrap_or(8).max(1);
+        // sail_max_generations (default 2): paid generations for one turn = the first + at most
+        // ONE real retry after a failed, expired or stuck one (new Idempotency-Key, new bill).
+        let max_generations = self.cfg["sail_max_generations"].as_u64().unwrap_or(2).max(1);
         let poll_initial_ms = self.cfg["sail_poll_initial_ms"]
             .as_u64()
             .unwrap_or(500)
@@ -8243,7 +8255,7 @@ impl Agent {
         let mut last = String::new();
         let mut retry_after_s: Option<u64> = None;
         let mut attempt = 0u64;
-        let mut stuck: Option<String> = None;
+        let mut generation = 1u64; // paid generations started so far (1 = the first request)
         while attempt < max_attempts {
             if self.cancelled() {
                 return Err("interrupted by user".into());
@@ -8367,27 +8379,28 @@ impl Agent {
                     break;
                 }
                 if status == "in_progress" && status_since.elapsed() > in_progress_timeout {
-                    // Stuck generation: the next try is a new submission, not a poll. Sail knows no
-                    // cancel, so the old one may still finish and be billed; hence one new try only,
-                    // and its id is kept.
+                    // Stuck generation: the next try is a new submission, not a poll. Sail has no
+                    // way to cancel, so the old one may still finish and be billed: it counts as a
+                    // paid one, and its id is kept.
                     let secs = in_progress_timeout.as_secs();
-                    let first = stuck.replace(id.clone());
+                    let again = generation < max_generations;
                     self.event(
                         "sail_abandoned",
-                        json!({"id": id, "in_progress_s": secs, "resubmit": first.is_none()}),
+                        json!({"id": id, "in_progress_s": secs, "resubmit": again}),
                     );
-                    last = match &first {
-                        None => format!("Sail response {id} still in_progress after {secs}s; resubmitting once"),
-                        Some(first) => format!("Sail response {id} still in_progress after {secs}s, like {first} before it; given up"),
-                    };
+                    last = format!(
+                        "Sail response {id} still in_progress after {secs}s; {}",
+                        if again { "sending it again" } else { "given up" }
+                    );
                     self.event(
                         "model_error",
                         json!({"provider": "sail", "attempt": attempt, "error": last}),
                     );
-                    if first.is_some() {
+                    if !again {
                         return Err(last);
                     }
-                    idem = new_idem(&self.dir, attempt);
+                    generation += 1;
+                    idem = new_idem(&self.dir, generation - 1);
                     abandoned = true;
                     break;
                 }
@@ -8462,8 +8475,19 @@ impl Agent {
                     "model_error",
                     json!({"provider": "sail", "attempt": attempt, "error": last}),
                 );
-                // A failed generation is over; the next try is a new submission.
-                idem = new_idem(&self.dir, attempt);
+                // A failed generation is over. Only ONE new paid generation is allowed
+                // (sail_max_generations, default 2 = first + 1 retry); free transport retries
+                // above keep the same Idempotency-Key and are never billed twice.
+                if generation >= max_generations {
+                    return Err(last);
+                }
+                generation += 1;
+                idem = new_idem(&self.dir, generation - 1);
+                retry_after_s = None;
+                self.event(
+                    "model_new_generation",
+                    json!({"provider": "sail", "generation": generation, "paid_retry": generation - 1}),
+                );
                 continue;
             }
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -8471,6 +8495,7 @@ impl Agent {
             let mut v = sail_response_to_chat(&obj, prices, latency_ms)?;
             v["usage"]["sail"]["price_source"] = json!(price_source);
             v["usage"]["sail"]["attempts"] = json!(attempt);
+            v["usage"]["sail"]["retries"] = json!(generation - 1);
             let served_tier = obj["service_tier"].as_str().unwrap_or("");
             let u = &v["usage"];
             self.event(
@@ -9165,6 +9190,7 @@ impl Agent {
             api_cost: turn_api_cost,
             opencode_allowance: turn_allowance,
             basis: turn_basis,
+            retries: u["sail"]["retries"].as_u64().unwrap_or(0),
         }
     }
 
@@ -16184,6 +16210,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
             cost: 0.00622,
             api_cost: 0.00622,
             opencode_allowance: 0.0,
+            retries: 0,
             basis: "config",
         };
         let rec = turn_cost_record(&tu, &cfg, "cost-test");
@@ -16207,6 +16234,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
             cost: 0.0145,
             api_cost: 0.0145,
             opencode_allowance: 0.0,
+            retries: 0,
             basis: "config",
         };
         let mrec = turn_cost_record(&miss, &cfg, "cost-test");
@@ -16225,6 +16253,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
             cost: 0.0,
             api_cost: 0.0,
             opencode_allowance: 0.0,
+            retries: 0,
             basis: "unknown",
         };
         let z = turn_cost_record(&zero, &cfg, "cost-test");
@@ -16244,6 +16273,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
             cost: 0.0115,
             api_cost: 0.0115,
             opencode_allowance: 0.0,
+            retries: 0,
             basis: "config",
         };
         let rec = turn_cost_record(&tu, &cfg, "x-test");
@@ -23861,6 +23891,7 @@ Keep builds green.
         let (v, _) = agent.call_model().expect("call_model should resubmit");
         handle.join().unwrap();
         assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        assert_eq!(v["usage"]["sail"]["retries"], 1, "a second paid request is counted");
         let mut reqs = vec![];
         while let Ok(r) = rx.try_recv() {
             reqs.push(r);
@@ -23889,6 +23920,110 @@ Keep builds green.
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("still in_progress after 0s"), "events: {ev}");
         assert!(ev.contains("\"model_error\""), "events: {ev}");
+    }
+
+    #[test]
+    fn sail_free_transport_retries_are_not_paid() {
+        // Connection breaks before a reply exists (3 times) then an answer: the request is sent
+        // again with the SAME Idempotency-Key (free, replayed by Sail), the reply arrives, and the
+        // turn counts ONE paid request (usage.sail.retries = 0).
+        use std::io::{Read, Write};
+        let usage = json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5, "total_tokens": 1005});
+        let created = json!({"id": "resp_ok", "status": "queued", "service_tier": "flex"}).to_string();
+        let done = json!({"id": "resp_ok", "status": "completed", "service_tier": "flex", "model": SAIL_DEFAULT_MODEL,
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": usage}).to_string();
+        let models = sail_models_listing().to_string();
+        let lis = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = lis.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen2 = seen.clone();
+        let srv = std::thread::spawn(move || {
+            for i in 0..8 {
+                let (mut c, _) = match lis.accept() { Ok(x) => x, Err(_) => break };
+                let mut head = String::new();
+                let mut data: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 65536];
+                // read headers, then the whole body (content-length) so the close() below is clean
+                loop {
+                    let n = c.read(&mut tmp).unwrap_or(0);
+                    if n == 0 { break; }
+                    data.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head = String::from_utf8_lossy(&data[..pos]).to_string();
+                        let mut cl = 0usize;
+                        for l in head.lines() {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); }
+                            }
+                        }
+                        if data.len() >= pos + 4 + cl { break; }
+                    }
+                }
+                if data.is_empty() { continue; }
+                if i < 3 {
+                    // break the connection before any reply (transport error, no response id yet)
+                    drop(c);
+                    continue;
+                }
+                let first = head.lines().next().unwrap_or("").to_string();
+                seen2.lock().unwrap().push(first.clone());
+                let body = if first.starts_with("POST /v1/responses") { created.clone() }
+                    else if first.contains("/v1/models") { models.clone() }
+                    else { done.clone() };
+                let code = if first.starts_with("POST ") { "202 Accepted" } else { "200 OK" };
+                let _ = c.write_all(format!("HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", code, body.len(), body).as_bytes());
+                let _ = c.flush();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let base = format!("http://{}", addr);
+        let (_tmp, _dir, mut agent) = sail_test_agent("sail-free-retry", &base, "hi");
+        agent.retry_base_ms = 1;
+        let (v, _) = agent.call_model().expect("3 broken connections then an answer should arrive");
+        srv.join().ok();
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        assert_eq!(v["usage"]["sail"]["retries"], 0, "one paid request only");
+        assert_eq!(v["usage"]["sail"]["attempts"], 4, "1 + 3 transport retries");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.iter().filter(|l| l.starts_with("POST /v1/responses")).count(), 1);
+    }
+
+    #[test]
+    fn sail_failed_generation_is_retried_only_once() {
+        // status failed twice: the turn ends after the SECOND paid generation (1 real retry).
+        let (base, rx, handle) = spawn_mock_http_with_headers(vec![
+            (202, vec![], json!({"id": "resp_f1", "status": "failed", "service_tier": "flex", "error": {"message": "boom1"}})),
+            (202, vec![], json!({"id": "resp_f2", "status": "failed", "service_tier": "flex", "error": {"message": "boom2"}})),
+        ]);
+        let (_tmp, dir, mut agent) = sail_test_agent("sail-paid-retry", &base, "hi");
+        agent.retry_base_ms = 1;
+        let err = agent.call_model().expect_err("two failed generations must end the call");
+        handle.join().unwrap();
+        assert!(err.contains("boom2"), "err: {err}");
+        let mut reqs = vec![];
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        let lines: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            lines,
+            vec!["POST /v1/responses HTTP/1.1", "POST /v1/responses HTTP/1.1"],
+            "two paid generations only: {lines:?}"
+        );
+        let idem = |h: &str| {
+            h.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap()
+        };
+        assert_ne!(idem(&reqs[0].2), idem(&reqs[1].2), "a new paid generation uses a new key");
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        assert!(ev.contains("\"model_new_generation\""), "events: {ev}");
+        assert!(ev.contains("\"paid_retry\":1"), "events: {ev}");
     }
 
     #[cfg(unix)]
@@ -23931,7 +24066,7 @@ Keep builds green.
         agent.cfg["sail_in_progress_timeout_s"] = json!(0);
         let err = agent.call_model().unwrap_err();
         handle.join().unwrap();
-        assert!(err.contains("resp_b") && err.contains("resp_a") && err.contains("given up"), "{err}");
+        assert!(err.contains("resp_b") && err.contains("given up"), "{err}");
         assert_eq!(rx.try_iter().filter(|r| r.0.starts_with("POST")).count(), 2);
         // Both may still be billed: their ids are in the events.
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
