@@ -171,7 +171,7 @@ When a Sail (flex) call sits in the provider queue for more than 60s, `nib` reco
     out/                    full tool output when truncated
 ```
 
-`.nib/` is a free folder: `nib` owns `agents/` and `agents.jsonl`, you may add anything else. Stop an agent by killing the pid in the registry. Read the meter with `jq . .nib/agents/<name>/meta.json`, the registry with `jq -c . .nib/agents.jsonl`.
+`.nib/` is a free folder: `nib` owns `agents/` and `agents.jsonl`, you may add anything else. Stop an agent with `kill -INT <pid>`, the pid from the registry: it saves its state and rests until the next message. A wake it has set stays; `nib wake -n NAME --clear` removes it. After a plain `kill` it counts as crashed, and nib resumes it about a minute later. Read the meter with `jq . .nib/agents/<name>/meta.json`, the registry with `jq -c . .nib/agents.jsonl`.
 
 See also: [Primitives](PRIMITIVES.md) · [Concepts](CONCEPTS.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).
 
