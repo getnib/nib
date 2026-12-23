@@ -31,6 +31,13 @@ use std::{
 mod mcp;
 mod tls;
 
+/// Like std's, but a line that cannot be written (full disk, closed output) does not end the turn.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stderr().lock(), $($arg)*);
+    }};
+}
+
 /// Print a line to stdout, ignoring a closed pipe (`nib -p ... | head`, `nib goal | head`).
 /// `println!` panics on EPIPE, which is fatal for a CLI piped into `head`.
 macro_rules! outln {
@@ -14339,7 +14346,7 @@ fn local_meta_box_guard(name: &str, dir: &Path) {
 /// agent last ran under (e.g. nib-wake-opus / /tmp/nib) with that launcher's root and state folder,
 /// or nib itself with everything as it is here. The message goes in a file passed as @path, the
 /// caller's options (`-p`, `--fresh`, `-m`, key=value) are passed on. Shows what the turn prints,
-/// waits for it and returns its exit code; None when the program could not be started.
+/// waits for it and returns its exit code; None when the turn has to run in this process.
 fn run_turn_apart(
     program: &Path,
     recorded: Option<(&Path, &Path)>,
@@ -14354,7 +14361,17 @@ fn run_turn_apart(
     let id = format!("restart-{}-{}", now_ms(), process::id());
     let file = |ext: &str| out_dir.join(format!("{id}.{ext}"));
     let (msg_file, reply_file, log_file) = (file("txt"), file("out"), file("log"));
-    write_atomic(&msg_file, task_text);
+    let tidy = || [&msg_file, &reply_file, &log_file].map(|f| fs::remove_file(f).is_ok());
+    remove_old_handovers(&out_dir);
+    // Room for the message and for what the turn prints? (File::create below empties the files.)
+    let room = fs::write(&reply_file, vec![0u8; 64 * 1024]).is_ok() && write_atomic(&msg_file, task_text);
+    if !room {
+        tidy();
+        // Its launcher may set the model or add credentials: never run such an agent without it.
+        recorded?;
+        eprintln!("nib: the message was not delivered to {name}: cannot write in {} (disk full?)", out_dir.display());
+        return Some(1);
+    }
     let mut cmd = Command::new(program);
     cmd.args(options)
         .arg("-n")
@@ -14369,6 +14386,11 @@ fn run_turn_apart(
             .env("NIB_WAKE_BIN", program)
             .env_remove("NIB_AGENT");
     }
+    // Under the name this nib was called by: supervisors look for `nib.harness -n NAME`.
+    #[cfg(unix)]
+    if let Some(called) = env::args_os().next().filter(|_| recorded.is_none()) {
+        cmd.arg0(called);
+    }
     // Files, not the sender's own output: that closes when the sender ends.
     let output = |p: &Path| fs::File::create(p).map_or_else(|_| Stdio::null(), Stdio::from);
     cmd.stdout(output(&reply_file)).stderr(output(&log_file));
@@ -14380,17 +14402,11 @@ fn run_turn_apart(
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
         .spawn();
     let Ok(mut child) = child else {
-        for f in [&msg_file, &reply_file, &log_file] {
-            let _ = fs::remove_file(f);
-        }
+        tidy();
         return None;
     };
     let via = recorded.map_or_else(String::new, |_| format!(" via {}", program.display()));
-    let _ = writeln!(
-        io::stderr(),
-        "nib: {name} runs{via}; its turn goes on if this command ends (output: {})",
-        log_file.display()
-    );
+    eprintln!("nib: {name} runs{via}; its turn goes on if this command ends (output: {})", log_file.display());
     #[cfg(unix)]
     detach_output_from_tool(dir, started_by_agent);
     #[cfg(not(unix))]
@@ -14416,10 +14432,40 @@ fn run_turn_apart(
             ended => break ended.unwrap_or(1),
         }
     };
-    for f in [&msg_file, &reply_file, &log_file] {
-        let _ = fs::remove_file(f);
+    if code != 0 && msg_file.is_file() {
+        eprintln!("nib: {name} did not take the message; it is kept in {}", msg_file.display());
+        let _ = (fs::remove_file(&reply_file), fs::remove_file(&log_file));
+    } else {
+        tidy();
     }
     Some(code)
+}
+
+/// A sender that was ended leaves the files of its turn (`restart-TIME-PID.*`). Its output goes with
+/// the next message. A message (.txt) that nobody took stays for a week.
+fn remove_old_handovers(out_dir: &Path) {
+    for f in fs::read_dir(out_dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(id) = f.file_stem().and_then(|n| n.to_str()?.strip_prefix("restart-")) else {
+            continue;
+        };
+        let mut parts = id.split('-').map(|n| n.parse::<u64>().unwrap_or(0));
+        let (at, sender) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        let a_week_old = (now_ms() as u64).saturating_sub(at) > 7 * 24 * 3600 * 1000;
+        if a_week_old || (f.extension().is_none_or(|e| e != "txt") && !alive(sender as i64)) {
+            let _ = fs::remove_file(&f);
+        }
+    }
+}
+
+/// The message file of a turn that was started by `run_turn_apart`; it goes when the turn has taken it.
+struct Handover(Option<PathBuf>);
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            let _ = fs::remove_file(f);
+        }
+    }
 }
 
 /// The nib program itself; None in unit tests, where the running program is the test.
@@ -14475,6 +14521,8 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
+    let ours = |f: &Path| f.parent() == Some(&dir.join("out")) && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("restart-"));
+    let _handover = Handover(task.strip_prefix('@').map(PathBuf::from).filter(|f| restarted && ours(f)));
     let reg_path = state_dir.join("agents.jsonl");
     if !restarted && !is_running(&reg_path, &name) {
         let entry = registry_entry(&reg_path, &name).unwrap_or(Value::Null);
