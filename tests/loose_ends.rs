@@ -136,11 +136,14 @@ fn install_ps1_keeps_the_old_nib_when_the_new_one_cannot_run() {
             .env("NIB_INSTALL_DIR", &dest)
             .env("PROCESSOR_ARCHITECTURE", "AMD64")
             .env_remove("NIB_VERSION")
+            // Set by a newer PowerShell around this test, it hides the older one's own cmdlets.
+            .env_remove("PSModulePath")
             .output()
             .unwrap()
     };
     let bad = install(b"not a program");
-    assert!(!bad.status.success(), "{}", String::from_utf8_lossy(&bad.stdout));
+    let said = String::from_utf8_lossy(&bad.stderr).replace(['\r', '\n'], "");
+    assert!(!bad.status.success() && said.contains("does not run on this system"), "{said}");
     assert!(fs::read(dest.join("nib.exe")).unwrap() == old, "the old nib was replaced");
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "nothing left behind");
     let good = install(&old);
