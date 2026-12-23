@@ -4,6 +4,8 @@
 
 A comparison of `nib`, OpenCode and Claude Code is being run: the same 29 Terminal-Bench 4.1 tasks, the same model, two tries each. The rule that decides it was written down before the start. The result will be published here whatever it says.
 
+So that you can check later that the rule was not changed to fit the result, here are the SHA-256 checksums of 2026-12-23, 23:31 UTC, while the run was going and before anybody counted a result: the rule `59db052e81cbf4a17112c374f648d367380692a96b4400d2098058f66c91832d`, the counting script `ca9e65139b8b1a91f66d1ca9df1a1ac2f68112588cbd5c956e53b8d6bb4971c6`. Both files will be published with the result. Repairs made after that time will be added at the end of the rule, with their time.
+
 ## Taken back on 2026-12-23
 
 None of these numbers should be quoted. "Before" is what this page said.
