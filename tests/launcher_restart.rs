@@ -88,3 +88,44 @@ fn wrapper_that_sets_another_wake_bin_restarts_once() {
     assert_eq!(second_message(&root, &launcher), (true, 1), "(delivered, restarts)");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn reply_and_options_survive_the_launcher() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("reply");
+    let launcher = root.join("wrapper");
+    let bin = Path::new(env!("CARGO_BIN_EXE_nib"));
+    script(&launcher, &format!("export NIB_WAKE_BIN={}\nexec {} \"$@\"", launcher.display(), bin.display()));
+    assert!(nib(&root, &launcher, None, &["-n", "t", "OLD TASK"]).status.success());
+    // A cleanly stopped agent, asked from a shell that uses another launcher.
+    let out = nib(&root, bin, None, &["-n", "t", "--fresh", "-m", "other-model", "question"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("done"), "the sender gets the reply: {text:?}");
+    let dir = root.join(".nib/agents/t");
+    let transcript = std::fs::read_to_string(dir.join("transcript.jsonl")).unwrap();
+    assert!(!transcript.contains("OLD TASK"), "--fresh is passed on");
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert!(events.contains("\"model\":\"other-model\""), "-m is passed on: {events}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_finishes_its_turn_when_the_sender_is_killed() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("killed");
+    let launcher = root.join("wrapper");
+    let bin = Path::new(env!("CARGO_BIN_EXE_nib"));
+    script(&launcher, &format!("export NIB_WAKE_BIN={}\nexec {} \"$@\"", launcher.display(), bin.display()));
+    assert!(nib(&root, &launcher, None, &["-n", "t", "first"]).status.success());
+    let model = std::fs::read_to_string(root.join("model")).unwrap();
+    std::fs::write(root.join("model"), model.replace("cat >/dev/null;", "cat >/dev/null; sleep 2;")).unwrap();
+    let mut c = Command::new("timeout");
+    c.args(["1", bin.to_str().unwrap(), "-n", "t", "long work"]).current_dir(&root);
+    c.env("HOME", &root).env("NIB_ROOT", &root).env("NIB_MODEL", "mock");
+    c.env("NIB_MODEL_CMD", root.join("model")).env_remove("NIB_WAKE_BIN").env_remove("NIB_STATE_DIR");
+    assert_eq!(c.output().unwrap().status.code(), Some(124), "the sender was killed");
+    std::thread::sleep(Duration::from_secs(3));
+    let ev = std::fs::read_to_string(root.join(".nib/agents/t/events.jsonl")).unwrap();
+    assert_eq!(ev.lines().filter(|l| l.contains("\"kind\":\"stop\"")).count(), 2, "{ev}");
+    let _ = std::fs::remove_dir_all(&root);
+}

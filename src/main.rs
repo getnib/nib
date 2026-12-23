@@ -16030,22 +16030,29 @@ fn local_meta_box_guard(name: &str, dir: &Path) {
     }
 }
 
-/// Spawn a detached restart of a dead agent through its recorded launcher wrapper
-/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path.
-/// Same env/root/state the wrapper expects. Returns false when the spawn failed.
-fn spawn_launcher_restart(
+/// Run a message for a stopped or dead agent through the launcher it last ran under
+/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path and the caller's
+/// options (`-p`, `--fresh`, `-m`, key=value) passed on. The agent gets its own process group, so
+/// it finishes its turn even when the sender is killed (`timeout 30 nib -n X ...`). Waits for it,
+/// prints its reply and returns its exit code; None when the launcher could not be started.
+fn run_through_launcher(
     launcher: &Path,
     root: &Path,
     state_dir: &Path,
     dir: &Path,
     name: &str,
+    options: &[String],
     task_text: &str,
-) -> bool {
-    let _ = fs::create_dir_all(dir.join("out"));
-    let msg_file = dir.join("out").join(format!("restart-{}.txt", now_ms()));
+) -> Option<i32> {
+    let out_dir = dir.join("out");
+    let _ = fs::create_dir_all(&out_dir);
+    let id = format!("restart-{}-{}", now_ms(), process::id());
+    let msg_file = out_dir.join(format!("{id}.txt"));
     write_atomic(&msg_file, task_text);
+    let reply_file = out_dir.join(format!("{id}.out"));
     let mut cmd = Command::new(launcher);
-    cmd.arg("-n")
+    cmd.args(options)
+        .arg("-n")
         .arg(name)
         .arg(format!("@{}", msg_file.display()))
         .current_dir(root)
@@ -16055,26 +16062,23 @@ fn spawn_launcher_restart(
         .env("NIB_RESTARTED", name)
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    let log_path = dir.join("out").join("nib.log");
-    if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-        if let Ok(log2) = log.try_clone() {
-            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
-        } else {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-    } else {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
+    cmd.stdout(fs::File::create(&reply_file).map_or_else(|_| Stdio::null(), Stdio::from));
+    let log = fs::OpenOptions::new().create(true).append(true).open(out_dir.join("nib.log"));
+    cmd.stderr(log.map_or_else(|_| Stdio::null(), Stdio::from));
     #[cfg(unix)]
-    {
-        cmd.group().spawn().is_ok()
-    }
+    let child = cmd.group().spawn();
     #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
-            .spawn()
-            .is_ok()
+    let child = cmd
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .spawn();
+    let mut child = child.ok()?;
+    eprintln!("nib: {name} runs via {}", launcher.display());
+    let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(1);
+    if let Ok(reply) = fs::read(&reply_file) {
+        let _ = io::stdout().lock().write_all(&reply);
+        let _ = fs::remove_file(&reply_file);
     }
+    Some(code)
 }
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
@@ -16142,16 +16146,24 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                         .as_ref()
                         .and_then(|e| e["state_dir"].as_str())
                         .map(PathBuf::from);
-                    if spawn_launcher_restart(
+                    let mut options: Vec<String> = Vec::new();
+                    if parsed.print_mode {
+                        options.push("-p".into());
+                    }
+                    if parsed.fresh {
+                        options.push("--fresh".into());
+                    }
+                    options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+                    if let Some(code) = run_through_launcher(
                         Path::new(&launcher),
                         rec_root.as_deref().unwrap_or(root),
                         rec_state.as_deref().unwrap_or(&state_dir),
                         &dir,
                         &name,
+                        &options,
                         &task_text,
                     ) {
-                        eprintln!("nib: restarted {name} via {launcher}");
-                        return 0;
+                        return code;
                     }
                 }
             }
