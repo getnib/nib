@@ -3131,7 +3131,7 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         "freeze_system_prompt": true,
         // Sail: a code of the agent's own in the first line and the cache key, so that agents with the
         // same folder and name in many containers do not all share one server.
-        "agent_code": true,
+        "agent_code": false,
         "require_wake_decision": get_env("NIB_REQUIRE_WAKE_DECISION")
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => Some(false),
@@ -8487,13 +8487,15 @@ impl Agent {
     /// A code that is this agent's own for its whole life, for the first line and the `prompt_cache_key`.
     /// Sail picks the server by the start of the prompt and by that key. Agents with the same folder and
     /// name in many containers (benchmark trials) have both in common, so all of them landed on one
-    /// server. Measured on 2026-12-23: a different start and a different key together helped most.
+    /// server. With a code each lands on a server by chance: on 2026-12-23 that was faster in 9 of 10
+    /// pairs of chats from 03:20Z on and slower in 10 of 10 from 09:00Z on. So it is off by default. It is for
+    /// comparisons, where no arm should depend on the luck of one server.
     /// It is drawn once and kept in `agent_code` beside the transcript, also through `--fresh`.
     /// It is added to the request only: the frozen system message and the transcript do not hold it.
     /// None when it is off or cannot be kept, and for an agent that was already talking without one:
     /// a new start would make it read its whole memory again.
     fn agent_code(&self) -> Option<String> {
-        if self.ephemeral || self.cfg["agent_code"].as_bool() == Some(false) {
+        if self.ephemeral || self.cfg["agent_code"].as_bool() != Some(true) {
             return None;
         }
         let path = self.dir.join("agent_code");
@@ -15850,6 +15852,11 @@ mod tests {
             (text, b["prompt_cache_key"].as_str().unwrap().to_string())
         };
         let (tmp, dir, mut a) = sail_test_agent("code", "http://127.0.0.1:9", "hi");
+        // By default there is none.
+        assert!(front(&a).0.starts_with("You are an agent running in nib"));
+        assert_eq!(front(&a).1, a.sail_cache_key());
+        assert!(!dir.join("agent_code").exists());
+        a.cfg["agent_code"] = json!(true);
         let (text, key) = front(&a);
         let code = fs::read_to_string(dir.join("agent_code")).unwrap();
         assert!(text.starts_with(&format!("[agent {code}]\nYou are an agent running in nib")), "{text}");
@@ -15857,6 +15864,7 @@ mod tests {
 
         // Two agents of the same name in the same folder on two boxes (every benchmark trial): own codes.
         let (_t2, _d2, mut b) = sail_test_agent("code2", "http://127.0.0.1:9", "hi");
+        b.cfg["agent_code"] = json!(true);
         b.root = a.root.clone();
         assert_eq!(a.name, b.name);
         let (text_b, key_b) = front(&b);
@@ -15896,12 +15904,14 @@ mod tests {
     fn sail_agent_code_never_starts_in_the_middle_of_a_chat() {
         // An agent that already talked without a code (made by an older nib) keeps its start and key.
         let (_tmp, dir, mut a) = sail_test_agent("code-old", "http://127.0.0.1:9", "hi");
+        a.cfg["agent_code"] = json!(true);
         a.push_msg(json!({"role": "assistant", "content": "hello"}));
         assert_eq!(a.agent_code(), None);
         assert!(!dir.join("agent_code").exists());
 
         // A code that cannot be kept is not used: it would be another one at every request.
-        let (_tmp, dir, a) = sail_test_agent("code-ro", "http://127.0.0.1:9", "hi");
+        let (_tmp, dir, mut a) = sail_test_agent("code-ro", "http://127.0.0.1:9", "hi");
+        a.cfg["agent_code"] = json!(true);
         fs::create_dir(dir.join("agent_code")).unwrap(); // a folder in the way
         assert_eq!(a.agent_code(), None);
         assert_eq!(a.sail_req_body(SAIL_DEFAULT_MODEL, "flex")["prompt_cache_key"], json!(a.sail_cache_key()));
@@ -15914,7 +15924,7 @@ mod tests {
             let v = v.map(String::from);
             load_config_env(&tmp.0, None, &[], &move |k| if k == "NIB_AGENT_CODE" { v.clone() } else { None })
         };
-        assert_eq!(load(None)["agent_code"], true);
+        assert_eq!(load(None)["agent_code"], false);
         assert_eq!(load(Some("0"))["agent_code"], false);
         assert_eq!(load(Some("on"))["agent_code"], true);
     }

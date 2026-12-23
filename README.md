@@ -384,7 +384,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | From turn `N` on, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
 | `sail_in_progress_timeout_s` | grows with `max_output_tokens` | Seconds a Sail reply may be `in_progress` before it counts as stuck and is sent again, once. Default: `max_output_tokens` / 27, at least `600` |
-| `agent_code` | `true` | On Sail, put a fixed code of the agent's own (`agent_code` in its folder) into the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server; also `NIB_AGENT_CODE=0` |
+| `agent_code` | `false` | On Sail, put a fixed code of the agent's own (`agent_code` in its folder) into the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server. For comparisons; not faster on average. Also `NIB_AGENT_CODE=1` |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 

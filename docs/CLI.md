@@ -126,7 +126,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `NIB_REQUIRE_WAKE_DECISION` | `1` reminds an agent once that stops without a wake decision, then arms a wake in 45 minutes. Default `0`. |
 | `NIB_FINISH_CHECK` | One-shot runs: how many times nib sends the model back to test the result against the task text before the run ends (`0` = off, default). Same as the `finish_check` setting. |
 | `NIB_AUTO_REARM` | `1` (default) arms a wake after an abnormal stop when none is set; `0`/`false`/`off` disables. |
-| `NIB_AGENT_CODE` | `1` (default): on Sail, a fixed code of the agent's own in the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server; `0`/`false`/`off` disables. |
+| `NIB_AGENT_CODE` | `0` (default). `1`: on Sail, a fixed code of the agent's own in the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server. Useful when comparing versions; it does not make replies faster on average. |
 | `NIB_AUTO_REARM_DELAY_S` | Delay in seconds for the auto-rearmed wake (default `120`; `auto_rearm_overflow_s`, default `1800`, after `context_overflow`). |
 | `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |
 | `NIB_WAKE_BIN` | Alternate wake timer executable. |
