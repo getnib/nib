@@ -1582,28 +1582,36 @@ impl Flock {
 /// The right to run agent `dir`, held by its process from before the start until it exits.
 /// `is_running` alone leaves a gap: a process shows in the registry only after its first save, so
 /// two messages at the same moment used to start two processes. Waits while another process holds
-/// the lock but is not (or no longer) registered; None = that process is running now, or the lock
-/// cannot be used, and the caller goes on by the registry.
-fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> Option<Flock> {
-    let f = fs::OpenOptions::new()
+/// the lock but is not (or no longer) registered. `Running` = that process is registered now;
+/// `Unusable` = the lock cannot be used, and the caller goes on by the registry.
+enum RunLock {
+    Held(#[allow(dead_code)] Flock),
+    Running,
+    Unusable,
+}
+
+fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
+    let Ok(f) = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(dir.join("run.lock"))
-        .ok()?;
+    else {
+        return RunLock::Unusable;
+    };
     for _ in 0..200 {
         match f.try_lock_exclusive() {
-            Ok(()) => return Some(Flock(f)),
+            Ok(()) => return RunLock::Held(Flock(f)),
             Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
-            Err(_) => return None, // a file system without locks
+            Err(_) => return RunLock::Unusable, // a file system without locks
         }
         if running() {
-            return None;
+            return RunLock::Running;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    None
+    RunLock::Unusable
 }
 
 impl Drop for Flock {
@@ -7314,7 +7322,8 @@ impl Agent {
             .append(true)
             .open(self.dir.join("events.jsonl"))
         {
-            let _ = writeln!(f, "{data}");
+            // One write per line: senders append to this file too, and pieces would mix.
+            let _ = f.write_all(format!("{data}\n").as_bytes());
         }
     }
 
@@ -7573,6 +7582,11 @@ impl Agent {
     /// file alone and keeps its own view as `transcript.nib.jsonl`.
     fn sync_transcript(&mut self) -> bool {
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.sync_transcript_locked()
+    }
+
+    /// `sync_transcript` for a caller that holds `transcript.lock`.
+    fn sync_transcript_locked(&mut self) -> bool {
         let tpath = self.dir.join(TRANSCRIPT);
         if !self.disk.is_empty() && !tpath.exists() {
             let _ = fs::create_dir_all(self.dir.join("inbox"));
@@ -7692,6 +7706,10 @@ impl Agent {
             return 0;
         }
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.take_arrived_messages_locked()
+    }
+
+    fn take_arrived_messages_locked(&mut self) -> usize {
         let tpath = self.dir.join(TRANSCRIPT);
         let raw = fs::read_to_string(&tpath).unwrap_or_default();
         let Some(Ok(arrived)) = raw.strip_prefix(self.disk.as_str()).map(parse_transcript) else {
@@ -7710,6 +7728,40 @@ impl Agent {
         self.msgs.extend(arrived);
         write_atomic(&tpath, &self.disk);
         n
+    }
+
+    /// Register the agent as stopped, unless a message arrived: then it is filed, the agent stays
+    /// running and the number of messages is returned. Both happen under `transcript.lock`, where a
+    /// sender looks at the registry before it appends (`send_ping_if`), so no message can fall
+    /// between the last look at the file and the stop.
+    fn stop_unless_message(&mut self) -> usize {
+        if self.ephemeral {
+            return 0;
+        }
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let n = self.take_arrived_messages_locked();
+        if n == 0 {
+            let readable = self.sync_transcript_locked();
+            self.save_meta("stopped", None, readable);
+        }
+        n
+    }
+
+    /// Give out a reply after which the run goes on, because a message arrived meanwhile.
+    fn deliver_and_go_on(&mut self, reply: &str, streamed: bool, arrived: usize) {
+        self.event("message_during_last_reply", json!({"n": arrived}));
+        // The run goes on, but what this reply says about the goal counts.
+        self.apply_goal_marker(reply);
+        if !streamed && !reply.trim().is_empty() {
+            if self.acp_sink.is_some() {
+                self.emit_acp(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": format!("{reply}\n\n")}
+                }));
+            } else {
+                outln!("{reply}");
+            }
+        }
     }
 
     /// Persist `self.disk` to `transcript.last_good.jsonl`, appending only newly
@@ -7770,6 +7822,11 @@ impl Agent {
             return true;
         }
         let readable = self.sync_transcript();
+        self.save_meta(status, reason, readable)
+    }
+
+    /// The part of `save` after the transcript: meter and registry line.
+    fn save_meta(&mut self, status: &str, reason: Option<&str>, readable: bool) -> bool {
         let (status, reason) = if readable {
             (status, reason)
         } else {
@@ -11720,17 +11777,7 @@ impl Agent {
                 let arrived = if turn_left { self.take_arrived_messages() } else { 0 };
                 if arrived > 0 {
                     emit_assistant_ev(self, &content);
-                    self.event("message_during_last_reply", json!({"n": arrived}));
-                    if !streamed && !content.trim().is_empty() {
-                        if self.acp_sink.is_some() {
-                            self.emit_acp(json!({
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": {"type": "text", "text": format!("{content}\n\n")}
-                            }));
-                        } else {
-                            outln!("{content}");
-                        }
-                    }
+                    self.deliver_and_go_on(&content, streamed, arrived);
                     continue;
                 }
                 let wake_changed_on_disk = if !wake_enabled {
@@ -12014,8 +12061,23 @@ impl Agent {
                     }
                 }
 
-                self.wake_soft_check_stop(run_had_tools);
                 self.apply_goal_marker(&final_content);
+                // From here on a new message starts a new run. One that is already in the file is
+                // answered now, and it cancels the wake this reply has just armed.
+                if turn_left {
+                    let arrived = self.stop_unless_message();
+                    if arrived > 0 {
+                        emit_assistant_ev(self, &final_content);
+                        self.deliver_and_go_on(&final_content, streamed, arrived);
+                        if !explicit_wake && read_wake_state(&self.dir).is_some() {
+                            let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "incoming_message");
+                        }
+                        continue;
+                    }
+                } else {
+                    self.save("stopped", None);
+                }
+                self.wake_soft_check_stop(run_had_tools);
                 emit_assistant_ev(self, &final_content);
                 let mut stop_ev = json!({"reason": "done"});
                 if let Some((turn, at)) = self.finish_check_at.as_ref() {
@@ -12061,7 +12123,6 @@ impl Agent {
                     eprintln!("nib: done {}", self.meter());
                     self.print_turn_cost();
                 }
-                self.save("stopped", None);
                 return 0;
             }
             self.schema_nudges = 0;
@@ -15979,10 +16040,24 @@ fn write_inbox_msg(dir: &Path, body: &str) -> Option<PathBuf> {
 /// Ping a running agent: append one user message to its transcript under the
 /// lock. The agent reads the file again before its next model step.
 fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
+    send_ping_if(dir, from, text, &|| true).map(|_| ())
+}
+
+/// `send_ping`, but only while `running()` holds under the lock (see `stop_unless_message`).
+/// Returns false, with nothing written, when the agent has stopped.
+fn send_ping_if(
+    dir: &Path,
+    from: Option<&str>,
+    text: &str,
+    running: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let tpath = dir.join(TRANSCRIPT);
     let why = |e: io::Error| format!("cannot write {}: {e}", tpath.display());
     let _lock = Flock::acquire(&dir.join("transcript.lock"))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    if !running() {
+        return Ok(false);
+    }
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -16000,13 +16075,10 @@ fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
         .append(true)
         .open(dir.join("events.jsonl"))
     {
-        let _ = writeln!(
-            ev,
-            "{}",
-            json!({"t": now_ms() as u64, "kind": "ping", "from": from, "text": truncate(text, 2000)})
-        );
+        let line = json!({"t": now_ms() as u64, "kind": "ping", "from": from, "text": truncate(text, 2000)});
+        let _ = ev.write_all(format!("{line}\n").as_bytes());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A headless run started from an agent's `bash` tool inherits the tool's
@@ -16489,6 +16561,13 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                         options.push("--fresh".into());
                     }
                     options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+                    // This process now waits for the turn: started by an agent's tool (`nib -n t msg &`),
+                    // it must not hold the tool's pipes meanwhile, or the tool call would not return.
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::create_dir_all(dir.join("out"));
+                        detach_output_from_tool(&dir, parent.is_some());
+                    }
                     if let Some(code) = run_through_launcher(
                         Path::new(&launcher),
                         rec_root.as_deref().unwrap_or(root),
@@ -16506,25 +16585,30 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     }
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
-    let _run_lock = if parsed.name_explicit && fs::create_dir_all(&dir).is_ok() {
-        acquire_run_lock(&dir, &|| is_running(&state_dir.join("agents.jsonl"), &name))
-    } else {
-        None
+    let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
+    let running = || is_running(&state_dir.join("agents.jsonl"), &name);
+    let _run_lock = loop {
+        let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+        // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
+        if running() {
+            if parsed.fresh {
+                die(&format!(
+                    "agent {name} is already running; --fresh needs a stopped agent"
+                ));
+            }
+            if !is_self_wake {
+                let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
+            }
+            if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
+                eprintln!("nib: sent to {name} (running)");
+                return 0;
+            }
+        }
+        // It stopped between the two looks: never start beside it without the lock.
+        if !matches!(lock, RunLock::Running) {
+            break lock;
+        }
     };
-    // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
-    if is_running(&state_dir.join("agents.jsonl"), &name) {
-        if parsed.fresh {
-            die(&format!(
-                "agent {name} is already running; --fresh needs a stopped agent"
-            ));
-        }
-        if !is_self_wake {
-            let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
-        }
-        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
-        eprintln!("nib: sent to {name} (running)");
-        return 0;
-    }
     let mut cfg = load_config_in(root, &state_dir, &parsed.over);
     check_model_configured(&cfg);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
@@ -28969,6 +29053,28 @@ Keep builds green.
         a.compact_before_cold_read(last);
         assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), edited, "the edit wins");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_message_falls_between_the_last_look_and_the_stop() {
+        let tmp = TempDir::new("last-look");
+        let dir = tmp.0.join(".nib/agents/t");
+        fs::create_dir_all(&dir).unwrap();
+        let reg = tmp.0.join(".nib/agents.jsonl");
+        let running = || is_running(&reg, "t");
+        let mut a = open_agent(&tmp.0, dir.clone(), true, defaults(), None, false, false).unwrap();
+        a.push_msg(json!({"role": "user", "content": "one"}));
+        assert!(a.save("running", None));
+        a.push_msg(json!({"role": "assistant", "content": "reply to one"}));
+        assert_eq!(send_ping_if(&dir, None, "two", &running), Ok(true));
+        assert_eq!(a.stop_unless_message(), 1, "a message came: no stop");
+        assert!(running());
+        a.push_msg(json!({"role": "assistant", "content": "reply to two"}));
+        assert_eq!(a.stop_unless_message(), 0);
+        assert_eq!(send_ping_if(&dir, None, "three", &running), Ok(false), "too late: the sender starts a run");
+        let disk = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
+        let said: Vec<&str> = disk.iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(said, ["one", "reply to one", "two", "reply to two"]);
     }
 
     #[test]

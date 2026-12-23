@@ -129,3 +129,27 @@ fn agent_finishes_its_turn_when_the_sender_is_killed() {
     assert_eq!(ev.lines().filter(|l| l.contains("\"kind\":\"stop\"")).count(), 2, "{ev}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_tool_that_starts_the_message_in_the_background_returns_at_once() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("tool");
+    let launcher = root.join("wrapper");
+    let bin = env!("CARGO_BIN_EXE_nib");
+    script(&launcher, &format!("export NIB_WAKE_BIN={}\nexec {bin} \"$@\"", launcher.display()));
+    assert!(nib(&root, &launcher, None, &["-n", "t", "first"]).status.success());
+    let model = std::fs::read_to_string(root.join("model")).unwrap();
+    std::fs::write(root.join("model"), model.replace("cat >/dev/null;", "cat >/dev/null; sleep 4;")).unwrap();
+    // What an agent's bash tool does: the call ends when nobody holds its pipes any more.
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg(format!("{bin} -n t 'long work' &")).current_dir(&root);
+    c.env("HOME", &root).env("NIB_ROOT", &root).env("NIB_MODEL", "mock").env("NIB_AGENT", "boss");
+    c.env("NIB_MODEL_CMD", root.join("model")).env_remove("NIB_WAKE_BIN").env_remove("NIB_STATE_DIR");
+    let t = std::time::Instant::now();
+    c.output().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "the tool waited {:?} for another agent's turn", t.elapsed());
+    std::thread::sleep(Duration::from_secs(5));
+    let ev = std::fs::read_to_string(root.join(".nib/agents/t/events.jsonl")).unwrap();
+    assert_eq!(ev.lines().filter(|l| l.contains("\"kind\":\"stop\"")).count(), 2, "and the turn was done: {ev}");
+    let _ = std::fs::remove_dir_all(&root);
+}
