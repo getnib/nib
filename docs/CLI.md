@@ -61,7 +61,7 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 - In standalone mode `nib` spawns a lightweight detached one-shot timer. `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` leaves timing to an external host. `NIB_WAKE_BIN` points at an alternate wake handler.
 - Any incoming external message (a ping, a new task) cancels the pending wake automatically, so there is no duplicate turn.
 - An agent can also arm a wake by ending a reply with a visible line: `next wake: <ISO-8601 | in 12m> (reason: ...)`.
-- **Auto-rearm after an abnormal stop.** When a run ends because of `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` and no future wake is armed, `nib` arms one for `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for `context_overflow`) with reason `auto-rearm after <why> stop`, so the agent does not go silent. It is logged as an `auto_rearm` event. `auto_rearm=false` (or `NIB_AUTO_REARM=0`) turns it off; an already-armed future wake is left alone.
+- **Auto-rearm after an abnormal stop.** When a run ends because of `max_turns`, `max_cost_usd`, `max_minutes`, a `model_error` or `context_overflow` and no future wake is armed, `nib` arms one for `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for `context_overflow`) with reason `auto-rearm after <why> stop`, so the agent does not go silent. While the model does not answer, each further `model_error` doubles the delay, up to 30 minutes; a message is always tried at once. It is logged as an `auto_rearm` event. `auto_rearm=false` (or `NIB_AUTO_REARM=0`) turns it off; an already-armed future wake is left alone.
 
 ## `nib __reap` (alias `nib reap`)
 

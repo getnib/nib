@@ -2171,6 +2171,9 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// The longest pause between two tries of an agent whose model does not answer.
+const AUTO_REARM_LONGEST_S: u64 = 1800;
+
 /// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
 const DAMAGED_WAKE: &str = "damaged";
 
@@ -7245,10 +7248,26 @@ impl Agent {
         !self.ephemeral && (!self.single_shot || self.acp_sink.is_some())
     }
 
+    /// How often this agent was armed again after a model error since the model last answered.
+    fn rearms_without_answer(&self) -> u32 {
+        use io::Seek;
+        let mut tail = Vec::new();
+        if let Ok(mut f) = fs::File::open(self.dir.join("events.jsonl")) {
+            let len = f.metadata().map_or(0, |m| m.len());
+            let _ = f.seek(io::SeekFrom::Start(len.saturating_sub(64 * 1024)));
+            let _ = f.read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let events = tail.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let since = events.take_while(|e| e["kind"] != "assistant");
+        since.filter(|e| e["kind"] == "auto_rearm" && e["why"] == "model_error").count() as u32
+    }
+
     /// Audit RP-09: a run that stops abnormally (max_turns, max_cost_usd, max_minutes,
     /// context_overflow, model_error) must not leave the agent with no wake armed. When no
     /// future wake is set, arm one `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for
-    /// context_overflow). `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
+    /// context_overflow). Every further model error without an answer in between doubles the delay,
+    /// up to `AUTO_REARM_LONGEST_S`. `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
     fn auto_rearm_wake(&mut self, why: &str) {
         if !self.self_wake_enabled() || self.cfg["auto_rearm"].as_bool() == Some(false) {
             return;
@@ -7261,7 +7280,10 @@ impl Agent {
         let delay_s = if why == "context_overflow" {
             self.cfg["auto_rearm_overflow_s"].as_u64().unwrap_or(1800)
         } else {
-            self.cfg["auto_rearm_delay_s"].as_u64().unwrap_or(120)
+            let first = self.cfg["auto_rearm_delay_s"].as_u64().unwrap_or(120);
+            // A model that does not answer (limit used up, server down) is asked less and less often.
+            let tries = if why == "model_error" { self.rearms_without_answer().min(20) } else { 0 };
+            (first << tries).min(first.max(AUTO_REARM_LONGEST_S))
         };
         let wake_at_ms = now.saturating_add(delay_s.saturating_mul(1000));
         let reason = format!("auto-rearm after {why} stop");
@@ -14265,7 +14287,10 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         "start",
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
-    a.push_msg(json!({"role": "user", "content": task_text}));
+    // The same wake as before, and the model has not answered since: once in the transcript is enough.
+    if !(is_self_wake && a.msgs.last().is_some_and(|m| m["role"] == "user" && m["content"] == task_text)) {
+        a.push_msg(json!({"role": "user", "content": task_text}));
+    }
     // An interrupt (Ctrl-C, `kill -INT`) stops the agent and it rests. Without this it counted as
     // crashed, and the reaper resumed it a minute later. Not before here: starting does not look at it.
     a.use_global_cancel = true;
