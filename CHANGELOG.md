@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+## v0.3.24 (not released)
+
+- **A message that arrives during a step stands after it:** it used to be filed in front of the step, and the model often took it as dealt with (six messages at once, first step a tool call: 100 of 144 unanswered in 0.3.22, now 0 of 144). One line per batch names the first message still unanswered; a finished order whose answer was cut out of the memory does not count as open. A call is no longer written down twice when a message comes while its command runs, and doubled calls in older transcripts are sent once (#12).
+
 ## v0.3.23 (2026-12-23)
 
+- **A waiting agent without a launcher of its own is woken through the start script nib was called by** (`exec -a`), so the script can give it its tokens. Before, the wake started the program file directly (#13).
 - **One agent, one home, one model, one turn (2026-12-22 incidents):** a message is only delivered; the shell it comes from no longer decides where a named agent lives, which model it runs on, or that a second one starts.
   - *Home.* `nib -n NAME` finds an agent of `~/.nib` from every folder. Sent from a git worktree with a checked-in `.nib/bin` it used to make a second agent there. A new name goes to `~/.nib` too when that is in use and the folder's own `.nib` never held an agent. An explicit `NIB_STATE_DIR` or `NIB_ROOT` still means a separate set of agents.
   - *Model.* `agents/NAME/start.json` keeps the project, launcher and model settings the agent was created with. Later messages, wakes and the reaper start it with those; without a launcher of its own a wake uses this nib, not the launcher of the process that fires it. **Changed behaviour:** `NIB_MODEL` and the other model variables no longer change an existing named agent; `-m MODEL` (or `/model`) does, and stays. The unnamed agent `main` follows the shell as before.
