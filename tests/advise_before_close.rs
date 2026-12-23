@@ -3,7 +3,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::process::{Command, Output};
+
+/// One test at a time: a script being written while another test forks is "Text file busy".
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// An agent `t` with a before_close condition and a model that gives `replies` in turn (the last
 /// one again and again). Returns the run and the number of model calls.
@@ -49,6 +53,7 @@ fn run(tag: &str, state_is_a_folder: bool, args: &[&str], replies: &[&str]) -> (
 
 #[test]
 fn one_shot_answer_is_printed_after_the_reminder() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (out, calls) = run("print", false, &["-p"], &["The answer is 42.", "Noted, nothing to add."]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(calls, 2, "the reminder is given once");
@@ -57,6 +62,7 @@ fn one_shot_answer_is_printed_after_the_reminder() {
 
 #[test]
 fn the_last_allowed_turn_still_delivers_its_answer() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (out, _) = run("maxturns", false, &["max_turns=1"], &["The answer is 42.\\n\\nnext wake: none (reason: finished)"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && text.contains("42"), "{:?} {text}", out.status);
@@ -64,6 +70,7 @@ fn the_last_allowed_turn_still_delivers_its_answer() {
 
 #[test]
 fn a_state_file_that_cannot_be_written_does_not_loop() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (out, calls) = run("nowrite", true, &["max_turns=12"], &["The answer is 42.\\n\\nnext wake: none (reason: finished)"]);
     assert!(calls <= 2, "{calls} paid model calls");
     assert!(out.status.success());
