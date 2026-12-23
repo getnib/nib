@@ -17,7 +17,7 @@ transcript, #6 AGENTS.md, #7 skills, #8 MCP, #9 bash + model config, #10 ACP,
 | Spawn | `nib -n <name> "task" &`; the registry records the parent | #1, #3 |
 | Inbox | `.nib/agents/<name>/inbox/`, a plain folder; ping to deliver now | files, #2 |
 | Idle is stopped | an agent exits when its turn ends and costs nothing; a ping wakes it | #2 |
-| Stop | `kill <pid>` from the registry | #3 |
+| Stop | `kill -INT <pid>`, pid from the registry | #3 |
 | Compaction | the agent takes the lock and rewrites old turns when `ctx_pct` is high | #5, #4 |
 | Fork and rewind | copy the agent folder or transcript | files, #5 |
 | Roles | per-agent `AGENTS.md`, written by the spawner | #6 |
