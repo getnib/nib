@@ -14680,77 +14680,87 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
     let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
-    let stays = agent_start(root, &state_dir, &name, None);
-    let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
     let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
-    let own_root = start_root(&start, root);
-    // The turn of a stopped agent gets a process of its own, see run_turn_apart: through its own
-    // launcher (e.g. nib-wake-opus, which may add credentials) unless this is that launcher, else as
-    // this nib. `-p` belongs to its caller, a self-wake has no sender. NIB_RESTARTED names the agent
-    // this process was started for, so there is one such hop at most, whatever the launcher does with
-    // its env. It is taken out of the env again: the agent's own `nib -n other` must still use launchers.
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
-    let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
+    let mut restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
-    if !restarted && !is_running(&state_dir.join("agents.jsonl"), &name) {
-        let launcher =
-            start_launcher(&start).filter(|l| sent_launcher.as_ref().is_none_or(|cur| cur != l.as_os_str()));
-        let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
-        let recorded = launcher.is_some().then_some((own_root.as_path(), state_dir.as_path()));
-        if recorded.is_some() {
-            // This nib works the agent's setup out by itself, from the same shell.
-            adopt_env(root, &start, &state_dir, &name, &parsed.over);
+    // Unnamed runs may be throwaway ones that keep no folder.
+    let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
+    let running = || is_running(&state_dir.join("agents.jsonl"), &name);
+    let record = || fs::read_to_string(dir.join(START_FILE)).ok();
+    // The lock is held until this process exits.
+    let (stays, start, known, own_root, _run_lock) = loop {
+        let seen = record();
+        let stays = agent_start(root, &state_dir, &name, None);
+        let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
+        let own_root = start_root(&start, root);
+        // The turn of a stopped agent gets a process of its own, see run_turn_apart: through its own
+        // launcher (e.g. nib-wake-opus, which may add credentials) unless this is that launcher, else as
+        // this nib. `-p` belongs to its caller, a self-wake has no sender. NIB_RESTARTED names the agent
+        // this process was started for, so there is one such hop at most, whatever the launcher does with
+        // its env. It is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+        if !restarted && !running() {
+            let launcher =
+                start_launcher(&start).filter(|l| sent_launcher.as_ref().is_none_or(|cur| cur != l.as_os_str()));
+            let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
+            let recorded = launcher.is_some().then_some((own_root.as_path(), state_dir.as_path()));
+            if recorded.is_some() {
+                // This nib works the agent's setup out by itself, from the same shell.
+                adopt_env(root, &start, &state_dir, &name, &parsed.over);
+            }
+            if let Some(program) = launcher.as_ref().or(own.as_ref()) {
+                let mut options: Vec<String> = Vec::new();
+                if parsed.print_mode {
+                    options.push("-p".into());
+                }
+                if parsed.fresh {
+                    options.push("--fresh".into());
+                }
+                options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+                if let Some(code) =
+                    run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
+                {
+                    return code;
+                }
+            }
         }
-        if let Some(program) = launcher.as_ref().or(own.as_ref()) {
-            let mut options: Vec<String> = Vec::new();
-            if parsed.print_mode {
-                options.push("-p".into());
+        adopt_env(root, &start, &state_dir, &name, &parsed.over);
+        let lock = loop {
+            let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+            end_left_over_model(&dir);
+            // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
+            if running() {
+                if parsed.fresh {
+                    die(&format!(
+                        "agent {name} is already running; --fresh needs a stopped agent"
+                    ));
+                }
+                if !is_self_wake {
+                    let _ = clear_wake_state_in(&own_root, &state_dir, &name, "incoming_message");
+                }
+                if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
+                    let unused = if choice.is_some() { "; it is running, so -m was not used: repeat it when it has stopped" } else { "" };
+                    eprintln!("nib: sent to {name} (running){unused}");
+                    return 0;
+                }
             }
-            if parsed.fresh {
-                options.push("--fresh".into());
+            if matches!(lock, RunLock::Busy) {
+                die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
             }
-            options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
-            if let Some(code) =
-                run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
-            {
-                return code;
+            // It stopped between the two looks: never start beside it without the lock.
+            if !matches!(lock, RunLock::Running) {
+                break lock;
             }
+        };
+        // Another start recorded the setup while this one waited for the lock: that one counts.
+        if record() == seen {
+            break (stays, start, known, own_root, lock);
         }
-    }
-    adopt_env(root, &start, &state_dir, &name, &parsed.over);
+        restarted = false;
+    };
     let root = own_root.as_path();
     // This wake is the agent's own: a message its tools send to another agent is not that one's wake.
     env::remove_var("NIB_WAKE_FIRE");
-    // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
-    let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
-    let running = || is_running(&state_dir.join("agents.jsonl"), &name);
-    let _run_lock = loop {
-        let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
-        end_left_over_model(&dir);
-        // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
-        if running() {
-            if parsed.fresh {
-                die(&format!(
-                    "agent {name} is already running; --fresh needs a stopped agent"
-                ));
-            }
-            if !is_self_wake {
-                let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
-            }
-            if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
-                let unused = if choice.is_some() { "; it is running, so -m was not used: repeat it when it has stopped" } else { "" };
-                eprintln!("nib: sent to {name} (running){unused}");
-                return 0;
-            }
-        }
-        if matches!(lock, RunLock::Busy) {
-            die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
-        }
-        // It stopped between the two looks: never start beside it without the lock.
-        if !matches!(lock, RunLock::Running) {
-            break lock;
-        }
-    };
     if known == Known::Unknown {
         let why = setup_unknown(&name, &state_dir, root);
         if is_self_wake {

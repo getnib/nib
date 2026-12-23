@@ -872,3 +872,26 @@ fn y7_an_agent_made_by_an_advisor_can_be_reached_from_outside() {
     let start = fs::read_to_string(b.agent("child").join("start.json")).unwrap_or_default();
     assert!(ok && b.transcript("child").contains("SECOND"), "lost: {out}; recorded: {start}");
 }
+
+// Fourth round of the review.
+
+#[test]
+fn v1_two_shells_that_create_an_agent_at_once_give_it_one_model() {
+    let b = Box_::new("v1");
+    let mut mixed = Vec::new();
+    for round in 0..25 {
+        let _ = fs::remove_file(b.dir.join("calls"));
+        let name = format!("w{round}");
+        let one = |m: &str| b.nib(&b.home(), Some(m), &["-n", &name, "hello"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let (mut x, mut y) = (one("good"), one("cheap"));
+        x.wait().unwrap();
+        y.wait().unwrap();
+        b.run(&b.home(), Some("good"), &["-n", &name, "third"]);
+        let mut calls = b.lines("calls");
+        calls.dedup();
+        if calls.len() != 1 {
+            mixed.push((round, calls));
+        }
+    }
+    assert!(mixed.is_empty(), "one agent, two models: {mixed:?}");
+}
