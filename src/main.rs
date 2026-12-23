@@ -12758,7 +12758,7 @@ fn is_kv_override(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| {
         !k.is_empty()
             && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && (!s.contains(char::is_whitespace) || !defaults()[*k].is_null())
+            && (!s.contains(char::is_whitespace) || !defaults_with(&|_| None)[*k].is_null())
     })
 }
 
