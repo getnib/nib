@@ -15632,6 +15632,8 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    mod gaps;
+
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
