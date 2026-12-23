@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **A message may begin like a setting, an option or a file:** `RESULT=ok, merged`, `- item one` and `@name please look` were taken for a setting, an unknown option or a file, and the message was lost. Settings are written in small letters; one with spaces in it counts only when nib knows its name.
+- **A helper left behind by the model program no longer holds nib:** when the program (`model_cmd`) had ended or timed out but something it started kept its output open, nib waited without limit and answered no message. It now goes on when nothing has come for five seconds and logs `model_cmd_left_over`.
+- **Long Sail replies are not paid for several times:** a reply that was `in_progress` for 600 seconds was given up and sent again, up to eight times, while the old ones went on and were billed. nib now waits as long as `max_output_tokens` takes at 27 tokens a second (at least 600 seconds; `sail_in_progress_timeout_s` still wins), sends a stuck reply again once only, and records its id as `sail_abandoned` in `events.jsonl`. The limit for the queue (`sail_queue_timeout_s`) no longer ends a reply that has started.
 - **Unreachable code removed:** the claude/agy/codex command-line backends were refused since 2026-12-20 and could no longer be reached; their code and tests are gone. No change in behaviour: the model ids are refused with the same message.
 - **First start offers only models that work:** the model picker still listed signed-in Claude Code, Antigravity and Codex models first, although nib refuses them since v0.3.6. Pressing Enter saved such a model and every later run failed. They are no longer offered.
 

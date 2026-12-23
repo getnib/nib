@@ -145,6 +145,32 @@ fn child_wait(c: &mut SpawnedChild) -> io::Result<process::ExitStatus> {
     c.inner().wait()
 }
 
+/// How long nib waits for more output after a model program has ended.
+const MODEL_CMD_SILENCE: Duration = Duration::from_secs(5);
+
+/// Read a pipe in a thread of its own; what has come so far can be looked at any time.
+fn read_in_background<R: Read + Send + 'static>(
+    mut pipe: Option<R>,
+) -> (Arc<std::sync::Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = buf.clone();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 16 * 1024];
+        while let Some(p) = pipe.as_mut() {
+            match p.read(&mut chunk) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut b) = to.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    });
+    (buf, reader)
+}
+
 #[cfg(unix)]
 fn child_kill_group(c: &mut SpawnedChild) {
     if let Some(p) = rustix::process::Pid::from_raw(c.id() as i32) {
@@ -3280,6 +3306,14 @@ fn clamp_timeout(t: u64, remaining: Option<f64>, reserve: f64) -> u64 {
         Some(rem) => t.min((rem - reserve).max(10.0).floor() as u64),
         None => t,
     }
+}
+
+/// How long a Sail reply may be `in_progress` before it counts as stuck: the time to write
+/// `max_output_tokens` at 27 tokens a second, at least ten minutes. A setting wins.
+fn sail_in_progress_timeout_s(cfg: &Value) -> u64 {
+    cfg["sail_in_progress_timeout_s"].as_u64().unwrap_or_else(|| {
+        cfg["max_output_tokens"].as_u64().unwrap_or(16384).div_ceil(27).max(600)
+    })
 }
 
 /// Seconds kept in reserve for the wrap-up: 20s after the nudge was sent, else
@@ -7794,20 +7828,8 @@ impl Agent {
                 let _ = s.write_all(&input);
             }
         });
-        let out_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stdout {
-                let _ = s.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stderr {
-                let _ = s.read_to_end(&mut buf);
-            }
-            buf
-        });
+        let (out_buf, out_thread) = read_in_background(stdout);
+        let (err_buf, err_thread) = read_in_background(stderr);
         let cancel_flag = self.cancel.clone();
         let use_global = self.use_global_cancel;
         let outcome = wait_with_timeout_poll(
@@ -7816,9 +7838,22 @@ impl Agent {
             &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
             || {},
         );
-        let _ = w_thread.join();
-        let out_bytes = out_thread.join().unwrap_or_default();
-        let err_bytes = err_thread.join().unwrap_or_default();
+        // The program has ended. A helper it left behind may hold its output (or its input, so the
+        // writing thread is not waited for) open without end: go on when nothing has come for a while.
+        let got = || out_buf.lock().map_or(0, |b| b.len()) + err_buf.lock().map_or(0, |b| b.len());
+        let (mut len, mut since) = (got(), Instant::now());
+        while !(out_thread.is_finished() && err_thread.is_finished()) {
+            thread::sleep(Duration::from_millis(5));
+            if got() != len {
+                (len, since) = (got(), Instant::now());
+            } else if since.elapsed() > MODEL_CMD_SILENCE {
+                self.event("model_cmd_left_over", json!({"error": "the program ended, but something it started holds its output open"}));
+                break;
+            }
+        }
+        drop(w_thread);
+        let out_bytes = out_buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let err_bytes = err_buf.lock().map(|b| b.clone()).unwrap_or_default();
         match outcome {
             WaitOutcome::Cancelled => Err("interrupted by user".into()),
             WaitOutcome::TimedOut => Err(format!("timed out after {}s", timeout.as_secs())),
@@ -8116,9 +8151,7 @@ impl Agent {
         // normal generation is stuck server-side: resubmit instead of blocking until
         // queue_timeout. Observed 2026-12-19 07:52Z: a flex job sat in_progress for
         // 4200s and the agent only moved at 09:02Z when queue_timeout fired.
-        let in_progress_timeout = Duration::from_secs(
-            self.cfg["sail_in_progress_timeout_s"].as_u64().unwrap_or(600),
-        );
+        let in_progress_timeout = Duration::from_secs(sail_in_progress_timeout_s(&self.cfg));
         let body = self.sail_req_body(&model, &tier);
         let started = Instant::now();
         let new_idem = |seed: &Path, n: u64| format!("nib-{}-{n}", new_uuid_v4(seed));
@@ -8126,6 +8159,7 @@ impl Agent {
         let mut last = String::new();
         let mut retry_after_s: Option<u64> = None;
         let mut attempt = 0u64;
+        let mut stuck: Option<String> = None;
         while attempt < max_attempts {
             if self.cancelled() {
                 return Err("interrupted by user".into());
@@ -8249,15 +8283,26 @@ impl Agent {
                     break;
                 }
                 if status == "in_progress" && status_since.elapsed() > in_progress_timeout {
-                    // Stuck generation: the next try is a new submission, not a poll.
-                    last = format!(
-                        "Sail response {id} still in_progress after {}s; resubmitting",
-                        in_progress_timeout.as_secs()
+                    // Stuck generation: the next try is a new submission, not a poll. Sail knows no
+                    // cancel, so the old one may still finish and be billed; hence one new try only,
+                    // and its id is kept.
+                    let secs = in_progress_timeout.as_secs();
+                    let first = stuck.replace(id.clone());
+                    self.event(
+                        "sail_abandoned",
+                        json!({"id": id, "in_progress_s": secs, "resubmit": first.is_none()}),
                     );
+                    last = match &first {
+                        None => format!("Sail response {id} still in_progress after {secs}s; resubmitting once"),
+                        Some(first) => format!("Sail response {id} still in_progress after {secs}s, like {first} before it; given up"),
+                    };
                     self.event(
                         "model_error",
                         json!({"provider": "sail", "attempt": attempt, "error": last}),
                     );
+                    if first.is_some() {
+                        return Err(last);
+                    }
                     idem = new_idem(&self.dir, attempt);
                     abandoned = true;
                     break;
@@ -8267,7 +8312,8 @@ impl Agent {
                         "max_minutes budget exhausted while Sail response {id} was {status}"
                     ));
                 }
-                if poll_start.elapsed() > queue_timeout {
+                // A reply that has started has its own limit above.
+                if status != "in_progress" && poll_start.elapsed() > queue_timeout {
                     return Err(format!(
                         "Sail response {id} still {status} after {}s; it keeps running server-side",
                         queue_timeout.as_secs()
@@ -12706,9 +12752,14 @@ fn fmt_age(secs: u64) -> String {
     }
 }
 
+/// `key=value` on the command line. Settings are written in small letters. A message may begin the
+/// same way (`RESULT=ok, merged`): one with spaces counts as a setting only when nib knows the key.
 fn is_kv_override(s: &str) -> Option<(&str, &str)> {
-    s.split_once('=')
-        .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    s.split_once('=').filter(|(k, _)| {
+        !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && (!s.contains(char::is_whitespace) || !defaults()[*k].is_null())
+    })
 }
 
 fn validate_agent_name(name: &str) -> Result<(), String> {
@@ -12838,7 +12889,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                         i += 1;
                         continue;
                     }
-                    if a != "-" && a.starts_with('-') {
+                    // No option has a space in it: that is a message, for example a list.
+                    if a != "-" && a.starts_with('-') && !a.contains(char::is_whitespace) {
                         return Err(format!("unknown option: {a}"));
                     }
                 }
@@ -13431,7 +13483,18 @@ fn resolve_task_text(task: &str, stdin: &mut dyn Read) -> Result<String, String>
         }
         Ok(s)
     } else if let Some(p) = task.strip_prefix('@') {
-        fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))
+        match fs::read_to_string(p) {
+            // `@name please look` is a message to somebody, not a file.
+            Err(e)
+                if e.kind() != io::ErrorKind::PermissionDenied
+                    && p.contains(char::is_whitespace)
+                    && !p.starts_with(['/', '.', '~'])
+                    && !Path::new(p).exists() =>
+            {
+                Ok(task.to_string())
+            }
+            read => read.map_err(|e| format!("cannot read {p}: {e}")),
+        }
     } else {
         Ok(task.to_string())
     }
@@ -13919,7 +13982,11 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     };
     let task_text = {
         let mut stdin = io::stdin().lock();
-        resolve_task_text(task, &mut stdin).unwrap_or_else(|e| die(&e))
+        match &parsed.message_file {
+            Some(p) => fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}")),
+            None => resolve_task_text(task, &mut stdin),
+        }
+        .unwrap_or_else(|e| die(&e))
     };
     if task_text.trim().is_empty() {
         die("empty task");
@@ -17065,6 +17132,17 @@ print(json.dumps(out))
             "empty --message-file path"
         );
 
+        // A message that begins like a setting, an option or a file is still a message.
+        for text in ["RESULT=ok, PR 153 is merged", "RESULT=ok", "result=ok, see the log", "- item one\n- item two", "-- done", "@nib-foo please look"] {
+            let p = parse_run_args(&s(&["-n", "worker", text])).unwrap();
+            assert_eq!((p.task.as_deref(), p.over.len()), (Some(text), 0));
+            assert_eq!(resolve_task_text(text, &mut io::empty()).unwrap(), text);
+        }
+        let known = parse_run_args(&s(&["stream=true", "sail_max_attempts=2", "model=my local model", "go"])).unwrap();
+        assert_eq!(known.over.len(), 3, "settings are still settings");
+        for path in ["@no-such-file.md", "@/no such/file.md", "@./no such file.md"] {
+            assert!(resolve_task_text(path, &mut io::empty()).is_err(), "{path}");
+        }
         assert_eq!(
             parse_run_args(&s(&["-d", "go"])).unwrap_err(),
             "unknown option: -d"
@@ -23705,6 +23783,68 @@ Keep builds green.
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("still in_progress after 0s"), "events: {ev}");
         assert!(ev.contains("\"model_error\""), "events: {ev}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_left_over_child_of_the_model_program_does_not_hold_nib() {
+        let tmp = TempDir::new("cmd-left-over");
+        let dir = tmp.0.join("agent");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let ag = test_agent(dir.clone(), defaults(), vec![]);
+        let big = vec![b'x'; 300_000]; // more than a pipe holds: nobody reads it
+        for (script, limit, want) in [
+            ("printf '{\"a\":1}'; sleep 30 & exit 0", 20, Ok("{\"a\":1}")),
+            ("sleep 1; printf half; (sleep 3; printf -- -late) & exit 0", 20, Ok("half-late")),
+            ("setsid sleep 30 & sleep 30", 1, Err("timed out after 1s")),
+        ] {
+            let t = Instant::now();
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            let got = ag.run_command_with_timeout(&mut c, &big, Duration::from_secs(limit));
+            assert!(t.elapsed() < Duration::from_secs(15), "{script}: held for {:?}", t.elapsed());
+            match want {
+                Ok(text) => assert_eq!(String::from_utf8_lossy(&got.ok().unwrap().stdout), text, "{script}"),
+                Err(e) => assert_eq!(got.err().unwrap(), e),
+            }
+        }
+        assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("model_cmd_left_over"));
+    }
+
+    #[test]
+    fn sail_reply_that_never_ends_is_resubmitted_once_only() {
+        let stuck = |id: &str| {
+            [
+                (202, vec![], json!({"id": id, "status": "queued", "service_tier": "flex"})),
+                (200, vec![], json!({"id": id, "status": "in_progress"})),
+            ]
+        };
+        let (base, rx, handle) =
+            spawn_mock_http_with_headers([stuck("resp_a"), stuck("resp_b")].concat());
+        let (_tmp, dir, mut agent) = sail_test_agent("sail-stuck", &base, "hi");
+        agent.cfg["sail_in_progress_timeout_s"] = json!(0);
+        let err = agent.call_model().unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("resp_b") && err.contains("resp_a") && err.contains("given up"), "{err}");
+        assert_eq!(rx.try_iter().filter(|r| r.0.starts_with("POST")).count(), 2);
+        // Both may still be billed: their ids are in the events.
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        let ids: Vec<String> = ev
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|e| e["kind"] == "sail_abandoned")
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["resp_a", "resp_b"]);
+    }
+
+    #[test]
+    fn sail_patience_grows_with_the_reply_limit() {
+        let t = |c: Value| sail_in_progress_timeout_s(&c);
+        assert_eq!(t(json!({})), 607);
+        assert_eq!(t(json!({"max_output_tokens": 4096})), 600);
+        assert_eq!(t(json!({"max_output_tokens": 65536})), 2428);
+        assert_eq!(t(json!({"max_output_tokens": 65536, "sail_in_progress_timeout_s": 30})), 30);
     }
 
     #[test]

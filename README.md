@@ -383,6 +383,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |
 | `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | After turn `N`, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
+| `sail_in_progress_timeout_s` | grows with `max_output_tokens` | Seconds a Sail reply may be `in_progress` before it counts as stuck and is sent again, once. Default: `max_output_tokens` / 27, at least `600` |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 
