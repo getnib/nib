@@ -365,6 +365,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `prompt_cache` | `true` | Attach Anthropic `cache_control` breakpoints to system prompt, tool schema, and latest user turn |
 | `context_window` | auto, inferred from the model name (200k unknown/local, 1M Claude 5 / DeepSeek V4 / GLM-5, 1.05M GPT-5/6 & Codex, 1,048,576 Gemini); an explicit value in config or `key=value` wins | Context limit in tokens. The meter shows tokens used against it; at the cap `nib` auto-hands off (compacts to half the window and writes `handoff.md`), and a call that still overflows it stops the agent with `context_overflow` (`0` disables auto-handoff) |
 | `context_warn_pct` | `67` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
+| `memory_copies_mb` | `200` | Room per agent for the full transcripts nib saves before it shortens a memory (`transcript.pre_cold_<ms>.jsonl`). Beyond it the oldest are deleted; the newest three always stay (`0` never deletes) |
 | `max_output_tokens` | `16384` | Max output tokens per completion |
 | `max_turns` | `200` | Stop after N turns (`0` off). At a value you set, here or in the next two lines, the agent ends until a message starts it; at the built-in 200 it pauses for `auto_rearm_delay_s` and goes on |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
