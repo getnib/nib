@@ -23981,7 +23981,7 @@ Keep builds green.
         let (_tmp, _dir, mut agent) = sail_test_agent("sail-free-retry", &base, "hi");
         agent.retry_base_ms = 1;
         let (v, _) = agent.call_model().expect("3 broken connections then an answer should arrive");
-        srv.join().ok();
+        drop(srv); // it may still wait for a next connection, which never comes
         assert_eq!(v["choices"][0]["message"]["content"], "ok");
         assert_eq!(v["usage"]["sail"]["retries"], 0, "one paid request only");
         assert_eq!(v["usage"]["sail"]["attempts"], 4, "1 + 3 transport retries");
