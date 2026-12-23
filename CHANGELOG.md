@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Unreachable code removed:** the claude/agy/codex command-line backends were refused since 2026-12-20 and could no longer be reached; their code and tests are gone. No change in behaviour: the model ids are refused with the same message.
+
 ## v0.3.21 (2026-12-22)
 
 - **Shorter memory before a late wake:** an agent that comes back after more than an hour used to pay for its whole memory again, because the prompt cache had ended. nib now shortens it before the first paid read, from 40,000 tokens up: the task, the agent's newest notes file and about the last 20,000 tokens stay, and the full transcript is saved first as `transcript.pre_cold_<ms>.jsonl` in the agent folder. The agent is told how long it was away and where the full transcript is. Agents that wake within an hour, one-shot runs and agents with a `model_cmd` are not touched. Settings: `cold_wake_compact` (false turns it off), `cold_wake_min_tokens`.
