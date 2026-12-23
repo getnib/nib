@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.3.25 (not released)
+
+- **A full context window no longer drops the order an agent is working on.** Unanswered messages, earlier orders and the last step stay; the full transcript is saved first, and the note tells the agent where. Before, an agent whose window filled up in the middle of an order lost it and could carry out a finished one again (11 of 36 test chats, now 0). An agent whose model has a smaller window than nib assumes shortens its memory instead of failing at every message (#14).
+- **Saved transcripts no longer grow without end:** nib keeps the newest five copies per agent (`transcript.pre_cold_<ms>.jsonl`) and deletes older ones. **Changed behaviour:** `memory_copies` sets the number, `0` keeps all; a value that is no whole number, or a `config.json` nib cannot read, deletes nothing (#16).
+
 ## v0.3.24 (not released)
 
 - **A message that arrives during a step stands after it:** it used to be filed in front of the step, and the model often took it as dealt with (six messages at once, first step a tool call: 100 of 144 unanswered in 0.3.22, now 0 of 144). One line per batch names the first message still unanswered; a finished order whose answer was cut out of the memory does not count as open. A call is no longer written down twice when a message comes while its command runs, and doubled calls in older transcripts are sent once (#12).
