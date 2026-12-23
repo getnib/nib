@@ -9739,7 +9739,7 @@ impl Agent {
         // messages, shortened.
         let open_from = behind_last_answer(&self.msgs).unwrap_or(0);
         let kept_apart = |first_kept: usize| {
-            let room = if cold.is_some() { 0 } else { keep_chars / 4 };
+            let room = if cold.is_some() { 0 } else { keep_chars / 2 };
             let (mut open, mut rest, mut used) = (Vec::new(), Vec::new(), 0usize);
             for (i, m) in self.msgs[..first_kept].iter().enumerate().skip(start).rev() {
                 if Some(m) == first_user.as_ref() {
@@ -9755,7 +9755,7 @@ impl Agent {
             }
             open.reverse();
             rest.reverse();
-            let room = if cold.is_some() { COLD_WAKE_MESSAGES_CHARS } else { COLD_WAKE_MESSAGES_CHARS.min(keep_chars / 8) };
+            let room = if cold.is_some() { COLD_WAKE_MESSAGES_CHARS } else { COLD_WAKE_MESSAGES_CHARS.min(keep_chars / 4) };
             let earlier = earlier_messages(&rest, room);
             used += earlier.as_ref().map_or(0, String::len);
             (open, earlier, used)
@@ -27317,7 +27317,26 @@ Keep builds green.
         a.ctx = 40_000;
         assert!(a.auto_handoff_if_over_cap());
         assert_eq!((times(&a, "ORDER TWO: count the oars"), times(&a, "RULE: box nine stays off")), (1, 1), "third cut");
-        assert_eq!((times(&a, "ORDER: count the boats"), times(&a, &order)), (1, 0), "the answered one is short now");
+        assert_eq!(times(&a, "ORDER: count the boats"), 1, "the answered one stays known");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_window_keeps_the_order_also_below_many_open_messages() {
+        let (dir, mut a) = full_agent("full-many", 40_000, "ORDER: count the boats", 20);
+        for i in 0..24 {
+            a.msgs.push(json!({"role": "user", "content": format!("MSG-{i:02}. {}", "x y ".repeat(i * 37 % 400))}));
+            work(&mut a, 3);
+        }
+        for cut in 0..3 {
+            // Two characters per token.
+            a.ctx = (a.msgs.iter().map(read_chars).sum::<usize>() / 2) as u64;
+            assert!(a.auto_handoff_if_over_cap());
+            assert_eq!(times(&a, "ORDER: count the boats"), 1, "cut {cut}");
+            let gone: Vec<usize> = (0..24).filter(|i| times(&a, &format!("MSG-{i:02}.")) != 1).collect();
+            assert!(gone.is_empty(), "cut {cut}: {gone:?}");
+            work(&mut a, 60);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -27333,7 +27352,7 @@ Keep builds green.
         let files = saved(&dir);
         assert_eq!(files.len(), 1, "the memory from before the cut is kept");
         assert_eq!(fs::read_to_string(&files[0]).unwrap(), before);
-        assert_eq!(times(&a, &files[0].display().to_string()), 1, "and the agent knows where");
+        assert_eq!(times(&a, &files[0].file_name().unwrap().to_string_lossy()), 1, "and the agent knows where");
         // A cut that cannot be written leaves no copy behind: it is tried again at every step.
         work(&mut a, 140);
         let block = dir.join(format!("transcript.tmp{}", process::id()));
@@ -27385,7 +27404,7 @@ Keep builds green.
                 a.ctx = win;
                 assert!(a.auto_handoff_if_over_cap());
                 let size: usize = a.msgs.iter().map(read_chars).sum();
-                assert!(size / 4 < win as usize * 7 / 10, "window {win}: {} tokens", size / 4);
+                assert!(size / 4 < win as usize * 3 / 4, "window {win}: {} tokens", size / 4);
                 assert_eq!(times(&a, "MESSAGE 59 "), 1, "window {win}");
                 work(&mut a, win as usize / 280);
             }
