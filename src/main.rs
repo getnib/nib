@@ -3425,7 +3425,8 @@ fn finish_check_message(task: &str, remaining: Option<f64>) -> String {
         "[nib] Final check before this run ends{left}. The task is repeated below.\n\
 1. List every requirement in it: files, paths, names, formats, numbers, limits, behaviour, things that must not change, and what the field or format normally demands even where the task only implies it.\n\
 2. For each one, run a command on the finished result that would show it if the requirement were NOT met. Take the expected outcome from the task text or the given data, not from your own code, notes or earlier tests: a test built on the same assumption as the work cannot find the mistake. For behaviour, try the hard cases: edge values, bad input, other orders, repetition, several at once.\n\
-3. Where you chose one of several readings or values, name the evidence in the task or data for it. If there is none, look again.\n\
+3. If the task is about a kind of fault or behaviour and not one exact place, search the whole project for every other place where the same can happen: the other functions, formats and entry points that do the same job, the other values of the same kind, and the error and fallback paths. List each one with what shows that it is done or why it does not apply. Then show that the uses that must keep working still work.\n\
+4. Where you chose one of several readings or values, name the evidence in the task or data for it. If there is none, look again.\n\
 Fix what fails and check it again. Leave alone what is right. Then give your complete final answer.\n\n\
 The task:\n{}",
         truncate(task, FINISH_CHECK_TASK_CHARS)
@@ -18125,6 +18126,16 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
             .as_str()
             .unwrap()
             .ends_with("The task:\nwrite /out/a.txt with exactly 7 lines"));
+        // It also asks for the other places with the same fault, and for the uses that must stay.
+        let text = check["content"].as_str().unwrap();
+        for part in [
+            "\n3. If the task is about a kind of fault or behaviour and not one exact place, search the whole project",
+            "why it does not apply",
+            "the uses that must keep working still work",
+            "\n4. Where you chose one of several readings",
+        ] {
+            assert!(text.contains(part), "missing: {part}");
+        }
         // The work after the check really ran, and the answer after it is the final one.
         assert_eq!(msgs.iter().filter(|m| m["role"] == "tool").count(), 2);
         assert_eq!(msgs.last().unwrap()["content"], "checked answer");
