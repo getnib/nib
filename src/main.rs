@@ -82,8 +82,6 @@ fn install_sigint_handler() {
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(unix)]
 type SpawnedChild = process::Child;
@@ -263,7 +261,7 @@ Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in 
 
 Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 67%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
-After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> --message-file msg.md &` and message it with `nib -n <name> --message-file msg.md` (or `--message-stdin`); keep message text out of argv so a shared word cannot match another process; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
+After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> --message-file msg.md &` and message it the same way (or `--message-stdin`), with `&` unless you want to wait for the reply: a stopped agent starts its turn at once, and the turn goes on when your command ends, so do not send the message again; keep message text out of argv so a shared word cannot match another process; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
 Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. When you stop, end with one line: `next wake: in 45m (reason: ...)`. 45 minutes is the most, because your memory is free to read again for one hour; sooner only if something is due. If you are finished: `next wake: none (reason: finished)` and short notes (e.g. `.nib/agents/<name>/notes.md`). A fixed appointment may be later: nib wakes you then and you start from your notes. Never use sleep loops, cron or outside timers. End your final reply with that single visible line so the user can see it in chat:
 - `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
@@ -1596,6 +1594,7 @@ fn update_goal_state_in(
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .map_err(|e| format!("cannot create agent dir: {e}"))?;
+    write_gitignore_in(state_dir);
 
     let (prev_goal, prev_status, _) = read_goal_state(&dir, name);
     let next_goal: Option<String> = match new_text {
@@ -1729,6 +1728,8 @@ fn update_goal_state_in(
     }))
 }
 
+/// The bash command nib waits for, while it waits (see `tell_cut_off_command`).
+const COMMAND_NOTE: &str = "command.json";
 const WAKE_FILE: &str = "wake.json";
 const WAKE_LOCK: &str = "wake.lock";
 
@@ -2246,28 +2247,8 @@ fn external_wake_scheduler_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
-fn kill_pid(pid: u32) {
-    if pid <= 1 || pid == process::id() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
-            let _ = rustix::process::kill_process(p, rustix::process::Signal::Term);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let pid_s = pid.to_string();
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", pid_s.as_str()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
+/// The longest pause between two tries of an agent whose model does not answer.
+const AUTO_REARM_LONGEST_S: u64 = 1800;
 
 /// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
 const DAMAGED_WAKE: &str = "damaged";
@@ -2537,10 +2518,10 @@ fn set_wake_state_in(
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .map_err(|e| format!("cannot create agent dir: {e}"))?;
+    write_gitignore_in(state_dir);
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let prev = read_wake_state(&dir);
     let now = now_ms() as u64;
     let wake_at = format_iso_utc(wake_at_ms, true);
     let clean_reason = reason
@@ -2559,10 +2540,8 @@ fn set_wake_state_in(
     if !write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string()) {
         return Err(format!("no wake set: cannot write {} (disk full?)", dir.join(WAKE_FILE).display()));
     }
-    // Only now: a wake that could not be replaced keeps its timer.
-    if let Some(pid) = prev.and_then(|w| w.timer_pid) {
-        kill_pid(pid);
-    }
+    // The timer of the wake before this one ends by itself: its token is gone. Never by its number,
+    // which may belong to another program after a restart of the box.
 
     if allow_timer && !external_wake_scheduler_enabled() {
         match spawn_wake_timer(root, state_dir, name, wake_at_ms, &token) {
@@ -2601,7 +2580,7 @@ fn set_wake_state_in(
     Ok(state)
 }
 
-/// Clear any pending wake for `name`, killing its detached timer process if alive.
+/// Clear any pending wake for `name`. Its timer sees that within two seconds and ends.
 /// Returns `Ok(true)` if a pending wake existed and was cleared, `Ok(false)` if none was set.
 fn clear_wake_state_in(
     root: &Path,
@@ -2620,14 +2599,8 @@ fn clear_wake_state_in(
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create agent dir: {e}"))?;
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let prev = read_wake_state(&dir);
-    if let Some(ref w) = prev {
-        if let Some(pid) = w.timer_pid {
-            kill_pid(pid);
-        }
-    }
     let existed =
-        prev.is_some() || wake_path.is_file() || !read_meta(&dir)["next_wake_at"].is_null();
+        read_wake_state(&dir).is_some() || wake_path.is_file() || !read_meta(&dir)["next_wake_at"].is_null();
     if let Err(e) = fs::remove_file(&wake_path) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(format!("cannot remove {WAKE_FILE}: {e}"));
@@ -2660,6 +2633,39 @@ fn clear_wake_state_in(
 }
 
 /// True if an explicit wake action (`nib wake`, `--clear`, ACP, or REPL) ran after `offset_bytes`.
+/// Limits given on the command line hold until the next message: a run that nib starts by itself (a
+/// wake, the resume after a crash) has no command line, it takes them from the meter.
+fn keep_limits(cfg: &mut Value, over: &[(String, String)], dir: &Path, is_self_wake: bool) {
+    let old = if is_self_wake { read_meta(dir)["limits"].clone() } else { Value::Null };
+    let mut limits = serde_json::Map::new();
+    for k in ["max_turns", "max_cost_usd", "max_minutes"] {
+        if over.iter().any(|(o, _)| o == k) {
+            limits.insert(k.into(), cfg[k].clone());
+        } else if !old[k].is_null() {
+            cfg[k] = old[k].clone();
+            limits.insert(k.into(), old[k].clone());
+            if k == "max_turns" {
+                cfg["_explicit_max_turns"] = json!(true);
+            }
+        }
+    }
+    cfg["_limits"] = Value::Object(limits);
+}
+
+fn events_len(dir: &Path) -> u64 {
+    fs::metadata(dir.join("events.jsonl")).map_or(0, |m| m.len())
+}
+
+/// Was an event of this kind added to events.jsonl after its first `from` bytes?
+fn has_event_since(dir: &Path, kind: &str, from: u64) -> bool {
+    let raw = fs::read(dir.join("events.jsonl")).unwrap_or_default();
+    let new = raw.get(usize::try_from(from).unwrap_or(0)..).unwrap_or_default();
+    String::from_utf8_lossy(new)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|e| e["kind"] == kind)
+}
+
 fn wake_touched_explicitly_since(dir: &Path, offset_bytes: u64) -> bool {
     let Ok(mut f) = fs::File::open(dir.join("events.jsonl")) else {
         return false;
@@ -3389,6 +3395,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         // Freeze the system message per agent (system_prompt.json beside the transcript): rule or
         // skill edits are appended once as a normal message and taken into the front only at a compaction.
         "freeze_system_prompt": true,
+        // Sail: a code of the agent's own in the first line and the cache key, so that agents with the
+        // same folder and name in many containers do not all share one server.
+        "agent_code": true,
         "require_wake_decision": get_env("NIB_REQUIRE_WAKE_DECISION")
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => Some(false),
@@ -3666,6 +3675,7 @@ fn load_config_env_in(
         files.push(state_dir.join("config.json"));
     }
     let mut ctx_win_explicit = false;
+    let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
             match serde_json::from_str::<Value>(&s) {
@@ -3678,6 +3688,10 @@ fn load_config_env_in(
                             && !(is_init && defs.get("context_window") == o.get("context_window"))
                         {
                             ctx_win_explicit = true;
+                        }
+                        // `nib init` wrote every default into the file; that is nobody's choice.
+                        if o.contains_key("max_turns") && !(is_init && defs["max_turns"] == o["max_turns"]) {
+                            max_turns_explicit = true;
                         }
                     }
                     merge_config(&mut c, &v, &defs);
@@ -3734,6 +3748,13 @@ fn load_config_env_in(
             }
         }
     }
+    if let Some(raw) = get_env("NIB_AGENT_CODE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => c["agent_code"] = json!(false),
+            "1" | "true" | "yes" | "on" => c["agent_code"] = json!(true),
+            _ => {}
+        }
+    }
     if let Some(raw) = get_env("NIB_AUTO_REARM_DELAY_S") {
         if let Ok(n) = raw.trim().parse::<u64>() {
             c["auto_rearm_delay_s"] = json!(n);
@@ -3755,6 +3776,9 @@ fn load_config_env_in(
         }
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
+    }
+    if max_turns_explicit {
+        c["_explicit_max_turns"] = json!(true);
     }
     let custom_providers = load_providers_txt(home);
     resolve_provider_with(
@@ -4943,6 +4967,9 @@ fn failure_reason(err: &str) -> &'static str {
     ];
     if is_control_token_error(err) {
         return "invalid_control_token";
+    }
+    if err.contains("max_minutes budget exhausted") {
+        return "max_minutes";
     }
     let e = err.to_ascii_lowercase();
     if MARKERS.iter().any(|m| e.contains(m)) {
@@ -6949,48 +6976,21 @@ impl Agent {
             );
             return true;
         }
+        // Messages that came while the model wrote its answer: it did not know them, so they go after
+        // it. Before it they would look dealt with.
+        if self.pending.first().is_some_and(|m| m["role"] == "assistant") {
+            let (known, before) = (self.msgs.len() - self.pending.len(), self.disk.clone());
+            if let Ok(n @ 1..) = self.file_arrived_last() {
+                let now = self.disk.clone();
+                self.note_transcript_edit(known, known + n, &before, &now);
+            }
+        }
         let base = self.msgs.len() - self.pending.len();
         let readable = match read_transcript(&tpath, &self.disk) {
             Ok(None) => true,
             Ok(Some((raw, disk))) => {
-                let after_msgs = disk.len();
-                let before_bytes = self.disk.len();
-                let after_bytes = raw.len();
-                let before_sha = sha256_hex(self.disk.as_bytes());
-                let after_sha = sha256_hex(raw.as_bytes());
-                let t = now_ms() as u64;
-                let rec = json!({
-                    "t": t,
-                    "turn": self.turn,
-                    "before_msgs": base,
-                    "after_msgs": after_msgs,
-                    "before_bytes": before_bytes,
-                    "after_bytes": after_bytes,
-                    "before_sha": before_sha,
-                    "after_sha": after_sha
-                });
-                self.edit_count = self.edit_count.saturating_add(1);
-                self.edit_history.push(rec);
-                if self.edit_history.len() > MAX_EDIT_HISTORY {
-                    let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
-                    self.edit_history.drain(..excess);
-                }
-                self.event(
-                    "transcript_edited",
-                    json!({
-                        "before": base,
-                        "after": after_msgs,
-                        "before_msgs": base,
-                        "after_msgs": after_msgs,
-                        "before_bytes": before_bytes,
-                        "after_bytes": after_bytes,
-                        "before_sha": before_sha,
-                        "after_sha": after_sha
-                    }),
-                );
-                if after_bytes < before_bytes {
-                    self.compacted_since_usage = true;
-                }
+                let before = std::mem::take(&mut self.disk);
+                self.note_transcript_edit(base, disk.len(), &before, &raw);
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
                 self.last_good_len = None;
@@ -7034,6 +7034,30 @@ impl Agent {
         readable
     }
 
+    /// Somebody else wrote to the transcript: count it in the meter and log it.
+    fn note_transcript_edit(&mut self, before_msgs: usize, after_msgs: usize, before: &str, after: &str) {
+        let mut rec = json!({
+            "before_msgs": before_msgs, "after_msgs": after_msgs,
+            "before_bytes": before.len(), "after_bytes": after.len(),
+            "before_sha": sha256_hex(before.as_bytes()), "after_sha": sha256_hex(after.as_bytes())
+        });
+        let mut ev = rec.clone();
+        ev["before"] = json!(before_msgs);
+        ev["after"] = json!(after_msgs);
+        self.event("transcript_edited", ev);
+        rec["t"] = json!(now_ms() as u64);
+        rec["turn"] = json!(self.turn);
+        self.edit_count = self.edit_count.saturating_add(1);
+        self.edit_history.push(rec);
+        if self.edit_history.len() > MAX_EDIT_HISTORY {
+            let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
+            self.edit_history.drain(..excess);
+        }
+        if after.len() < before.len() {
+            self.compacted_since_usage = true;
+        }
+    }
+
     /// Messages sent to this agent since the file was last read. They are filed after the messages
     /// not saved yet (the reply just received), because the model has not seen them. Returns how
     /// many came from outside; an edit of older lines is left to `sync_transcript`.
@@ -7046,14 +7070,32 @@ impl Agent {
     }
 
     fn take_arrived_messages_locked(&mut self) -> usize {
+        match self.file_arrived_last() {
+            Ok(n) => n,
+            Err((n, arrived, raw)) => {
+                // A full disk: the messages stay where the sender put them, before the reply that did
+                // not know them. That reply stays to be saved, and the model is told what is open.
+                let base = self.msgs.len() - self.pending.len();
+                self.msgs.splice(base..base, arrived);
+                self.disk = raw;
+                self.push_msg(json!({"role": "user", "content": format!(
+                    "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+                n
+            }
+        }
+    }
+
+    /// File the messages that arrived since the last look at the file after the ones not saved yet.
+    /// Gives their number, or with a full disk what could not be moved: number, messages, file.
+    fn file_arrived_last(&mut self) -> Result<usize, (usize, Vec<Value>, String)> {
         let tpath = self.dir.join(TRANSCRIPT);
         let raw = fs::read_to_string(&tpath).unwrap_or_default();
         let Some(Ok(arrived)) = raw.strip_prefix(self.disk.as_str()).map(parse_transcript) else {
-            return 0;
+            return Ok(0);
         };
         let n = arrived.iter().filter(|m| m["role"] == "user").count();
         if n == 0 {
-            return 0;
+            return Ok(0);
         }
         let mut all = self.disk.clone();
         if !all.is_empty() && !all.ends_with('\n') {
@@ -7061,20 +7103,48 @@ impl Agent {
         }
         all.push_str(&transcript_to_jsonl(&self.pending));
         all.push_str(&transcript_to_jsonl(&arrived));
-        if write_atomic(&tpath, &all) {
-            self.disk = all;
-            self.pending.clear();
-            self.msgs.extend(arrived);
-        } else {
-            // A full disk: the messages stay where the sender put them, before the reply that did
-            // not know them. That reply stays to be saved, and the model is told what is open.
-            let base = self.msgs.len() - self.pending.len();
-            self.msgs.splice(base..base, arrived);
-            self.disk = raw;
-            self.push_msg(json!({"role": "user", "content": format!(
-                "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+        if !write_atomic(&tpath, &all) {
+            return Err((n, arrived, raw));
         }
-        n
+        self.disk = all;
+        self.pending.clear();
+        self.msgs.extend(arrived);
+        Ok(n)
+    }
+
+    /// Put the results of a tool step directly behind the `call` they belong to. Messages that arrived
+    /// while the tools ran follow them, in their order.
+    fn file_tool_results(&mut self, call: Value, results: Vec<Value>) {
+        let ids = |m: &Value| -> Vec<Value> {
+            m["tool_calls"].as_array().into_iter().flatten().map(|c| c["id"].clone()).collect()
+        };
+        let want = ids(&call);
+        let is_call = |m: &Value| {
+            let have = ids(m);
+            want.iter().all(|id| have.contains(id))
+        };
+        let _lock = (!self.ephemeral).then(|| Flock::acquire(&self.dir.join("transcript.lock")).ok());
+        if !self.ephemeral && self.sync_transcript_locked() && self.pending.is_empty() {
+            let last = self.msgs.iter().rposition(|m| m["role"] != "user" && m["role"] != "system");
+            if let Some(at) = last.filter(|&i| i + 1 < self.msgs.len() && is_call(&self.msgs[i])) {
+                let mut all = self.msgs.clone();
+                all.splice(at + 1..at + 1, results.iter().cloned());
+                let text = transcript_to_jsonl(&all);
+                if write_atomic(&self.dir.join(TRANSCRIPT), &text) {
+                    self.msgs = all;
+                    self.disk = text;
+                    self.last_good_len = None;
+                    return;
+                }
+            }
+        }
+        // The call is the last message, or an edit took it away: then it stands here again.
+        if !self.msgs.last().is_some_and(is_call) {
+            self.push_msg(call);
+        }
+        for m in results {
+            self.push_msg(m);
+        }
     }
 
     /// Register the agent as stopped, unless a message arrived: then it is filed, the agent stays
@@ -7257,6 +7327,9 @@ impl Agent {
             "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
             "by_model": Value::Object(by_model_json)
         });
+        if self.cfg["_limits"].is_object() {
+            meta["limits"] = self.cfg["_limits"].clone();
+        }
         meta["queue_wait_s"] = json!(self.last_queue_wait_s);
         meta["queued_s"] = json!((self.run_queued_ms + 500) / 1000);
         // Stamp the box that owns this agent dir so a copied/forked dir can be refused
@@ -7499,6 +7572,34 @@ impl Agent {
         Ok((mime.to_string(), b64.to_string(), note))
     }
 
+    /// nib was killed while a bash command ran: the command went on, and its call has no result. Say
+    /// what became of it, or the agent starts the same command again beside the first one.
+    fn tell_cut_off_command(&mut self) {
+        let file = self.dir.join(COMMAND_NOTE);
+        let Some(n) = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+            return;
+        };
+        let runs = |pid: &str, start: &str| {
+            let p = n[pid].as_i64().unwrap_or(0);
+            alive(p) && pid_start(p) == n[start].as_u64()
+        };
+        if runs("nib", "nib_start") {
+            return; // another process of this agent waits for it
+        }
+        let _ = fs::remove_file(&file);
+        let state = if runs("pid", "start") {
+            format!("It is STILL RUNNING (pid {}). Do not start it again: wait for it, or end it first", n["pid"])
+        } else {
+            "It has ended since, its exit code is not known. Look at what it has done before you start it again".into()
+        };
+        let cmd = n["command"].as_str().unwrap_or_default();
+        self.event("command_cut_off", json!({"pid": n["pid"], "running": runs("pid", "start"), "command": truncate(cmd, 300)}));
+        self.push_msg(json!({"role": "user", "content": format!(
+            "[nib] nib was ended while this command of yours ran:\n{}\n{state}. Its output: {}",
+            truncate(cmd, 1000), n["output"].as_str().unwrap_or_default()
+        )}));
+    }
+
     fn bash(&mut self, args: &Value) -> String {
         let Some(cmd) = args["command"].as_str() else {
             return "error: bash needs a string 'command'".into();
@@ -7550,6 +7651,13 @@ impl Agent {
             }
             let _ = io::stdout().flush();
         }
+        let note = self.dir.join(COMMAND_NOTE);
+        if !background {
+            let me = process::id() as i64;
+            let doc = json!({"command": cmd, "pid": pid, "start": pid_start(pid as i64), "output": out_path,
+                "nib": me, "nib_start": pid_start(me)});
+            write_atomic(&note, &doc.to_string());
+        }
         if background {
             thread::spawn(move || {
                 let _ = child_wait(&mut child);
@@ -7595,6 +7703,7 @@ impl Agent {
                 }
             }
         });
+        let _ = fs::remove_file(&note);
         if interactive {
             flush_preview_lines(
                 &[],
@@ -7664,10 +7773,68 @@ impl Agent {
         !self.ephemeral && (!self.single_shot || self.acp_sink.is_some())
     }
 
-    /// Audit RP-09: a run that stops abnormally (max_turns, max_cost_usd, max_minutes,
-    /// context_overflow, model_error) must not leave the agent with no wake armed. When no
-    /// future wake is set, arm one `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for
-    /// context_overflow). `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
+    /// A message arrived after events.jsonl had `asked_at` bytes, so the last request may not have it:
+    /// the limits count from there.
+    fn limit_starts_anew(&mut self, why: &str, asked_at: u64) -> bool {
+        if !has_event_since(&self.dir, "ping", asked_at) {
+            return false;
+        }
+        self.event("limit_starts_anew", json!({"reason": why}));
+        self.timing.active_prev_ms += self.start.elapsed().as_millis() as u64;
+        self.start = Instant::now();
+        true
+    }
+
+    /// `max_turns`, `max_cost_usd` or `max_minutes` is reached: the agent ends here until a message
+    /// starts it. It is not started again by itself, so a wake it has set in this run goes too.
+    /// `None`: a message arrived, the run goes on with it. The last look and the stop are one step
+    /// under `transcript.lock`, see `stop_unless_message`: a sender that finds the agent running is
+    /// told so and leaves.
+    fn end_at_limit(&mut self, why: &str, asked_at: u64) -> Option<i32> {
+        let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "limit");
+        {
+            let _lock = (!self.ephemeral).then(|| Flock::acquire(&self.dir.join("transcript.lock")).ok());
+            if self.limit_starts_anew(why, asked_at) {
+                return None;
+            }
+            if !self.ephemeral {
+                let readable = self.sync_transcript_locked();
+                self.save_meta("stopped", Some(why), readable);
+            }
+        }
+        self.event("stop", json!({"reason": why}));
+        eprintln!("nib: stopped at {why} {}; a message starts it again", self.meter());
+        self.print_turn_cost();
+        Some(2)
+    }
+
+    /// Nobody chose the 200 turns that `max_turns` has by default: there a run pauses and goes on by
+    /// itself, as after a failure. A value from a file or the command line is a limit.
+    fn is_own_limit(&self, why: &str) -> bool {
+        why != "max_turns" || self.cfg["_explicit_max_turns"] == true
+    }
+
+    /// How often this agent was armed again after a model error since the model last answered.
+    fn rearms_without_answer(&self) -> u32 {
+        use io::Seek;
+        let mut tail = Vec::new();
+        if let Ok(mut f) = fs::File::open(self.dir.join("events.jsonl")) {
+            let len = f.metadata().map_or(0, |m| m.len());
+            let _ = f.seek(io::SeekFrom::Start(len.saturating_sub(64 * 1024)));
+            let _ = f.read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let events = tail.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let since = events.take_while(|e| e["kind"] != "assistant");
+        since.filter(|e| e["kind"] == "auto_rearm" && e["why"] == "model_error").count() as u32
+    }
+
+    /// Audit RP-09: a run that stops abnormally (context_overflow, model_error, the built-in 200
+    /// turns) must not leave the agent with no wake armed. A limit somebody set is no failure, see
+    /// `end_at_limit`. When no future wake is set, arm one `auto_rearm_delay_s` from now
+    /// (`auto_rearm_overflow_s` for
+    /// context_overflow). Every further model error without an answer in between doubles the delay,
+    /// up to `AUTO_REARM_LONGEST_S`. `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
     fn auto_rearm_wake(&mut self, why: &str) {
         if !self.self_wake_enabled() || self.cfg["auto_rearm"].as_bool() == Some(false) {
             return;
@@ -7680,7 +7847,10 @@ impl Agent {
         let delay_s = if why == "context_overflow" {
             self.cfg["auto_rearm_overflow_s"].as_u64().unwrap_or(1800)
         } else {
-            self.cfg["auto_rearm_delay_s"].as_u64().unwrap_or(120)
+            let first = self.cfg["auto_rearm_delay_s"].as_u64().unwrap_or(120);
+            // A model that does not answer (limit used up, server down) is asked less and less often.
+            let tries = if why == "model_error" { self.rearms_without_answer().min(20) } else { 0 };
+            (first << tries).min(first.max(AUTO_REARM_LONGEST_S))
         };
         let wake_at_ms = now.saturating_add(delay_s.saturating_mul(1000));
         let reason = format!("auto-rearm after {why} stop");
@@ -8549,7 +8719,11 @@ impl Agent {
     /// The Sail /v1/responses body. Item order is system prompt, then the
     /// transcript, then tools, so the input of each turn is a prefix of the next.
     fn sail_req_body(&self, model: &str, tier: &str) -> Value {
-        let msgs = self.request_messages();
+        let mut msgs = self.request_messages();
+        let code = self.agent_code();
+        if let (Some(c), Some(front)) = (&code, msgs[0]["content"].as_str()) {
+            msgs[0]["content"] = json!(format!("[agent {c}]\n{front}"));
+        }
         let (send_reasoning, _) = reasoning_history_policy(&self.cfg);
         let mut input = sail_input_from_chat(&msgs, send_reasoning);
         sail_limit_images(
@@ -8562,7 +8736,7 @@ impl Agent {
             "background": true,
             "service_tier": tier,
             "max_output_tokens": self.cfg["max_output_tokens"],
-            "prompt_cache_key": self.sail_cache_key(),
+            "prompt_cache_key": code.map_or_else(|| self.sail_cache_key(), |c| format!("nib-{c}")),
         });
         // Sail LoRA adapters run on the base flex model with `metadata.lora`
         // set to the adapter name or uuid, e.g.
@@ -8579,6 +8753,33 @@ impl Agent {
             body["reasoning"] = json!({"effort": eff});
         }
         body
+    }
+
+    /// A code that is this agent's own for its whole life, for the first line and the `prompt_cache_key`.
+    /// Sail picks the server by the start of the prompt and by that key. Agents with the same folder and
+    /// name in many containers (benchmark trials) have both in common, so all of them landed on one
+    /// server. Measured on 2026-12-23: a different start and a different key together helped most.
+    /// It is drawn once and kept in `agent_code` beside the transcript, also through `--fresh`.
+    /// It is added to the request only: the frozen system message and the transcript do not hold it.
+    /// None when it is off or cannot be kept, and for an agent that was already talking without one:
+    /// a new start would make it read its whole memory again.
+    fn agent_code(&self) -> Option<String> {
+        if self.ephemeral || self.cfg["agent_code"].as_bool() == Some(false) {
+            return None;
+        }
+        let path = self.dir.join("agent_code");
+        let read = || {
+            let s = fs::read_to_string(&path).ok()?;
+            let s = s.trim();
+            (s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_string())
+        };
+        read().or_else(|| {
+            if self.msgs.iter().any(|m| m["role"].as_str() == Some("assistant")) {
+                return None;
+            }
+            write_atomic(&path, &sha256_hex(new_uuid_v4(&self.dir).as_bytes())[..12]);
+            read()
+        })
     }
 
     /// One routing key per chat so its turns land where its prefix is cached.
@@ -9622,6 +9823,8 @@ impl Agent {
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
         let mut start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
+        // Length of events.jsonl before the transcript was read for the last request.
+        let mut asked_at = events_len(&self.dir);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let wake_enabled = self.self_wake_enabled();
         let run_start_wake = if !wake_enabled {
@@ -9644,10 +9847,12 @@ impl Agent {
         let run_task = self.last_user_text();
         let mut cold_checked = false;
         let last_turn_ms = self.last_turn_ms();
+        self.tell_cut_off_command();
         loop {
             if self.handle_interrupt() {
                 return 130;
             }
+            let looked_at = events_len(&self.dir);
             // The file is read again before every step, so an edit or a ping takes effect now.
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
@@ -9678,7 +9883,7 @@ impl Agent {
                     }
                 }
             }
-            let over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
+            let mut over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
                 Some("step_turns")
             } else if max_turns > 0 && self.turn.saturating_sub(start_turn) >= max_turns {
                 Some("max_turns")
@@ -9689,6 +9894,17 @@ impl Agent {
             } else {
                 None
             };
+            // The limits count from the last message. One that arrived since the last request is a new
+            // start; without this it would wait for good, because nothing starts the agent again.
+            if let Some(why) = over.filter(|why| *why != "step_turns" && self.is_own_limit(why)) {
+                if let Some(code) = self.end_at_limit(why, asked_at) {
+                    return code;
+                }
+                over = None;
+                start_turn = self.turn;
+                run_budget_spend = 0.0;
+            }
+            asked_at = looked_at;
             if let Some(why) = over {
                 self.event("stop", json!({"reason": why}));
                 if why == "step_turns" {
@@ -9750,6 +9966,14 @@ impl Agent {
                         continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
+                    if reason == "max_minutes" {
+                        if let Some(code) = self.end_at_limit(reason, asked_at) {
+                            return code;
+                        }
+                        start_turn = self.turn;
+                        run_budget_spend = 0.0;
+                        continue;
+                    }
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
                     // An overflow stops the agent in both modes. Any other failure leaves an
                     // open session as `stopped`, so the next message can simply continue it.
@@ -10486,21 +10710,10 @@ impl Agent {
                     last_out.push_str(&note);
                 }
             }
-            let inflight = self
-                .msgs
-                .last()
-                .and_then(|m| m["tool_calls"].as_array())
-                .is_some_and(|tcs| {
-                    calls
-                        .iter()
-                        .all(|c| tcs.iter().any(|tc| tc["id"] == c["id"]))
-                });
-            if !inflight {
-                self.push_msg(am_saved);
-            }
-            for (id, out) in results {
-                self.push_msg(json!({"role": "tool", "tool_call_id": id, "content": out}));
-            }
+            let mut filed: Vec<Value> = results
+                .into_iter()
+                .map(|(id, out)| json!({"role": "tool", "tool_call_id": id, "content": out}))
+                .collect();
             let progressed = self.advise_progress_fingerprint() != progress_before;
             self.advise_after_tools(progressed);
             if !pending_images.is_empty() {
@@ -10510,8 +10723,9 @@ impl Agent {
                 for (mime, b64) in pending_images {
                     parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}));
                 }
-                self.push_msg(json!({"role": "user", "content": parts}));
+                filed.push(json!({"role": "user", "content": parts}));
             }
+            self.file_tool_results(am_saved, filed);
             if self.handle_interrupt() {
                 return 130;
             }
@@ -11416,16 +11630,90 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
     s
 }
 
-/// Write `.nib/AGENTS.md` inside `state_dir` on first use. A file that exists is never touched.
+/// What of `.nib` stays out of git: everything with conversations, settings and keys in it.
+const NIB_GITIGNORE: &str = "# nib runtime state is not versioned; the generated AGENTS.md is.
+agents/
+agents.jsonl
+agents_md_noticed
+config.json
+prompt.md
+ops/
+*.log
+*.lock
+*.tmp*
+";
+
+/// Write `.nib/.gitignore` on first use. A file that exists is never touched, and neither is a state
+/// folder with another name.
+fn write_gitignore_in(state_dir: &Path) {
+    let p = state_dir.join(".gitignore");
+    if state_dir.file_name().is_some_and(|n| n == ".nib") && !p.exists() {
+        let _ = fs::write(p, NIB_GITIGNORE);
+    }
+}
+
+/// sha256 of every earlier text of docs/default-agents.md (trimmed), oldest first. When the manual
+/// changes, `stock_manual_history_is_complete` fails until its former hash is added here.
+const OLD_NIB_AGENTS_MD: &[&str] = &[
+    "b9544de09a66a9f42d18178bc0e05e492e7fe70946ba73d3db63afe61ae74f91", // v0.2.9
+    "eec5bba4e59b4f1ccc3340f707304bcd850d4e00fec3dd4478f04f099a2d02eb",
+    "90de30cab19835b3cdf0d42a81e80caf0d284fd513f9c8a86dad06959f2366e7",
+    "85dc574427a9a72e0be9a061f7d2d518ca748c4dd4167d248ffd2117965202be",
+    "8883ed53d67b64c54e90398b6a44a740b0946902bc474bff030e09535d92c91a", // v0.2.10 to v0.2.15
+    "dbad18f997c0ac1aae3a4522218369ae6e4f1a55322d917fb1c0bb65bd23eb50",
+    "0f75c6cc9ca4feeafa1888d2240af5c3a3975b7c6ef552fd310a79eaf39c3042",
+    "fc15ab5e39110f466dfcdd09fc126ebcf06e5c72a112ea5a3fcf79157c52377a", // v0.3.0
+    "baf6040ff766738f8e51c68d22d135a27eb15fb98c1bfa489778047a4e4ca363", // v0.3.1 to v0.3.2
+    "7478e5ff1fe942d9de4847190d2d97e98346bdcfb6091f6ba84c731ebebbbc67", // v0.3.3 to v0.3.8
+    "85ac36aae16cc1face48cf5799eed6463c867bcaf474482d1ab2b020d1c18162", // v0.3.9 to v0.3.19
+    "aedeb10a32163df83c8a6eb525b4fc8a980812cff4f91ce1e4bc35e2cf1bae4c",
+    "75aab127dedc17f3b178fffd4c430c3db42c98e28829d962b8447bd35d43c620", // v0.3.20
+    "e5cc2a8803e1608ee24b7dff31c0425f3a08c8eb99df1bad2351b9179e2562f2", // v0.3.21 to v0.3.22
+    "291b4616917dca4f13e919fe34af70721545c77fb65eb8a35a169013709b2625",
+];
+
+/// Write `.nib/AGENTS.md` inside `state_dir` on first use, and renew it when it is still the untouched
+/// text of an earlier nib: otherwise the agent gets old and new rules together. An edited file is
+/// never touched; when it still holds nib's old intro, that is said once per new manual.
 fn write_nib_agents_md_in(state_dir: &Path) {
+    write_gitignore_in(state_dir);
     let p = state_dir.join("AGENTS.md");
-    if p.exists() {
-        return; // never clobber a project's edits
+    if !p.exists() {
+        let _ = fs::create_dir_all(state_dir);
+        let _ = fs::write(p, NIB_AGENTS_MD);
+        return;
     }
-    if let Some(d) = p.parent() {
-        let _ = fs::create_dir_all(d);
+    renew_nib_agents_md(&p, &state_dir.join("agents_md_noticed"));
+}
+
+fn renew_nib_agents_md(p: &Path, noticed: &Path) {
+    // A link leads to a file that someone keeps elsewhere: not nib's to replace.
+    if fs::symlink_metadata(p).map_or(true, |m| m.is_symlink()) {
+        return;
     }
-    let _ = fs::write(p, NIB_AGENTS_MD);
+    let Ok(text) = fs::read_to_string(p) else {
+        return;
+    };
+    if text.trim() == NIB_AGENTS_MD.trim() {
+        return;
+    }
+    let hash = |t: &str| sha256_hex(t.replace("\r\n", "\n").trim().as_bytes());
+    if OLD_NIB_AGENTS_MD.contains(&hash(&text).as_str()) {
+        if write_atomic(p, NIB_AGENTS_MD) {
+            eprintln!("nib: {} was the unedited manual of an earlier version; renewed", p.display());
+        }
+        return;
+    }
+    let now = hash(NIB_AGENTS_MD);
+    if text.contains("You are running in `nib`, a harness with")
+        && fs::read_to_string(noticed).ok().as_deref() != Some(now.as_str())
+    {
+        write_atomic(noticed, &now);
+        eprintln!(
+            "nib: {} is an edited copy of nib's manual and stays as it is; the current text is docs/default-agents.md in the nib repository",
+            p.display()
+        );
+    }
 }
 
 #[allow(dead_code)]
@@ -13204,6 +13492,11 @@ fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
     }
     apply_agent_env(root, state_dir, name, |k, v| env::set_var(k, v));
     write_nib_agents_md_in(state_dir);
+    // With the state elsewhere, a manual that an earlier nib left in the project is read too.
+    let project = root.join(".nib/AGENTS.md");
+    if project.is_file() && state_dir != root.join(".nib") {
+        renew_nib_agents_md(&project, &state_dir.join("agents_md_noticed"));
+    }
     let _ = env::set_current_dir(root);
 }
 
@@ -13278,12 +13571,7 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    if let Some(prev) = read_wake_state(dir) {
-        if let Some(pid) = prev.timer_pid {
-            kill_pid(pid);
-        }
-    }
-    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, "system_prompt.json"] {
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, COMMAND_NOTE, "system_prompt.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -13966,6 +14254,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
+    keep_limits(&mut cfg, &parsed.over, &dir, false);
     let chosen = if cfg["model"].as_str().unwrap_or("").is_empty() {
         None
     } else {
@@ -14827,6 +15116,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
+    keep_limits(&mut cfg, &parsed.over, &dir, is_self_wake);
     let model = cfg["model"].as_str().unwrap_or("").to_string();
     if let Some(sent) = sent_model.filter(|m| choice.is_none() && name != "main" && !m.is_empty() && *m != model) {
         eprintln!("nib: {name} stays on its own model {model}, not the sender's {sent}; `-m` changes it");
@@ -14875,7 +15165,10 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         "start",
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
-    a.push_msg(json!({"role": "user", "content": task_text}));
+    // The same wake as before, and the model has not answered since: once in the transcript is enough.
+    if !(is_self_wake && a.msgs.last().is_some_and(|m| m["role"] == "user" && m["content"] == task_text)) {
+        a.push_msg(json!({"role": "user", "content": task_text}));
+    }
     a.start_when_answered = chosen;
     // An interrupt (Ctrl-C, `kill -INT`) stops the agent and it rests. Without this it counted as
     // crashed, and the reaper resumed it a minute later. Not before here: starting does not look at it.
@@ -15920,6 +16213,83 @@ mod tests {
     }
 
     #[test]
+    fn sail_agent_code_is_own_and_never_changes() {
+        let front = |a: &Agent| {
+            let b = a.sail_req_body(SAIL_DEFAULT_MODEL, "flex");
+            let text = b["input"][0]["content"][0]["text"].as_str().unwrap().to_string();
+            (text, b["prompt_cache_key"].as_str().unwrap().to_string())
+        };
+        let (tmp, dir, mut a) = sail_test_agent("code", "http://127.0.0.1:9", "hi");
+        let (text, key) = front(&a);
+        let code = fs::read_to_string(dir.join("agent_code")).unwrap();
+        assert!(text.starts_with(&format!("[agent {code}]\nYou are an agent running in nib")), "{text}");
+        assert_eq!(key, format!("nib-{code}"));
+
+        // Two agents of the same name in the same folder on two boxes (every benchmark trial): own codes.
+        let (_t2, _d2, mut b) = sail_test_agent("code2", "http://127.0.0.1:9", "hi");
+        b.root = a.root.clone();
+        assert_eq!(a.name, b.name);
+        let (text_b, key_b) = front(&b);
+        assert_ne!(text_b.lines().next(), text.lines().next());
+        assert_ne!(key_b, key);
+
+        // The next turn, the frozen system message, a rule change and the cut before a late wake keep it.
+        a.sync_system_prompt();
+        assert_eq!(front(&a), (text.clone(), key.clone()));
+        let frozen = fs::read_to_string(dir.join("system_prompt.json")).unwrap();
+        assert!(!frozen.contains(&code), "the frozen text must not hold the code");
+        let n = a.msgs.len();
+        a.sync_system_prompt();
+        assert_eq!(a.msgs.len(), n, "the code is not a prompt change");
+        a.push_msg(json!({"role": "assistant", "content": "x".repeat(4000)}));
+        a.push_msg(json!({"role": "user", "content": "go on"}));
+        a.handoff_transcript(400, Some((now_ms() as u64, "1h".into())));
+        assert_eq!(front(&a), (text.clone(), key.clone()));
+
+        // --fresh keeps it, also in a new process.
+        clear_agent_state(&dir).unwrap();
+        let cfg = a.cfg.clone();
+        drop(a);
+        let mut a = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "again"})]);
+        assert_eq!(front(&a).1, key);
+        assert_eq!(front(&a).0.lines().next(), text.lines().next());
+
+        // Off: the request is the one of before.
+        a.cfg["agent_code"] = json!(false);
+        let (off, off_key) = front(&a);
+        assert!(off.starts_with("You are an agent running in nib"));
+        assert_eq!(off_key, a.sail_cache_key());
+        drop(tmp);
+    }
+
+    #[test]
+    fn sail_agent_code_never_starts_in_the_middle_of_a_chat() {
+        // An agent that already talked without a code (made by an older nib) keeps its start and key.
+        let (_tmp, dir, mut a) = sail_test_agent("code-old", "http://127.0.0.1:9", "hi");
+        a.push_msg(json!({"role": "assistant", "content": "hello"}));
+        assert_eq!(a.agent_code(), None);
+        assert!(!dir.join("agent_code").exists());
+
+        // A code that cannot be kept is not used: it would be another one at every request.
+        let (_tmp, dir, a) = sail_test_agent("code-ro", "http://127.0.0.1:9", "hi");
+        fs::create_dir(dir.join("agent_code")).unwrap(); // a folder in the way
+        assert_eq!(a.agent_code(), None);
+        assert_eq!(a.sail_req_body(SAIL_DEFAULT_MODEL, "flex")["prompt_cache_key"], json!(a.sail_cache_key()));
+    }
+
+    #[test]
+    fn agent_code_switch() {
+        let tmp = TempDir::new("code-switch");
+        let load = |v: Option<&str>| {
+            let v = v.map(String::from);
+            load_config_env(&tmp.0, None, &[], &move |k| if k == "NIB_AGENT_CODE" { v.clone() } else { None })
+        };
+        assert_eq!(load(None)["agent_code"], true);
+        assert_eq!(load(Some("0"))["agent_code"], false);
+        assert_eq!(load(Some("on"))["agent_code"], true);
+    }
+
+    #[test]
     fn sail_request_sets_lora_metadata_and_1017_model() {
         let (_tmp, _dir, mut agent) = sail_test_agent("lora", "http://127.0.0.1:9", "hi");
         agent.cfg["model"] = json!("sail/nib-ds1017-i001@deepseek-ai/DeepSeek-V4.1-Flash-1017");
@@ -16223,6 +16593,57 @@ mod tests {
         fs::write(&p, "# my rules\n").unwrap();
         write_nib_agents_md(&tmp.0);
         assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
+    }
+
+    #[test]
+    fn stock_manual_history_is_complete() {
+        const CURRENT: &str = "3e966e68901655f1ca5eae7e33bb6ada5b8cf0174f925f972479b394c857df23";
+        let now = sha256_hex(NIB_AGENTS_MD.replace("\r\n", "\n").trim().as_bytes());
+        assert_eq!(
+            now, CURRENT,
+            "docs/default-agents.md changed: add the old CURRENT to the end of OLD_NIB_AGENTS_MD and put the new hash here"
+        );
+        assert!(!OLD_NIB_AGENTS_MD.contains(&CURRENT));
+    }
+
+    #[test]
+    fn an_unedited_old_manual_is_renewed_and_an_edited_one_is_kept() {
+        let old = include_str!("../tests/fixtures/default-agents-v0.3.15.md");
+        let tmp = TempDir::new("renew-manual");
+        let p = tmp.0.join("AGENTS.md");
+        let notice = tmp.0.join("agents_md_noticed");
+        for text in [old.to_string(), old.replace("\r\n", "\n").replace('\n', "\r\n")] {
+            fs::write(&p, text).unwrap();
+            write_nib_agents_md_in(&tmp.0);
+            assert_eq!(fs::read_to_string(&p).unwrap(), NIB_AGENTS_MD);
+        }
+        assert!(!notice.exists());
+
+        #[cfg(unix)]
+        {
+            let kept = tmp.0.join("kept-elsewhere.md");
+            fs::write(&kept, old).unwrap();
+            fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(&kept, &p).unwrap();
+            write_nib_agents_md_in(&tmp.0);
+            assert!(fs::symlink_metadata(&p).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&kept).unwrap(), old);
+            fs::remove_file(&p).unwrap();
+        }
+
+        // One added rule: the file is the user's now. Said once, not again.
+        let edited = format!("{old}\n- my own rule\n");
+        fs::write(&p, &edited).unwrap();
+        write_nib_agents_md_in(&tmp.0);
+        assert_eq!(fs::read_to_string(&p).unwrap(), edited);
+        assert!(notice.is_file());
+
+        // Rules without nib's text: nothing to say.
+        fs::remove_file(&notice).unwrap();
+        fs::write(&p, "# my rules\n").unwrap();
+        write_nib_agents_md_in(&tmp.0);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
+        assert!(!notice.exists());
     }
 
     /// The built-in `.nib/AGENTS.md` ships in the public repo and is written into every
@@ -17181,14 +17602,14 @@ print(json.dumps(out))
 
     #[test]
     fn auto_rearm_arms_wake_when_none_armed() {
-        // Audit RP-09: an abnormal stop (max_turns / budget / model_error) must leave a wake armed.
+        // Audit RP-09: an abnormal stop (model_error) must leave a wake armed.
         let tmp = TempDir::new("auto-rearm");
         let mut a = auto_rearm_agent(&tmp, defaults());
         let before = now_ms() as u64;
-        a.auto_rearm_wake("max_turns");
+        a.auto_rearm_wake("model_error");
         let w = read_wake_state(&a.dir).expect("wake.json armed");
         assert!((before + 119_000..=before + 125_000).contains(&w.wake_at_ms), "{}", w.wake_at_ms);
-        assert_eq!(w.reason.as_deref(), Some("auto-rearm after max_turns stop"));
+        assert_eq!(w.reason.as_deref(), Some("auto-rearm after model_error stop"));
         let ev = fs::read_to_string(a.dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("\"kind\":\"auto_rearm\""), "{ev}");
         let meta = read_meta(&a.dir);
@@ -17213,7 +17634,7 @@ print(json.dumps(out))
         let mut cfg = defaults();
         cfg["auto_rearm"] = json!(false);
         let mut a = auto_rearm_agent(&tmp, cfg);
-        a.auto_rearm_wake("max_turns");
+        a.auto_rearm_wake("model_error");
         assert!(read_wake_state(&a.dir).is_none());
 
         let tmp2 = TempDir::new("auto-rearm-overflow");
@@ -17312,6 +17733,21 @@ print(json.dumps(out))
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!log.exists(), "helper must not run when disabled");
         assert!(!dir.join("heartbeat").exists(), "heartbeat file must not be written when disabled");
+    }
+
+    #[test]
+    fn max_turns_is_a_limit_only_when_somebody_set_it() {
+        let tmp = TempDir::new("own-max-turns");
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        let load = |over: &[(String, String)]| {
+            load_config_env(&tmp.0, None, over, &|_| None)["_explicit_max_turns"] == true
+        };
+        assert!(!load(&[]));
+        assert!(load(&[("max_turns".into(), "200".into())]));
+        fs::write(tmp.0.join(".nib/config.json"), defaults().to_string()).unwrap();
+        assert!(!load(&[]), "a file with every default in it, from nib init");
+        fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 200}"#).unwrap();
+        assert!(load(&[]));
     }
 
     #[test]
@@ -22054,7 +22490,7 @@ for line in sys.stdin:
         let dir = agents_dir(root).join("timertest");
         fs::create_dir_all(dir.join("out")).unwrap();
 
-        // 1. Cancel-on-external-ping kills an active timer_pid and clears wake.json/meta.json/agents.jsonl
+        // 1. Cancel-on-external-ping leaves the program behind an old timer_pid alone and clears wake.json/meta.json/agents.jsonl
         let mut sleeper = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -22102,12 +22538,9 @@ for line in sys.stdin:
             ),
             0
         );
-        // Reap the killed sleeper and verify it terminated promptly
+        assert!(sleeper.try_wait().unwrap().is_none(), "a program that has an old timer number was ended");
+        let _ = sleeper.kill();
         let _ = sleeper.wait();
-        assert!(!alive(sleep_pid as i64));
-        assert!(!dir.join(WAKE_FILE).exists());
-        assert!(read_meta(&dir)["next_wake_at"].is_null());
-        assert!(registry_entry(&reg, "timertest").unwrap()["next_wake_at"].is_null());
 
         // 2. Real fast timer fire via run_wake_wait: sleeps ~150ms, clears wake.json, invokes NIB_WAKE_BIN
         let log_file = root.join("fired.log");
