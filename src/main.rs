@@ -1550,14 +1550,30 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-fn write_atomic(path: &Path, data: &str) {
+/// Replace a file in one step. False when it could not be written; the old file is then untouched.
+fn write_atomic(path: &Path, data: &str) -> bool {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("tmp{}", process::id()));
-    if fs::write(&tmp, data).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    let ok = fs::write(&tmp, data).is_ok() && fs::rename(&tmp, path).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
     }
+    ok
+}
+
+/// Append to a file that is `len` bytes long. When the write fails halfway (a full disk), the
+/// part that got in is cut off again, so the file never ends in half a line.
+fn append_or_undo(path: &Path, len: u64, data: &[u8]) -> bool {
+    let Ok(mut f) = fs::OpenOptions::new().append(true).open(path) else {
+        return false;
+    };
+    let ok = f.write_all(data).is_ok();
+    if !ok {
+        let _ = f.set_len(len);
+    }
+    ok
 }
 
 /// An exclusive lock on a file, created if needed and released on drop.
@@ -1602,10 +1618,7 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
     };
     for _ in 0..200 {
         match f.try_lock_exclusive() {
-            Ok(()) => {
-                end_left_over_model(dir);
-                return RunLock::Held(Flock(f));
-            }
+            Ok(()) => return RunLock::Held(Flock(f)),
             Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
             Err(_) => return RunLock::Unusable, // a file system without locks
         }
@@ -1625,7 +1638,9 @@ impl ModelNote {
     fn write(dir: &Path, pid: u32) -> Self {
         let file = dir.join(MODEL_NOTE);
         if let Some(p) = proc_stat(pid as i64) {
-            write_atomic(&file, &json!({"pid": pid, "start": p.start, "session": p.session}).to_string());
+            let nib = process::id() as i64;
+            let note = json!({"pid": pid, "start": p.start, "session": p.session, "nib": nib, "nib_start": pid_start(nib)});
+            write_atomic(&file, &note.to_string());
         }
         Self(file)
     }
@@ -1657,16 +1672,25 @@ fn proc_stat(pid: i64) -> Option<ProcStat> {
 }
 
 /// A nib that was killed (by a sender's `timeout`, say) leaves its model program running. Nobody
-/// reads its answer any more, but it goes on working beside the next turn. The next holder of
-/// `run.lock` ends it: the whole process group, and only when every process in it can be the noted
-/// one (same session, not older; the first one, if alive, started at the noted moment).
+/// reads its answer any more, but it goes on working beside the next turn. The next start or the
+/// reaper ends it: the whole process group, only when the nib that started it is gone, and only when
+/// every process in it can be the noted one (same session, not older; the first one, if alive,
+/// started at the noted moment).
 fn end_left_over_model(dir: &Path) {
     let file = dir.join(MODEL_NOTE);
-    let Some(note) = fs::read_to_string(&file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    else {
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let Ok(note) = serde_json::from_str::<Value>(&text) else {
         return;
+    };
+    let nib = note["nib"].as_i64().unwrap_or(0);
+    if alive(nib) && pid_start(nib) == note["nib_start"].as_u64() {
+        return; // its turn is still running
+    }
+    // Another start may have done this already and noted its own program.
+    let forget = || {
+        if fs::read_to_string(&file).is_ok_and(|t| t == text) {
+            let _ = fs::remove_file(&file);
+        }
     };
     let group = note["pid"].as_i64().unwrap_or(0);
     let (session, start) = (note["session"].as_i64(), note["start"].as_u64().unwrap_or(u64::MAX));
@@ -1680,8 +1704,7 @@ fn end_left_over_model(dir: &Path) {
                 continue;
             };
             if Some(p.session) != session || p.start < start || (pid == group && p.start != start) {
-                let _ = fs::remove_file(&file);
-                return; // the number belongs to other processes by now
+                return forget(); // the number belongs to other processes by now
             }
             found = true;
         }
@@ -1695,13 +1718,22 @@ fn end_left_over_model(dir: &Path) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = fs::remove_file(&file);
+    forget();
 }
 
 impl Drop for Flock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+/// A state file as text. A bad byte becomes U+FFFD, so one of them does not make the whole file
+/// look empty; any other read error stays an error. What is written back must come from here.
+fn read_state_text(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|raw| match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 const TRANSCRIPT: &str = "transcript.jsonl";
@@ -1724,7 +1756,7 @@ fn normalize_goal_status(raw: &str) -> Result<&'static str, String> {
 }
 
 fn read_goal_text(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join(GOAL_FILE))
+    read_state_text(&dir.join(GOAL_FILE))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2487,9 +2519,28 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
+const DAMAGED_WAKE: &str = "damaged";
+
 fn read_wake_state(dir: &Path) -> Option<WakeState> {
-    let raw = fs::read_to_string(dir.join(WAKE_FILE)).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let raw = match read_state_text(&dir.join(WAKE_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        raw => raw.unwrap_or_default(),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        // Damaged, but there is a wake: an agent that is never woken is worse than one woken early.
+        // The meter has a copy of the time and the reason; without it the wake is due now.
+        let meta = read_meta(dir);
+        let at_ms = meta["next_wake_at_ms"].as_u64().unwrap_or(1);
+        return Some(WakeState {
+            wake_at: format_iso_utc(at_ms, true),
+            wake_at_ms: at_ms,
+            reason: meta["next_wake_reason"].as_str().map(String::from),
+            set_at_ms: 0,
+            token: DAMAGED_WAKE.into(),
+            timer_pid: None,
+        });
+    };
     let wake_at = v["wake_at"].as_str()?.trim().to_string();
     let wake_at_ms = v["wake_at_ms"].as_u64()?;
     if wake_at.is_empty() || wake_at_ms == 0 {
@@ -2549,24 +2600,6 @@ fn wake_rpc_payload(name: &str, wake: Option<&WakeState>) -> Value {
         "nextWakeAtMs": wake.map(|w| w.wake_at_ms),
         "nextWakeReason": wake.and_then(|w| w.reason.as_deref()),
     })
-}
-
-fn resolve_wake_timer_exe() -> Option<PathBuf> {
-    // A launcher that is gone would lose the wake; a bare name is looked up in PATH.
-    let set = env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(p) = set.filter(|p| !p.is_absolute() || p.is_file()) {
-        return Some(p);
-    }
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        env::current_exe()
-            .ok()
-            .or_else(|| Some(PathBuf::from("nib")))
-    }
 }
 
 fn spawn_wake_timer(
@@ -2869,11 +2902,90 @@ fn parse_transcript(s: &str) -> Result<Vec<Value>, String> {
     Ok(msgs)
 }
 
+/// The messages of a damaged transcript that can still be read, each with its line as it stands,
+/// and how many lines could not be read. A line with a bad byte is kept when it is still a message
+/// (the byte becomes U+FFFD).
+fn readable_messages(raw: &[u8]) -> (Vec<(String, Value)>, usize) {
+    let mut msgs = Vec::new();
+    let mut lost = 0;
+    for line in raw.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        if text.is_empty() {
+            continue;
+        }
+        match parse_transcript(text) {
+            Ok(m) => msgs.extend(m.into_iter().map(|m| (text.to_string(), m))),
+            Err(_) => lost += 1,
+        }
+    }
+    (msgs, lost)
+}
+
+/// Go on after `transcript.jsonl` turned out to be damaged (a bad byte, a line cut off by a full
+/// disk, a bad edit) or unreadable. The caller holds the transcript lock. The damaged file is moved
+/// to `transcript.corrupt-<ms>.jsonl`; the new one gets the messages that can still be read, or
+/// those of the last good copy when it has more. Says so in events.jsonl and on stderr. When there
+/// is nothing to go on from, or the new file cannot be written, the old file stays and this fails:
+/// a damaged transcript is never taken for an empty one.
+fn repair_transcript(dir: &Path, why: &str) -> Result<(String, Vec<Value>), String> {
+    let tpath = dir.join(TRANSCRIPT);
+    let (mut msgs, lost) = fs::read(&tpath).map_or((Vec::new(), 0), |raw| readable_messages(&raw));
+    let good = fs::read(dir.join(LAST_GOOD_TRANSCRIPT))
+        .map_or(Vec::new(), |raw| readable_messages(&raw).0);
+    let mut from = "readable lines";
+    if good.len() > msgs.len() {
+        from = LAST_GOOD_TRANSCRIPT;
+        // What was sent since the last reply is not in the older copy: it is still to be answered.
+        let last_reply = msgs.iter().rposition(|(_, m)| m["role"] == "assistant");
+        let waiting: Vec<(String, Value)> = msgs[last_reply.map_or(0, |i| i + 1)..]
+            .iter()
+            .filter(|(_, m)| m["role"] == "user" && !good.iter().any(|(_, g)| g == m))
+            .cloned()
+            .collect();
+        msgs = good;
+        msgs.extend(waiting);
+    }
+    if msgs.is_empty() {
+        return Err(why.to_string());
+    }
+    let (lines, msgs): (Vec<String>, Vec<Value>) = msgs.into_iter().unzip();
+    let text = lines.join("\n") + "\n";
+    let kept = format!("transcript.corrupt-{}.jsonl", now_ms());
+    fs::rename(&tpath, dir.join(&kept)).map_err(|e| format!("{why}; cannot keep it: {e}"))?;
+    write_atomic(&tpath, &text);
+    if !fs::read_to_string(&tpath).is_ok_and(|now| now == text) {
+        let _ = fs::rename(dir.join(&kept), &tpath);
+        return Err(format!("{why}; no room to repair it"));
+    }
+    eprintln!(
+        "nib: {} was damaged ({why}). Going on with {} messages from the {from}, {lost} unreadable lines left out; the damaged file is {kept}",
+        tpath.display(),
+        msgs.len()
+    );
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "transcript_autorecovered", "error": why, "corrupt": kept, "from": from, "msgs": msgs.len(), "lost_lines": lost}));
+    }
+    Ok((text, msgs))
+}
+
 /// Read the transcript file under a lock held by the caller. `Ok(None)` means it
 /// still matches `expected`. A file that does not parse is read once more after
 /// 50 ms, because an editor may be mid-write.
 fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Value>)>, String> {
-    let s = fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file is an empty transcript. A bad byte or a read error must not look like one:
+    // the agent would start without its memory and write over the file.
+    let read = || match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| e.to_string()),
+    };
+    let s = match read() {
+        Ok(s) => s,
+        Err(_) => {
+            thread::sleep(Duration::from_millis(50));
+            read()?
+        }
+    };
     if s == expected {
         return Ok(None);
     }
@@ -2881,7 +2993,7 @@ fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Va
         Ok(msgs) => Ok(Some((s, msgs))),
         Err(why) => {
             thread::sleep(Duration::from_millis(50));
-            let s = fs::read_to_string(path).unwrap_or_default();
+            let s = read()?;
             if s == expected {
                 return Ok(None);
             }
@@ -2990,6 +3102,10 @@ fn agent_state_dir(root: &Path, launch_cwd: &Path, name: &str) -> PathBuf {
         return here;
     };
     let has_agents = |state: &Path| state.join("agents.jsonl").is_file();
+    // An agent this version created in the project itself; a stray copy of an older one has no record.
+    if agents_dir_in(&here).join(name).join(START_FILE).is_file() {
+        return here;
+    }
     let known = agents_dir_in(&home).join(name).is_dir();
     if !known && (has_agents(&here) || !has_agents(&home)) {
         return here;
@@ -3013,6 +3129,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// created; `set` holds later `-m` / `/model` changes. Every start uses this, never the sender's
 /// environment. It is not in the registry, because an older nib drops keys it does not know there.
 const START_FILE: &str = "start.json";
+/// A wake that met a shell which cannot start its agent comes again after this time.
+const START_REFUSED_WAKE_MS: u64 = 45 * 60 * 1000;
 const START_ENV: [&str; 9] = [
     "NIB_ROOT",
     "NIB_WAKE_BIN",
@@ -3026,78 +3144,150 @@ const START_ENV: [&str; 9] = [
 ];
 const START_SET: [&str; 5] = ["model", "model_cmd", "api_base", "api_format", "api_key_env"];
 
-/// The start record of `name`, and whether it may be saved. Without a file yet it is worked out: a
-/// new agent takes the sender's setup. An agent of an older nib takes the setup, its own project's or
-/// the sender's, that gives the model it last ran on; when neither does, it stays on that model for
-/// this run and nothing is saved, so that a start through its own launcher can still be recorded.
-/// `choice`: this command line names a model, so the sender does know how to run it.
+/// How sure the start of an agent is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// Read from its `start.json`.
+    Recorded,
+    /// New agent, or worked out for an agent of an older nib: to be recorded.
+    Found,
+    /// Not known, but the name of its last model says where that runs: good for one run.
+    ByName,
+    /// Not known. Nothing may run: any guess would be another agent's setup or server.
+    Unknown,
+}
+
+/// The model `name` last ran on. None = it never ran; empty = it ran, and nobody knows on what.
+fn last_model(dir: &Path) -> Option<String> {
+    if let Some(m) = nonempty_model(&read_meta(dir)["model"]) {
+        return Some(m);
+    }
+    let text = fs::read_to_string(dir.join(TRANSCRIPT)).ok()?;
+    if parse_transcript(&text).is_ok_and(|t| t.iter().all(|m| m["role"] != "assistant")) {
+        return None;
+    }
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+    let started = events.lines().rev().filter(|l| l.contains("\"start\"")).find_map(|l| {
+        let e = serde_json::from_str::<Value>(l).ok()?;
+        (e["kind"] == "start").then(|| nonempty_model(&e["model"]))?
+    });
+    Some(started.unwrap_or_default())
+}
+
+/// The config an agent gets with this start record, whatever the environment of this process says.
+fn start_config(start: &Value, state_dir: &Path) -> Value {
+    let get = |k: &str| {
+        if START_ENV.contains(&k) {
+            start["env"][k].as_str().map(String::from)
+        } else {
+            runtime_env_var(k)
+        }
+        .filter(|v| !v.is_empty())
+    };
+    let root = start_root(start, state_dir);
+    load_config_env_in(&root, state_dir, home_dir().as_deref(), &start_set(start), &get)
+}
+
+fn start_set(start: &Value) -> Vec<(String, String)> {
+    let set = start["set"].as_object();
+    set.map(|m| m.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()).unwrap_or_default()
+}
+
+/// The part of this process' environment that would start an agent here.
+fn sender_start(root: &Path, state_dir: &Path) -> Value {
+    let mut env = json!({});
+    for k in START_ENV {
+        if let Some(v) = runtime_env_var(k).filter(|v| !v.trim().is_empty()) {
+            env[k] = json!(v);
+        }
+    }
+    env["NIB_ROOT"] = json!(root);
+    json!({"state_dir": state_dir, "env": env, "set": {}})
+}
+
+/// The start record of `name`. Without a file it is worked out: a new agent takes the sender's setup.
+/// An agent of an older nib takes the setup, its own project's or the sender's, that gives the model
+/// it last ran on. `choice` is the model on this command line. The shell of another agent
+/// (`NIB_AGENT`) never gives its project or launcher away: they describe that agent.
 /// The unnamed agent `main` always follows the shell it is used from.
-fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: bool) -> (Value, bool) {
+fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) -> (Value, Known) {
     let dir = agents_dir_in(state_dir).join(name);
+    let model_of = |s: &Value| start_config(s, state_dir)["model"].as_str().unwrap_or("").to_string();
     let parent_root = || {
         let owns = state_dir.file_name().is_some_and(|n| n == ".nib");
         state_dir.parent().filter(|p| owns && p.is_dir()).unwrap_or(root).to_path_buf()
     };
-    if let Some(mut v) = fs::read_to_string(dir.join(START_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(|v| v["env"].is_object() && name != "main")
-    {
-        // A copied or moved state folder, or a project that is gone: not the recorded project.
-        let moved = !same_path(Path::new(v["state_dir"].as_str().unwrap_or("")), state_dir);
-        if moved || !Path::new(v["env"]["NIB_ROOT"].as_str().unwrap_or("")).is_dir() {
+    let last = last_model(&dir);
+    let not_known = |mut own: Value| {
+        let last = last.clone().unwrap_or_default();
+        let by_name = sail_route(&last).is_some() || parse_opencode_go_model(&last).is_some();
+        // Where that name leads without the config files here: they may name a server for others.
+        let bare = load_config_env_in(Path::new(""), Path::new(""), None, &[("model".into(), json!(last).to_string())], &|k| {
+            (!START_ENV.contains(&k)).then(|| runtime_env_var(k)).flatten().filter(|v| !v.is_empty())
+        });
+        for k in START_SET {
+            own["set"][k] = bare[k].clone();
+        }
+        (own, if by_name { Known::ByName } else { Known::Unknown })
+    };
+    let file = fs::read_to_string(dir.join(START_FILE)).ok();
+    let file = file.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    if let Some(mut v) = file.filter(|v| v["env"].is_object() && name != "main") {
+        let old_state = PathBuf::from(v["state_dir"].as_str().unwrap_or(""));
+        let project = start_root(&v, root);
+        let moved = !same_path(&old_state, state_dir);
+        // A state folder inside its project was copied or moved together with it.
+        if (moved && project.join(".nib") == old_state) || !project.is_dir() {
             v["env"]["NIB_ROOT"] = json!(parent_root());
         }
-        return (v, true);
+        // Another place can have another config file, and that another model.
+        if (moved || !project.is_dir()) && last.as_ref().is_some_and(|l| *l != model_of(&v)) {
+            return not_known(v);
+        }
+        v["state_dir"] = json!(state_dir);
+        return (v, if moved { Known::Found } else { Known::Recorded });
     }
-    let start = |env: BTreeMap<&str, String>, set: Value| json!({"state_dir": state_dir, "env": env, "set": set});
-    let mut sender: BTreeMap<&str, String> = START_ENV
-        .iter()
-        .filter_map(|k| Some((*k, runtime_env_var(k).filter(|v| !v.trim().is_empty())?)))
-        .collect();
-    sender.insert("NIB_ROOT", root.to_string_lossy().into_owned());
+    let mut sender = sender_start(root, state_dir);
     // An older nib kept project and launcher in the registry.
     let row = registry_entry(&state_dir.join("agents.jsonl"), name).unwrap_or(Value::Null);
     let here = row["state_dir"].as_str().is_some_and(|s| same_path(Path::new(s), state_dir));
     let kept = |key: &str| row[key].as_str().map(str::trim).filter(|s| here && !s.is_empty());
     let launcher = kept("launcher").filter(|p| Path::new(p).is_file());
     if let Some(l) = launcher {
-        sender.insert("NIB_WAKE_BIN", l.to_string());
+        sender["env"]["NIB_WAKE_BIN"] = json!(l);
     }
-    let last = read_meta(&dir)["model"].as_str().unwrap_or("").to_string();
-    if name == "main" || last.is_empty() {
-        return (start(sender, json!({})), name != "main");
+    if name == "main" || (last.is_none() && choice.is_none()) {
+        return (sender, if name == "main" { Known::Recorded } else { Known::Found });
     }
-    let own_root = kept("root")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(parent_root);
-    let mut own = BTreeMap::from([("NIB_ROOT", own_root.to_string_lossy().into_owned())]);
+    if last.is_none() {
+        return (sender, Known::Found); // new, with -m
+    }
+    let own_root = kept("root").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(parent_root);
+    let mut own = json!({"state_dir": state_dir, "env": {"NIB_ROOT": own_root}, "set": {}});
     if let Some(l) = launcher {
-        own.insert("NIB_WAKE_BIN", l.to_string());
+        own["env"]["NIB_WAKE_BIN"] = json!(l);
     }
-    let model_of = |env: &BTreeMap<&str, String>| {
-        let get = |k: &str| {
-            if START_ENV.contains(&k) {
-                env.get(k).cloned()
-            } else {
-                runtime_env_var(k).filter(|v| !v.is_empty())
-            }
-        };
-        let cfg = load_config_env_in(Path::new(&env["NIB_ROOT"]), state_dir, home_dir().as_deref(), &[], &get);
-        cfg["model"].as_str().unwrap_or("").to_string()
-    };
-    if model_of(&own) == last {
-        return (start(own, json!({})), true);
+    let wanted = choice.map(String::from).or(last.clone()).unwrap_or_default();
+    if !wanted.is_empty() && model_of(&own) == wanted {
+        return (own, Known::Found);
     }
-    if choice || model_of(&sender) == last {
-        // The model came with the sender's variables: they say nothing about the project.
-        if sender.contains_key("NIB_MODEL") {
-            sender.insert("NIB_ROOT", own["NIB_ROOT"].clone());
+    let other_agent = runtime_env_var("NIB_AGENT").is_some_and(|a| !a.trim().is_empty() && a != name);
+    // A model from the sender's variables says nothing about the project; one from the config of the
+    // sender's project comes with it.
+    let by_variable = sender["env"]["NIB_MODEL"].is_string();
+    if !wanted.is_empty() && model_of(&sender) == wanted && (by_variable || !other_agent) {
+        if by_variable {
+            sender["env"]["NIB_ROOT"] = own["env"]["NIB_ROOT"].clone();
         }
-        return (start(sender, json!({})), true);
+        if other_agent && launcher.is_none() {
+            sender["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
+        }
+        return (sender, Known::Found);
     }
-    (start(own, json!({"model": last, "model_cmd": null})), false)
+    if choice.is_some() {
+        return (own, Known::Found); // its own project; the model comes from the command line
+    }
+    not_known(own)
 }
 
 fn start_root(start: &Value, fallback: &Path) -> PathBuf {
@@ -3108,47 +3298,50 @@ fn start_launcher(start: &Value) -> Option<PathBuf> {
     start["env"]["NIB_WAKE_BIN"].as_str().map(PathBuf::from).filter(|p| p.is_file())
 }
 
-/// Replace the sender's setup by the agent's in this process, load the agent's config, and save
-/// the record when it is new or when `over` (this command line) changes the model.
-fn adopt_start(mut start: Value, keep: bool, state_dir: &Path, name: &str, over: &[(String, String)]) -> Value {
-    let sent = runtime_env_var("NIB_MODEL").unwrap_or_default();
+/// `NIB_API_KEY` belongs to the server the sender works with. True when the agent works with another.
+fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value) -> bool {
+    if runtime_env_var(DEFAULT_API_KEY_ENV).is_none_or(|k| k.is_empty()) {
+        return false;
+    }
+    let agent = start_config(start, state_dir);
+    agent["api_key_env"] == DEFAULT_API_KEY_ENV
+        && agent["api_base"] != start_config(&sender_start(root, state_dir), state_dir)["api_base"]
+}
+
+/// Replace the sender's setup by the agent's in this process and in what it starts.
+fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str) {
+    if name == "main" {
+        return;
+    }
+    if key_is_for_another_server(root, state_dir, start) {
+        eprintln!("nib: {name} works with another server than this shell; the {DEFAULT_API_KEY_ENV} here is not used for it");
+        env::remove_var(DEFAULT_API_KEY_ENV);
+    }
     for k in START_ENV {
         match start["env"][k].as_str() {
             Some(v) => env::set_var(k, v),
             None => env::remove_var(k),
         }
     }
-    let mut all: Vec<(String, String)> = start["set"]
-        .as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())
-        .unwrap_or_default();
-    all.extend(over.iter().cloned());
-    let cfg = load_config_in(&start_root(&start, state_dir), state_dir, &all);
-    let model = cfg["model"].as_str().unwrap_or("");
-    let changes: Vec<_> = over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())).collect();
-    if name != "main" && changes.is_empty() && !sent.is_empty() && start["env"]["NIB_MODEL"] != json!(sent) && model != sent {
-        eprintln!("nib: {name} stays on its own model {model}, not the sender's {sent}; `-m` changes it");
-    }
-    let file = agents_dir_in(state_dir).join(name).join(START_FILE);
-    if name != "main" && !model.is_empty() && (!changes.is_empty() || (keep && !file.is_file())) {
-        for (k, v) in changes {
-            start["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
-        }
-        write_atomic(&file, &start.to_string());
-    }
-    cfg
 }
 
-/// Why this shell cannot start `name`: its setup is unknown (`keep` is false, see `agent_start`) and
-/// nothing here says where its model runs. Calling the default endpoint would send the whole
-/// conversation to a server that has nothing to do with the agent.
-fn setup_unknown(name: &str, keep: bool, cfg: &Value) -> Option<String> {
-    let key = cfg["api_key_env"].as_str().unwrap_or(DEFAULT_API_KEY_ENV);
-    let routed = cfg["api_base"] != DEFAULT_API_BASE || runtime_env_var(key).is_some_and(|k| !k.is_empty());
-    (name != "main" && !keep && !routed).then(|| {
-        let model = cfg["model"].as_str().unwrap_or("");
-        format!("agent {name} last ran on {model}, and this shell does not know how to run that; start it once with its own launcher, or choose a model with -m")
-    })
+/// Save the start record when it is new, or when `over` (this command line) changes the model.
+fn save_start(mut start: Value, known: Known, state_dir: &Path, name: &str, over: &[(String, String)]) {
+    let changes: Vec<_> = over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())).collect();
+    if name == "main" || (changes.is_empty() && known != Known::Found) {
+        return;
+    }
+    for (k, v) in changes {
+        start["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
+    }
+    write_atomic(&agents_dir_in(state_dir).join(name).join(START_FILE), &start.to_string());
+}
+
+/// Why this shell cannot start `name`. Calling a guessed server would send it the whole conversation.
+fn setup_unknown(name: &str, state_dir: &Path) -> String {
+    let last = last_model(&agents_dir_in(state_dir).join(name)).filter(|m| !m.is_empty());
+    let last = last.unwrap_or_else(|| "a model that is not on record".into());
+    format!("agent {name} last ran on {last}, and this shell does not know how to run that; start it once with its own launcher, or choose a model with -m")
 }
 
 /// `/model` in a session changes the agent's own model, like `-m`.
@@ -3167,22 +3360,32 @@ fn keep_model_choice(agent: &Agent) {
 }
 
 /// The program that starts agent `name`, with the agent's own project, launcher and model setup
-/// instead of those of the process that arms or fires its wake.
+/// instead of those of the process that arms or fires its wake. Without a launcher of its own it is
+/// this nib: the launcher of another agent may refuse the name, or start it as that agent.
 fn own_command(root: &Path, state_dir: &Path, name: &str) -> Option<(Command, PathBuf)> {
-    let (start, _) = agent_start(root, state_dir, name, false);
-    let root = start_root(&start, root);
-    let mut cmd = Command::new(start_launcher(&start).or_else(resolve_wake_timer_exe)?);
+    let (start, _) = agent_start(root, state_dir, name, None);
+    let own_root = start_root(&start, root);
+    let this_nib = || {
+        #[cfg(test)]
+        return env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(not(test))]
+        Some(env::current_exe().unwrap_or_else(|_| PathBuf::from("nib")))
+    };
+    let mut cmd = Command::new(start_launcher(&start).or_else(this_nib)?);
     for k in START_ENV {
         match start["env"][k].as_str() {
             Some(v) => cmd.env(k, v),
             None => cmd.env_remove(k),
         };
     }
-    cmd.current_dir(&root)
+    if name != "main" && key_is_for_another_server(root, state_dir, &start) {
+        cmd.env_remove(DEFAULT_API_KEY_ENV);
+    }
+    cmd.current_dir(&own_root)
         .env("NIB_STATE_DIR", state_dir)
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    Some((cmd, root))
+    Some((cmd, own_root))
 }
 
 fn env_model_cmd(raw: Option<String>) -> Value {
@@ -7943,26 +8146,16 @@ impl Agent {
                 self.event("transcript_edit_rejected", json!({"error": why}));
                 let own = transcript_to_jsonl(&self.msgs);
                 write_atomic(&self.dir.join("transcript.nib.jsonl"), &own);
-                // Auto-recover instead of staying dead: keep the broken file as
-                // transcript.corrupt-<ms>.jsonl and restore the last-known-good
-                // snapshot. A bad hand-edit (or a torn write) no longer leaves
-                // the agent stopped until a human repairs the transcript.
-                let corrupt_name = format!("transcript.corrupt-{}.jsonl", now_ms());
-                let _ = fs::copy(&tpath, self.dir.join(&corrupt_name));
-                let lg_raw = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)).unwrap_or_default();
-                match parse_transcript(&lg_raw) {
-                    Ok(disk) if !disk.is_empty() => {
-                        write_atomic(&tpath, &lg_raw);
+                // Auto-recover instead of staying dead: a bad hand-edit (or a torn write) no longer
+                // leaves the agent stopped until a human repairs the transcript.
+                match repair_transcript(&self.dir, &why) {
+                    Ok((raw, disk)) => {
                         self.msgs.splice(..base, disk);
-                        self.disk = lg_raw;
-                        self.last_good_len = Some(self.disk.len());
-                        self.event(
-                            "transcript_autorecovered",
-                            json!({"error": why, "corrupt": corrupt_name, "msgs": self.msgs.len()}),
-                        );
+                        self.disk = raw;
+                        self.last_good_len = None;
                         true
                     }
-                    _ => false,
+                    Err(_) => false,
                 }
             }
         };
@@ -7971,20 +8164,18 @@ impl Agent {
             let can_append = !self.disk.is_empty()
                 && self.disk.ends_with('\n')
                 && fs::metadata(&tpath).is_ok_and(|m| m.len() == self.disk.len() as u64);
-            if can_append
-                && fs::OpenOptions::new()
-                    .append(true)
-                    .open(&tpath)
-                    .and_then(|mut f| f.write_all(delta.as_bytes()))
-                    .is_ok()
-            {
+            if can_append && append_or_undo(&tpath, self.disk.len() as u64, delta.as_bytes()) {
                 self.disk.push_str(&delta);
+                self.pending.clear();
             } else {
-                self.disk = transcript_to_jsonl(&self.msgs);
-                write_atomic(&tpath, &self.disk);
-                self.last_good_len = None;
+                let all = transcript_to_jsonl(&self.msgs);
+                if write_atomic(&tpath, &all) {
+                    self.disk = all;
+                    self.last_good_len = None;
+                    self.pending.clear();
+                }
+                // Not written (a full disk): the messages stay pending and the next save tries again.
             }
-            self.pending.clear();
         }
         readable
     }
@@ -8010,14 +8201,25 @@ impl Agent {
         if n == 0 {
             return 0;
         }
-        if !self.disk.is_empty() && !self.disk.ends_with('\n') {
-            self.disk.push('\n');
+        let mut all = self.disk.clone();
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
         }
-        self.disk.push_str(&transcript_to_jsonl(&self.pending));
-        self.disk.push_str(&transcript_to_jsonl(&arrived));
-        self.pending.clear();
-        self.msgs.extend(arrived);
-        write_atomic(&tpath, &self.disk);
+        all.push_str(&transcript_to_jsonl(&self.pending));
+        all.push_str(&transcript_to_jsonl(&arrived));
+        if write_atomic(&tpath, &all) {
+            self.disk = all;
+            self.pending.clear();
+            self.msgs.extend(arrived);
+        } else {
+            // A full disk: the messages stay where the sender put them, before the reply that did
+            // not know them. That reply stays to be saved, and the model is told what is open.
+            let base = self.msgs.len() - self.pending.len();
+            self.msgs.splice(base..base, arrived);
+            self.disk = raw;
+            self.push_msg(json!({"role": "user", "content": format!(
+                "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+        }
         n
     }
 
@@ -8071,12 +8273,7 @@ impl Agent {
                 if prev_len == target_len {
                     return;
                 }
-                if fs::OpenOptions::new()
-                    .append(true)
-                    .open(&lg_path)
-                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[prev_len..]))
-                    .is_ok()
-                {
+                if append_or_undo(&lg_path, prev_len as u64, &self.disk.as_bytes()[prev_len..]) {
                     self.last_good_len = Some(target_len);
                     return;
                 }
@@ -8090,18 +8287,17 @@ impl Agent {
             if !existing.is_empty()
                 && existing.ends_with('\n')
                 && self.disk.starts_with(&existing)
-                && fs::OpenOptions::new()
-                    .append(true)
-                    .open(&lg_path)
-                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[existing.len()..]))
-                    .is_ok()
+                && append_or_undo(
+                    &lg_path,
+                    existing.len() as u64,
+                    &self.disk.as_bytes()[existing.len()..],
+                )
             {
                 self.last_good_len = Some(target_len);
                 return;
             }
         }
-        write_atomic(&lg_path, &self.disk);
-        self.last_good_len = Some(target_len);
+        self.last_good_len = write_atomic(&lg_path, &self.disk).then_some(target_len);
     }
 
     /// Bring the transcript file up to date, then write the meter and the
@@ -10251,6 +10447,58 @@ impl Agent {
         )
     }
 
+    /// The API refused the request: go back to the transcript it took last, and keep what was said
+    /// since. False, with nothing changed, when there is no such copy.
+    fn revert_to_last_good(&mut self, e: &str) -> bool {
+        let Ok(good_raw) = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)) else {
+            return false;
+        };
+        let Ok(good_msgs) = parse_transcript(&good_raw) else {
+            return false;
+        };
+        let lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.take_arrived_messages_locked(); // sent while the API looked at the request
+        // The last good file is the last request the API took: neither the reply to it nor what was
+        // sent since is in there, and that is no edit. Tool results and images are left out, they
+        // may be the cause.
+        let last = self.msgs.iter().rposition(|m| m["role"] == "assistant");
+        let grown = self.msgs.starts_with(&good_msgs); // nothing older was edited
+        let newer = grown || last.is_some_and(|i| !good_msgs.contains(&self.msgs[i]));
+        let from = match last {
+            _ if grown => good_msgs.len(),
+            Some(i) if newer && self.msgs[i]["tool_calls"].is_null() => i,
+            Some(i) => i + 1,
+            None => 0,
+        };
+        let since: Vec<Value> = self.msgs[from..]
+            .iter()
+            .filter(|m| m["role"] == "user" || (m["role"] == "assistant" && m["tool_calls"].is_null()))
+            .filter(|m| m["content"].is_string())
+            .filter(|m| newer || !good_msgs.contains(m))
+            .cloned()
+            .collect();
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &good_raw) {
+            return false;
+        }
+        drop(lock);
+        self.msgs = good_msgs;
+        self.disk = good_raw;
+        self.last_good_len = Some(self.disk.len());
+        self.pending.clear();
+        self.sub_session = None;
+        self.codex_turn_state = None;
+        self.codex_cookies.clear();
+        self.event("transcript_edit_reverted", json!({"error": truncate(e, 400)}));
+        self.push_msg(json!({
+            "role": "user",
+            "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(e, 400))
+        }));
+        for m in since {
+            self.push_msg(m);
+        }
+        true
+    }
+
     fn should_trigger_transcript_revert(&self) -> bool {
         if self.ephemeral {
             return false;
@@ -11238,8 +11486,11 @@ impl Agent {
         // The file may have grown since it was last read: a message sent meanwhile is kept, and an
         // edit by someone else wins over the cut (it is adopted at the next step).
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
-        let now_on_disk = fs::read_to_string(self.dir.join(TRANSCRIPT)).unwrap_or_default();
-        if !now_on_disk.is_empty() && now_on_disk != self.disk {
+        let now_on_disk = match fs::read_to_string(self.dir.join(TRANSCRIPT)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.disk.clone(),
+            read => read.unwrap_or_default(), // unreadable: like an edit, the next step repairs it
+        };
+        if now_on_disk != self.disk {
             match now_on_disk.strip_prefix(self.disk.as_str()).map(parse_transcript) {
                 Some(Ok(arrived)) => new_msgs.extend(arrived),
                 _ => {
@@ -11248,9 +11499,13 @@ impl Agent {
                 }
             }
         }
+        let text = transcript_to_jsonl(&new_msgs);
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &text) {
+            self.event("handoff_skipped", json!({"reason": "transcript cannot be written"}));
+            return;
+        }
         self.msgs = new_msgs;
-        self.disk = transcript_to_jsonl(&self.msgs);
-        write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
+        self.disk = text;
         // Messages not saved yet are in the new file already; saving them again would double them.
         self.pending.clear();
         self.last_good_len = None;
@@ -11830,36 +12085,11 @@ impl Agent {
                         && is_api_400
                         && reason != "context_overflow"
                         && self.should_trigger_transcript_revert()
+                        && self.revert_to_last_good(&e)
                     {
-                        if let Ok(good_raw) =
-                            fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT))
-                        {
-                            if let Ok(good_msgs) = parse_transcript(&good_raw) {
-                                reverted_edit = true;
-                                {
-                                    let _lock =
-                                        Flock::acquire(&self.dir.join("transcript.lock")).ok();
-                                    write_atomic(&self.dir.join(TRANSCRIPT), &good_raw);
-                                }
-                                self.msgs = good_msgs;
-                                self.disk = good_raw;
-                                self.last_good_len = Some(self.disk.len());
-                                self.pending.clear();
-                                self.sub_session = None;
-                                self.codex_turn_state = None;
-                                self.codex_cookies.clear();
-                                self.turn = self.turn.saturating_sub(1);
-                                self.event(
-                                    "transcript_edit_reverted",
-                                    json!({"error": truncate(&e, 400)}),
-                                );
-                                self.push_msg(json!({
-                                    "role": "user",
-                                    "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(&e, 400))
-                                }));
-                                continue;
-                            }
-                        }
+                        reverted_edit = true;
+                        self.turn = self.turn.saturating_sub(1);
+                        continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
@@ -12688,10 +12918,46 @@ fn record_alive(rec: &Value) -> bool {
 }
 
 fn read_meta(dir: &Path) -> Value {
-    fs::read_to_string(dir.join("meta.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null)
+    let path = dir.join("meta.json");
+    let read = || match read_state_text(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e.to_string()),
+        Ok(s) => serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()),
+    };
+    read().unwrap_or_else(|_| {
+        // Another program (an ETA, a parent edited by hand) may be in the middle of writing it.
+        thread::sleep(Duration::from_millis(50));
+        read().unwrap_or_else(|why| salvage_meta(dir, &why))
+    })
+}
+
+/// A damaged meter is about to be rewritten by whoever reads it: keep it as `meta.corrupt-<ms>.json`
+/// (its totals can be looked up there) and go on with what the registry knows about the agent, so
+/// it keeps its parent, goal status and wake.
+fn salvage_meta(dir: &Path, why: &str) -> Value {
+    let known = dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|state| read_state_text(&state.join("agents.jsonl")).ok())
+        .and_then(|t| {
+            let name = dir.file_name()?.to_str()?;
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["name"] == name)
+        })
+        .unwrap_or(Value::Null);
+    let kept = format!("meta.corrupt-{}.json", now_ms());
+    if fs::rename(dir.join("meta.json"), dir.join(&kept)).is_err() {
+        return known; // another process was faster
+    }
+    eprintln!("nib: {} was damaged ({why}); kept as {kept}, going on with the registry line", dir.join("meta.json").display());
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "meta_recovered", "error": why, "corrupt": kept}));
+    }
+    if known.is_object() {
+        write_atomic(&dir.join("meta.json"), &known.to_string());
+    }
+    known
 }
 
 /// The reader's rule for one registry line: `running` with a dead pid is `crashed`
@@ -12723,7 +12989,7 @@ fn crash_not_handled(entry: &Value, now: u64) -> bool {
 /// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
 /// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
 fn registry_repair(registry: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let has_dead = text.lines().any(|l| {
@@ -12735,7 +13001,7 @@ fn registry_repair(registry: &Path) -> bool {
         return false;
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let mut out: Vec<String> = Vec::new();
@@ -12794,7 +13060,7 @@ fn registry_repair(registry: &Path) -> bool {
 /// The registry line for `name`, or none when the agent is not registered.
 fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
     registry_repair(registry);
-    let text = fs::read_to_string(registry).ok()?;
+    let text = read_state_text(registry).ok()?;
     text.lines().find_map(|l| {
         let mut v = serde_json::from_str::<Value>(l).ok()?;
         (v["name"].as_str() == Some(name)).then(|| {
@@ -12809,14 +13075,20 @@ fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
 /// `running` line whose process is gone as `errored`. A line nib cannot parse is kept.
 fn registry_set(registry: &Path, entry: &Value) {
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let lines: Vec<String> = fs::read_to_string(registry)
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let text = match read_state_text(registry) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            // Writing now would leave only this agent in the registry.
+            eprintln!("nib: cannot read {}: {e}; not changed", registry.display());
+            return;
+        }
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
     let name = entry["name"].as_str().unwrap_or("");
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
     let mut replaced = false;
@@ -12857,7 +13129,7 @@ fn registry_apply_updates(registry: &Path, updates: &[(String, Value, Value)]) -
         return Vec::new();
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let text = fs::read_to_string(registry).unwrap_or_default();
+    let text = read_state_text(registry).unwrap_or_default();
     let mut done = vec![false; updates.len()];
     let mut applied: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
@@ -13049,7 +13321,7 @@ fn reap_stale_agents_with(
 ) -> ReapReport {
     let mut report = ReapReport::default();
     let registry = state_dir.join("agents.jsonl");
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     // Pass 1: reap stale `running` entries. Updates are applied under `agents.lock`
@@ -13107,8 +13379,7 @@ fn reap_stale_agents_with(
                 })
             );
         }
-        // Its model program may still be at work; taking the lock ends it.
-        drop(acquire_run_lock(&dir, &|| is_running(&registry, name)));
+        end_left_over_model(&dir);
         eprintln!("nib: reaped {name} (status=running, pid {pid} dead, no __wake-wait)");
         report.reaped.push(name.to_string());
         // The turn died mid-flight: arm a short resume wake so it continues, instead of
@@ -13135,7 +13406,7 @@ fn reap_stale_agents_with(
     if external_wake_scheduler_enabled() {
         return report;
     }
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     for line in text.lines() {
@@ -13687,7 +13958,18 @@ fn open_agent_with_state(
         .unwrap_or("")
         .to_string();
     let tpath = dir.join(TRANSCRIPT);
-    let (disk, msgs) = match read_transcript(&tpath, "") {
+    let read = match read_transcript(&tpath, "") {
+        Err(_) => {
+            // Once more under the lock: the damage may have been an edit in progress.
+            let _lock = Flock::acquire(&dir.join("transcript.lock")).ok();
+            match read_transcript(&tpath, "") {
+                Err(why) => repair_transcript(&dir, &why).map(Some),
+                whole => whole,
+            }
+        }
+        whole => whole,
+    };
+    let (disk, msgs) = match read {
         Ok(None) => {
             let legacy = dir.join("transcript.json");
             if legacy.is_file() {
@@ -14576,12 +14858,15 @@ fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> 
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let mut doc = match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
+        Ok(s) if s.trim().is_empty() => json!({}),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        // Starting from {} here would delete every other setting because of one typing error.
+        read => read
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+            .and_then(|d| if d.is_object() { Ok(d) } else { Err("not a JSON object".into()) })
+            .map_err(|e| format!("model not saved, {} is damaged: {e}", path.display()))?,
     };
-    if !doc.is_object() {
-        doc = json!({});
-    }
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("model".into(), json!(choice.id));
         if parse_subscription_model(&choice.id).is_some() {
@@ -16225,16 +16510,22 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     if running() {
         die(&format!("agent {name} is already running; nib -n {name} <text> sends it a message"));
     }
-    let choice = parsed.over.iter().any(|(k, _)| k == "model");
-    let (start, keep_start) = agent_start(root, &state_dir, &name, choice);
+    let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
+    let (start, known) = agent_start(root, &state_dir, &name, choice);
+    adopt_env(root, &start, &state_dir, &name);
     let root = start_root(&start, root);
     let root = root.as_path();
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
-    let mut cfg = adopt_start(start, keep_start, &state_dir, &name, &parsed.over);
-    if let Some(why) = setup_unknown(&name, keep_start, &cfg) {
-        die(&why);
+    if known == Known::Unknown {
+        die(&setup_unknown(&name, &state_dir));
+    }
+    let mut over = start_set(&start);
+    over.extend(parsed.over.iter().cloned());
+    let mut cfg = load_config_in(root, &state_dir, &over);
+    if !cfg["model"].as_str().unwrap_or("").is_empty() {
+        save_start(start, known, &state_dir, &name, &parsed.over);
     }
     let stdin = io::stdin();
     let mut locked = stdin.lock();
@@ -16248,7 +16539,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         {
             apply_model_choice(&mut cfg, &choice);
             let target = setup_target_path(root, false);
-            let _ = save_model_config(&target, &choice);
+            if let Err(e) = save_model_config(&target, &choice) {
+                eprintln!("nib: {e}");
+            }
         } else {
             check_model_configured(&cfg);
         }
@@ -16328,7 +16621,8 @@ fn send_ping_if(
         .open(&tpath)
         .map_err(why)?;
     let mut line = String::new();
-    if fs::read_to_string(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with('\n')) {
+    // By bytes: after a line cut off inside a character the file is no text any more.
+    if fs::read(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with(b"\n")) {
         line.push('\n');
     }
     line.push_str(&json!({"role": "user", "content": text}).to_string());
@@ -16887,8 +17181,12 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // Missed-wake reaper on start: mark dead-pid `running` entries `crashed` and deliver
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
-    let choice = parsed.over.iter().any(|(k, _)| k == "model");
-    let (start, keep_start) = agent_start(root, &state_dir, &name, choice);
+    let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
+    // What holds again when the model of `-m` never answers.
+    let without_choice = choice.map(|_| agent_start(root, &state_dir, &name, None));
+    let (start, known) = agent_start(root, &state_dir, &name, choice);
+    let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
+    adopt_env(root, &start, &state_dir, &name);
     let root = start_root(&start, root);
     let root = root.as_path();
     // A stopped agent is started through its own launcher (e.g. nib-wake-opus), which may add
@@ -16899,7 +17197,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     env::remove_var("NIB_RESTARTED");
     if !restarted && !is_running(&state_dir.join("agents.jsonl"), &name) {
         if let Some(launcher) = start_launcher(&start)
-            .filter(|l| env::var_os("NIB_WAKE_BIN").is_none_or(|cur| cur != l.as_os_str()))
+            .filter(|l| sent_launcher.is_none_or(|cur| cur != l.as_os_str()))
         {
             let mut options: Vec<String> = Vec::new();
             if parsed.print_mode {
@@ -16929,6 +17227,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let running = || is_running(&state_dir.join("agents.jsonl"), &name);
     let _run_lock = loop {
         let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+        end_left_over_model(&dir);
         // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
         if running() {
             if parsed.fresh {
@@ -16940,7 +17239,8 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
             }
             if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
-                eprintln!("nib: sent to {name} (running)");
+                let unused = if choice.is_some() { "; it is running, so -m was not used: repeat it when it has stopped" } else { "" };
+                eprintln!("nib: sent to {name} (running){unused}");
                 return 0;
             }
         }
@@ -16949,12 +17249,28 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             break lock;
         }
     };
-    let mut cfg = adopt_start(start, keep_start, &state_dir, &name, &parsed.over);
-    if let Some(why) = setup_unknown(&name, keep_start, &cfg) {
+    if known == Known::Unknown {
+        let why = setup_unknown(&name, &state_dir);
+        if is_self_wake {
+            // The wake is not used up by a shell that cannot start the agent.
+            let reason = task_text.trim_start_matches("[self-wake]").trim();
+            let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
+            let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
+            die(&format!("{why}. Its wake is set again"));
+        }
         send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
         die(&format!("{why}. The message is kept and is read at that start"));
     }
+    let mut over = start_set(&start);
+    over.extend(parsed.over.iter().cloned());
+    let mut cfg = load_config_in(root, &state_dir, &over);
+    let model = cfg["model"].as_str().unwrap_or("").to_string();
+    if let Some(sent) = sent_model.filter(|m| choice.is_none() && name != "main" && !m.is_empty() && *m != model) {
+        eprintln!("nib: {name} stays on its own model {model}, not the sender's {sent}; `-m` changes it");
+    }
     check_model_configured(&cfg);
+    let start_file = dir.join(START_FILE);
+    save_start(start, known, &state_dir, &name, &parsed.over);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
         cfg["max_turns"] = json!(1);
@@ -16998,7 +17314,19 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
     a.push_msg(json!({"role": "user", "content": task_text}));
-    a.run()
+    let answers = |a: &Agent| a.by_model.values().map(|m| m.turns).sum::<u64>();
+    let before = answers(&a);
+    let code = a.run();
+    // A model that never answered (a typing error) must not stay the agent's model.
+    if let Some((old, sure)) = without_choice.filter(|_| name != "main" && answers(&a) == before) {
+        if matches!(sure, Known::Recorded | Known::Found) {
+            write_atomic(&start_file, &old.to_string());
+        } else {
+            let _ = fs::remove_file(&start_file);
+        }
+        eprintln!("nib: {model} gave no answer; -m is not kept for {name}");
+    }
+    code
 }
 
 /// `nib eta ...` / `nib scaffold ...` / `nib meter ...`: hand off to the nib-eta / nib-scaffold / nib-meter helper on PATH
@@ -17377,7 +17705,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         }
         // Periodically verify our token is still active so cancelled timers exit promptly.
         match read_wake_state(&dir) {
-            Some(w) if w.token == token => {}
+            Some(w) if w.token == token || w.token == DAMAGED_WAKE => {}
             _ => return 0,
         }
         let rem = at_ms.saturating_sub(now);
@@ -17391,7 +17719,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         let Some(cur) = read_wake_state(&dir) else {
             return 0;
         };
-        if cur.token != token {
+        if cur.token != token && cur.token != DAMAGED_WAKE {
             return 0;
         }
         let _ = fs::remove_file(dir.join(WAKE_FILE));
@@ -24110,6 +24438,157 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         );
     }
 
+    /// An agent folder with these files, and a way to start the agent in it.
+    fn damaged_agent(tag: &str, transcript: &[u8], last_good: &[u8]) -> (TempDir, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let dir = agents_dir(&tmp.0).join("dmg");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TRANSCRIPT), transcript).unwrap();
+        if !last_good.is_empty() {
+            fs::write(dir.join(LAST_GOOD_TRANSCRIPT), last_good).unwrap();
+        }
+        (tmp, dir)
+    }
+
+    fn start_damaged(tmp: &TempDir, dir: &Path) -> Result<Vec<String>, String> {
+        let ag = open_agent(&tmp.0, dir.to_path_buf(), false, defaults(), None, false, false)?;
+        assert_eq!(
+            fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(),
+            transcript_to_jsonl(&ag.msgs),
+            "file and memory agree"
+        );
+        Ok(ag.msgs.iter().map(|m| m["content"].as_str().unwrap().to_string()).collect())
+    }
+
+    fn kept_damaged(dir: &Path) -> Vec<Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("transcript.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect()
+    }
+
+    fn said(texts: &[&str]) -> Vec<u8> {
+        let role = |i: usize| if i.is_multiple_of(2) { "user" } else { "assistant" };
+        let msgs: Vec<Value> = texts.iter().enumerate().map(|(i, t)| json!({"role": role(i), "content": t})).collect();
+        transcript_to_jsonl(&msgs).into_bytes()
+    }
+
+    #[test]
+    fn damaged_transcript_with_a_bad_byte_is_not_an_empty_memory() {
+        let mut raw = said(&["TASK", "on it", "and?", "done"]);
+        let at = raw.windows(5).position(|w| w == b"on it").unwrap();
+        raw[at] = 0xff;
+        let (tmp, dir) = damaged_agent("dmg-byte", &raw, &said(&["TASK"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "\u{fffd}n it", "and?", "done"]);
+        assert_eq!(kept_damaged(&dir), [raw], "the damaged file is kept");
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(ev.contains("transcript_autorecovered"), "{ev}");
+    }
+
+    #[test]
+    fn damaged_transcript_with_half_a_last_line_loses_only_that_line() {
+        let whole = said(&["TASK", "on it"]);
+        // Cut inside a character, as a full disk does.
+        let half = "{\"role\":\"user\",\"content\":\"caf\u{e9}".as_bytes();
+        let raw = [&whole[..], &half[..half.len() - 1]].concat();
+        let (tmp, dir) = damaged_agent("dmg-half", &raw, b"");
+        // A message sent before the agent starts again stands on its own line.
+        send_ping(&dir, None, "are you there?").unwrap();
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "are you there?"]);
+        assert_eq!(kept_damaged(&dir).len(), 1);
+    }
+
+    #[test]
+    fn damaged_transcript_falls_back_to_a_last_good_copy_that_has_more() {
+        let raw = [b"{garbage\n\xff\xfe\n".as_slice(), &said(&["NEW QUESTION"])].concat();
+        let (tmp, dir) = damaged_agent("dmg-good", &raw, &said(&["TASK", "on it", "and?"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "and?", "NEW QUESTION"]);
+        assert_eq!(kept_damaged(&dir), [raw]);
+    }
+
+    #[test]
+    fn damaged_transcript_without_anything_to_read_is_left_alone() {
+        for raw in [b"\xff\xfe\n".as_slice(), b"{\"role\":\"us"] {
+            let (tmp, dir) = damaged_agent("dmg-none", raw, b"");
+            assert!(start_damaged(&tmp, &dir).unwrap_err().contains("does not parse"));
+            assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "not overwritten");
+        }
+        // No file at all is still a new agent.
+        let (tmp, dir) = damaged_agent("dmg-new", b"", b"");
+        fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+        assert!(open_agent(&tmp.0, dir, false, defaults(), None, false, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_transcript_that_cannot_be_read_is_not_an_empty_memory() {
+        // A link in a circle: it exists, and every read fails, also for root.
+        for good in [said(&["TASK", "on it"]), vec![]] {
+            let (tmp, dir) = damaged_agent("dmg-loop", b"", &good);
+            fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+            std::os::unix::fs::symlink(TRANSCRIPT, dir.join(TRANSCRIPT)).unwrap();
+            if good.is_empty() {
+                assert!(start_damaged(&tmp, &dir).is_err(), "nothing to go on from");
+                assert!(fs::symlink_metadata(dir.join(TRANSCRIPT)).unwrap().is_symlink(), "left alone");
+            } else {
+                assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it"]);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_transcript_of_a_running_agent_keeps_newer_messages() {
+        let tmp = TempDir::new("dmg-run");
+        let dir = tmp.0.join("agent");
+        let msgs = vec![json!({"role": "user", "content": "TASK"}), json!({"role": "assistant", "content": "on it"})];
+        let mut ag = test_agent(dir.clone(), defaults(), msgs);
+        fs::write(dir.join(LAST_GOOD_TRANSCRIPT), said(&["TASK"])).unwrap();
+        assert!(ag.save("running", None));
+        let mut raw = said(&["TASK", "on it", "NEW QUESTION"]);
+        raw.extend(b"\xff{half");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        ag.push_msg(json!({"role": "assistant", "content": "not saved yet"}));
+        assert!(ag.save("running", None));
+        let texts: Vec<&str> = ag.msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(texts, ["TASK", "on it", "NEW QUESTION", "not saved yet"]);
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), transcript_to_jsonl(&ag.msgs));
+        assert_eq!(kept_damaged(&dir), [raw]);
+    }
+
+    #[test]
+    fn a_new_message_survives_a_rejected_request() {
+        for question in ["NEW QUESTION", "continue"] {
+            let tmp = TempDir::new("reject-keeps-message");
+            let dir = agents_dir(&tmp.0).join("rej");
+            fs::create_dir_all(dir.join("inbox")).unwrap();
+            fs::create_dir_all(dir.join("out")).unwrap();
+            let reply = |t: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": t}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
+            let (base, rx, handle) = spawn_mock_http(vec![
+                reply("first answer"),
+                (400, json!({"error": {"message": "bad request"}})),
+                reply("second answer"),
+            ]);
+            let mut cfg = defaults();
+            cfg["model"] = json!("test-model");
+            cfg["api_base"] = json!(base);
+            cfg["api_format"] = json!("openai");
+            // "continue" was already said once: the same words again are a new message.
+            let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "continue"})]);
+            assert_eq!(ag.run(), 0);
+            ag.push_msg(json!({"role": "user", "content": question}));
+            assert_eq!(ag.run(), 0);
+            handle.join().unwrap();
+            let third = rx.try_iter().nth(2).unwrap().1["messages"].as_array().unwrap().clone();
+            let texts: Vec<&str> = third[1..].iter().filter_map(|m| m["content"].as_str()).collect();
+            assert_eq!(texts.last(), Some(&question), "the question is what gets answered: {texts:?}");
+            assert_eq!(texts.iter().filter(|t| **t == "first answer").count(), 1, "{texts:?}");
+            let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+            assert_eq!(disk, transcript_to_jsonl(&ag.msgs), "file and memory agree");
+        }
+    }
+
     #[test]
     fn test_transcript_and_last_good_append_in_place_across_turns() {
         let tmp = TempDir::new("append-inplace");
@@ -29191,6 +29670,108 @@ Keep builds green.
     }
 
     #[test]
+    fn damaged_registry_keeps_every_other_agent() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-byte", "worker", 1, "stopped", None, None);
+        for i in 0..5 {
+            registry_set(&reg, &json!({"name": format!("a{i}"), "status": "stopped", "task": format!("job {i}")}));
+        }
+        let mut raw = fs::read(&reg).unwrap();
+        let at = raw.windows(5).position(|w| w == b"job 3").unwrap();
+        raw[at] = 0xff;
+        fs::write(&reg, &raw).unwrap();
+        // The next save of any agent.
+        registry_set(&reg, &json!({"name": "worker", "pid": process::id(), "status": "running"}));
+        let names: Vec<String> = String::from_utf8_lossy(&fs::read(&reg).unwrap())
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["worker", "a0", "a1", "a2", "a3", "a4"]);
+        fs::write(&reg, &raw).unwrap();
+        assert!(registry_entry(&reg, "a3").is_some(), "readers find it too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_registry_that_cannot_be_read_is_not_overwritten() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-loop", "worker", 1, "stopped", None, None);
+        fs::remove_file(&reg).unwrap();
+        std::os::unix::fs::symlink("agents.jsonl", &reg).unwrap(); // every read fails, also for root
+        registry_set(&reg, &json!({"name": "worker", "status": "running"}));
+        assert!(fs::symlink_metadata(&reg).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn damaged_meter_is_kept_and_the_agent_keeps_its_parent_and_goal_status() {
+        let (_tmp, root, reg, dir) = reaper_fixture("meta-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), "ship it\n").unwrap();
+        registry_set(&reg, &json!({"name": "worker", "status": "stopped", "parent": "boss", "goal": "ship it", "goal_status": "paused"}));
+        let half = br#"{"status":"stopped","parent":"boss","goal_status":"paused","turn":812,"cost_usd":31.5,"tas"#;
+        fs::write(dir.join("meta.json"), half).unwrap();
+        // Setting a wake rewrites the meter.
+        set_wake_state_in(&root, &root.join(".nib"), "worker", now_ms() as u64 + 600_000, None, false, "test").unwrap();
+        let meta = read_meta(&dir);
+        assert_eq!((&meta["parent"], &meta["goal_status"]), (&json!("boss"), &json!("paused")), "{meta}");
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("meta.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(kept, [half.to_vec()], "the totals can still be looked up");
+    }
+
+    #[test]
+    fn damaged_goal_is_still_a_goal() {
+        let (_tmp, _root, _reg, dir) = reaper_fixture("goal-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), b"ship it \xff\n<!-- nib:ongoing -->\n").unwrap();
+        fs::write(dir.join("meta.json"), r#"{"status":"stopped","goal_status":"paused"}"#).unwrap();
+        let (goal, status, _) = read_goal_state(&dir, "worker");
+        assert!(goal.is_some_and(|g| g.starts_with("ship it")));
+        assert_eq!(status.as_deref(), Some("paused"));
+    }
+
+    #[test]
+    fn damaged_wake_still_wakes_the_agent() {
+        let now = now_ms() as u64;
+        let (_tmp, root, _reg, dir) =
+            reaper_fixture("wake-byte", "worker", 1, "stopped", Some(now as i64 - 1000), Some("check build"));
+        let half = fs::read(dir.join(WAKE_FILE)).unwrap()[..20].to_vec();
+        fs::write(dir.join(WAKE_FILE), &half).unwrap();
+        fs::write(
+            dir.join("meta.json"),
+            json!({"status": "stopped", "next_wake_at": "2026-12-23T01:00Z", "next_wake_at_ms": now - 1000, "next_wake_reason": "check build"}).to_string(),
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        reap_stale_agents_with(&root, &root.join(".nib"), now, None, &|_, _| false, &mut |n: &str, m: &str| {
+            sent.push((n.to_string(), m.to_string()))
+        });
+        assert_eq!(sent, [("worker".to_string(), "[self-wake] check build".to_string())]);
+        assert!(!dir.join(WAKE_FILE).exists(), "once");
+    }
+
+    #[test]
+    fn damaged_config_is_not_replaced_when_a_model_is_picked() {
+        let tmp = TempDir::new("cfg-typo");
+        let path = tmp.0.join("config.json");
+        let choice = DetectedModel {
+            id: "m".into(),
+            provider: "p".into(),
+            label: "M".into(),
+            api_base: None,
+            api_key_env: None,
+            api_format: None,
+        };
+        // A comma too many, as after an edit by hand.
+        let typed = "{\"max_turns\": 50, \"skills\": \"off\",}\n";
+        fs::write(&path, typed).unwrap();
+        assert!(save_model_config(&path, &choice).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), typed);
+        fs::write(&path, "\n").unwrap();
+        assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
+    }
+
+    #[test]
     fn test_crashed_status_on_read_and_page_data_is_distinct() {
         let (_tmp, _root, reg, dir) = reaper_fixture(
             "crashed-read",
@@ -29436,6 +30017,99 @@ Keep builds green.
         let disk = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
         let said: Vec<&str> = disk.iter().map(|m| m["content"].as_str().unwrap()).collect();
         assert_eq!(said, ["one", "reply to one", "two", "reply to two"]);
+    }
+
+    #[test]
+    fn the_cut_does_not_overwrite_a_file_it_cannot_read() {
+        let (dir, mut a) = cold_agent("cut-byte", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        let mut raw = fs::read(dir.join(TRANSCRIPT)).unwrap();
+        raw.extend(b"{\"role\":\"user\",\"content\":\"new \xff message\"}\n");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        a.compact_before_cold_read(last);
+        assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "repaired at the next step, not lost");
+        assert!(a.save("running", None));
+        assert!(transcript_to_jsonl(&a.msgs).contains("message"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn contents(msgs: &[Value]) -> Vec<String> {
+        msgs.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// An agent whose last accepted request was the one question, with a run folder of its own.
+    fn agent_after(tag: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join(".nib/agents/t");
+        fs::create_dir_all(&dir).unwrap();
+        let mut a = open_agent(&tmp.0, dir.clone(), true, defaults(), None, false, false).unwrap();
+        a.push_msg(json!({"role": "user", "content": "question"}));
+        assert!(a.save("running", None));
+        a.sync_last_good_transcript();
+        (tmp, dir, a)
+    }
+
+    #[test]
+    fn a_message_sent_during_a_rejected_request_is_kept() {
+        let (_tmp, dir, mut a) = agent_after("rej-during");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        a.push_msg(json!({"role": "user", "content": "second"}));
+        assert!(a.save("running", None));
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the API looks at the request
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        assert!(a.save("running", None));
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!(said.len(), 5, "{said:?}");
+            assert_eq!((said[2].as_str(), said[3].as_str(), said[4].as_str()), ("answer", "second", "PING: wrong account"));
+        }
+    }
+
+    #[test]
+    fn a_message_filed_before_a_tool_call_survives_a_rejected_request() {
+        let (_tmp, dir, mut a) = agent_after("rej-tool");
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the model decides on a tool
+        a.push_msg(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}));
+        assert!(a.save("running", None));
+        a.push_msg(json!({"role": "tool", "tool_call_id": "c1", "content": "what the API refuses"}));
+        assert!(a.save("running", None));
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        let said = contents(&a.msgs);
+        assert_eq!(said.iter().filter(|c| *c == "PING: wrong account").count(), 1, "{said:?}");
+        assert!(!said.iter().any(|c| c.contains("what the API refuses")));
+    }
+
+    #[test]
+    fn a_full_disk_loses_neither_the_last_reply_nor_the_message_beside_it() {
+        let (_tmp, dir, mut a) = agent_after("full-last");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        send_ping(&dir, None, "PING").unwrap();
+        // write_atomic writes this temporary file first: a folder in its place makes it fail.
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        assert_eq!(a.stop_unless_message(), 1);
+        fs::remove_dir(&block).unwrap(); // room again
+        assert!(a.save("running", None));
+        let count = |v: &[String], t: &str| v.iter().filter(|c| *c == t).count();
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!((count(&said, "answer"), count(&said, "PING")), (1, 1), "{said:?}");
+        }
+        assert_eq!(a.msgs.last().unwrap()["role"], "user", "something is left to answer");
+    }
+
+    #[test]
+    fn a_cut_that_cannot_be_written_is_skipped() {
+        let (dir, mut a) = cold_agent("cut-full", json!({"context_window": 40_000}), 0);
+        a.push_msg(json!({"role": "user", "content": "[advise] not saved yet"}));
+        a.ctx = 50_000;
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        a.auto_handoff_if_over_cap();
+        fs::remove_dir(&block).unwrap();
+        assert!(a.sync_transcript());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert_eq!(disk.matches("[advise] not saved yet").count(), 1);
+        assert_eq!(disk, transcript_to_jsonl(&a.msgs), "file and memory agree");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

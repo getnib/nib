@@ -130,6 +130,7 @@ fn a_hidden_copy_left_by_an_older_version_is_not_used() {
     let wt = b.worktree();
     fs::remove_dir_all(b.home().join(".nib")).unwrap();
     b.run(&wt, Some("good"), &["-n", "lead", "hidden copy"]);
+    fs::remove_file(wt.join(".nib/agents/lead/start.json")).unwrap(); // older versions write none
     fs::create_dir_all(b.home().join(".nib")).unwrap();
     b.run(&b.home(), Some("good"), &["-n", "lead", "first"]);
     b.run(&wt, Some("good"), &["-n", "lead", "SECOND"]);
@@ -225,7 +226,10 @@ impl Box_ {
     }
     /// As nib 0.3.15 leaves an agent: no start.json, no project or launcher in the registry.
     fn as_left_by_0_3_15(&self) {
-        let _ = fs::remove_file(self.agent("advisor").join("start.json"));
+        self.older("advisor");
+    }
+    fn older(&self, name: &str) {
+        let _ = fs::remove_file(self.agent(name).join("start.json"));
         self.row(|v| {
             for k in ["root", "launcher", "state_dir"] {
                 v.as_object_mut().unwrap().remove(k);
@@ -363,4 +367,353 @@ fn d_messages_sent_at_the_same_moment_start_one_turn() {
     for i in 0..4 {
         assert_eq!(t.matches(&format!("message-{i}")).count(), 1, "message-{i} in {t}");
     }
+}
+
+// Found by the review of this change, and what followed from it.
+
+impl Box_ {
+    /// A command from inside the advisor (its reaper, its tool calls): its project, its launcher.
+    fn inside_advisor(&self, args: &[&str]) -> (bool, String) {
+        let mut c = self.nib(&self.dir.join("advisor-root"), None, args);
+        c.env("NIB_ROOT", self.dir.join("advisor-root")).env("NIB_STATE_DIR", self.home().join(".nib"));
+        c.env("NIB_WAKE_BIN", self.dir.join("launcher"));
+        let o = c.output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    }
+    fn try_run(&self, model: Option<&str>, args: &[&str]) -> (bool, String) {
+        let o = self.nib(&self.home(), model, args).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    }
+    fn config(&self, dir: &Path, model: &str) {
+        fs::create_dir_all(dir.join(".nib")).unwrap();
+        fs::write(dir.join(".nib/config.json"), format!(r#"{{"model":"{model}","model_cmd":["{}"]}}"#, self.dir.join(model).display())).unwrap();
+    }
+}
+
+/// A server that notes each request (head and body) and answers like a model.
+fn server() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let (mut got, mut buf) = (String::new(), [0u8; 65536]);
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let done = got.split_once("\r\n\r\n").is_some_and(|(h, b)| {
+                    let len = h.to_lowercase().split("content-length: ").nth(1).and_then(|r| r.lines().next()?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    b.len() >= len
+                });
+                if n == 0 || done { break; }
+            }
+            log.lock().unwrap().push(got);
+            let b = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done\n\nnext wake: none (reason: finished)"}}],"usage":{}}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn r1_a_message_does_not_kill_the_model_of_a_running_unnamed_agent() {
+    let b = Box_::new("r1");
+    b.model("good", "sleep 3");
+    let mut first = b.start(&["long task"]);
+    b.wait("the model call", || b.lines("pids").len() == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    b.run(&b.home(), Some("good"), &["-n", "main", "one more thing"]);
+    assert!(alive(&b.lines("pids")[0]), "a message killed the model program of a live agent");
+    assert!(first.wait().unwrap().success());
+}
+
+#[test]
+fn r2_dash_m_from_an_advisor_does_not_move_an_older_agent_into_the_advisors_project() {
+    let b = Box_::new("r2");
+    b.config(&b.dir.join("advisor-root"), "good");
+    fs::write(b.dir.join("launcher"), "#!/bin/sh\nexit 2\n").unwrap();
+    b.run(&b.home(), Some("cheap"), &["-n", "ds", "first"]);
+    b.older("ds");
+    let (_, out) = b.inside_advisor(&["-m", "cheap", "-n", "ds", "SECOND"]);
+    let start = fs::read_to_string(b.agent("ds").join("start.json")).unwrap_or_default();
+    assert!(!b.lines("calls").contains(&"good".to_string()), "the advisor's model program ran in the name of ds: {out}");
+    assert!(!start.contains("advisor-root"), "ds now lives in the advisor's project: {start}");
+}
+
+#[test]
+fn r3_a_moved_home_does_not_change_the_model() {
+    let b = Box_::new("r3");
+    let (_, launcher) = advisor(&b);
+    fs::remove_file(launcher).unwrap(); // its path was on the old box
+    // The box's own config names another model.
+    let moved = b.dir.join("home2");
+    fs::rename(b.home(), &moved).unwrap();
+    b.config(&moved, "cheap");
+    let o = b.nib(&moved, None, &["-n", "advisor", "SECOND"]).env("HOME", &moved).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!b.lines("calls").contains(&"cheap".to_string()), "ran on another model: {err}");
+}
+
+#[test]
+fn r3b_a_message_to_an_agent_whose_project_is_gone_is_kept() {
+    let b = Box_::new("r3b");
+    let (root, launcher) = advisor(&b);
+    fs::remove_file(launcher).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    let (ok, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert!(ok || b.transcript("advisor").contains("SECOND"), "message gone: {out}");
+}
+
+#[test]
+fn r4_an_agent_whose_project_is_gone_does_not_change_its_model() {
+    let b = Box_::new("r4");
+    let (root, launcher) = advisor(&b);
+    fs::remove_file(launcher).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    b.config(&b.home(), "cheap");
+    let (_, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert!(!b.lines("calls").contains(&"cheap".to_string()), "ran on another model: {out}");
+}
+
+#[test]
+fn r5_a_damaged_start_file_is_repaired() {
+    for (tag, damage) in [("r5a", ""), ("r5b", "{\"env\":{\"NIB_MOD")] {
+        let b = Box_::new(tag);
+        b.run(&b.home(), Some("good"), &["-n", "w", "first"]);
+        fs::write(b.agent("w").join("start.json"), damage).unwrap();
+        // Started once by a shell that knows its model ...
+        b.run(&b.home(), Some("good"), &["-n", "w", "SECOND"]);
+        // ... it can be reached from every shell again.
+        let (ok, out) = b.try_run(Some("cheap"), &["-n", "w", "THIRD"]);
+        assert!(ok && b.lines("calls") == ["good", "good", "good"], "{:?} {out}", b.lines("calls"));
+    }
+}
+
+#[test]
+fn r5c_a_damaged_start_file_does_not_undo_dash_m() {
+    let b = Box_::new("r5c");
+    b.config(&b.home(), "good");
+    b.run(&b.home(), None, &["-n", "w", "first"]);
+    b.run(&b.home(), None, &["-m", "other", "-n", "w", "change"]);
+    fs::write(b.agent("w").join("start.json"), "{").unwrap();
+    let _ = b.try_run(None, &["-n", "w", "third"]);
+    let meta = fs::read_to_string(b.agent("w").join("meta.json")).unwrap();
+    assert!(meta.contains(r#""model":"other""#), "{meta}");
+}
+
+fn reaped_by_an_advisor(tag: &str, older: bool) {
+    let b = Box_::new(tag);
+    b.config(&b.dir.join("advisor-root"), "good");
+    // A launcher that starts only its own agent.
+    let l = b.dir.join("launcher");
+    fs::write(&l, format!("#!/bin/sh\necho \"$*\" >>{}/refused\nexit 2\n", b.dir.display())).unwrap();
+    fs::set_permissions(&l, fs::Permissions::from_mode(0o755)).unwrap();
+    b.config(&b.home(), "cheap");
+    b.run(&b.home(), None, &["-n", "ds", "first"]);
+    if older {
+        b.older("ds");
+    }
+    fs::write(b.agent("ds").join("wake.json"), r#"{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"check build","set_at_ms":1,"token":"t"}"#).unwrap();
+    b.inside_advisor(&["__reap"]);
+    let t = Instant::now();
+    while b.lines("calls").len() < 2 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let kept = b.agent("ds").join("wake.json").exists();
+    assert!(b.lines("calls") == ["cheap", "cheap"], "never woken; wake still there: {kept}; given to the advisor's launcher: {:?}", b.lines("refused"));
+}
+
+#[test]
+fn r6_an_advisors_reaper_wakes_another_agent_without_its_own_launcher() {
+    reaped_by_an_advisor("r6", false);
+}
+
+#[test]
+fn r6b_an_advisors_reaper_wakes_an_older_agent_without_its_own_launcher() {
+    reaped_by_an_advisor("r6b", true);
+}
+
+#[test]
+fn r7_the_senders_key_does_not_go_to_the_agents_server() {
+    let b = Box_::new("r7");
+    let (mine, seen) = server();
+    let (other, _) = server();
+    let send = |base: &str, key: &str, msg: &str| {
+        let mut c = b.nib(&b.home(), None, &["-n", "w", msg]);
+        c.env("NIB_MODEL", "m").env("NIB_API_BASE", base).env("NIB_API_FORMAT", "openai").env("NIB_API_KEY", key);
+        let o = c.output().unwrap();
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    send(&mine, "key-of-the-agent", "first");
+    let err = send(&other, "key-of-the-sender", "SECOND");
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains("key-of-the-agent"));
+    assert!(!seen.iter().any(|r| r.contains("key-of-the-sender")), "{} requests; {err}", seen.len());
+}
+
+#[test]
+fn r8_an_older_agent_is_not_sent_to_the_boxs_default_server() {
+    let b = Box_::new("r8");
+    advisor(&b);
+    b.as_left_by_0_3_15();
+    let (base, seen) = server();
+    let cfg = b.home().join(".config/nib");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(cfg.join("config.json"), format!(r#"{{"model":"cheap","api_base":"{base}","api_format":"openai"}}"#)).unwrap();
+    let (_, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert_eq!(seen.lock().unwrap().len(), 0, "the whole conversation went to a server that does not run this agent: {out}");
+}
+
+#[test]
+fn r9_dash_m_to_a_running_agent_is_not_dropped_without_a_word() {
+    let b = Box_::new("r9");
+    b.model("good", "sleep 2");
+    let mut first = b.start(&["-n", "w", "first"]);
+    b.wait("the model call", || b.lines("pids").len() == 1);
+    let (ok, out) = b.try_run(Some("good"), &["-m", "other", "-n", "w", "change"]);
+    first.wait().unwrap();
+    let start = fs::read_to_string(b.agent("w").join("start.json")).unwrap_or_default();
+    assert!(!ok || start.contains("other") || out.contains("-m"), "{out}");
+}
+
+#[test]
+fn r1b_a_message_does_not_kill_the_model_of_an_acp_session() {
+    use std::io::{BufRead, BufReader, Write};
+    let b = Box_::new("r1b");
+    b.model("good", "sleep 3");
+    let mut acp = b.nib(&b.home(), Some("good"), &["--acp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut input = acp.stdin.take().unwrap();
+    let mut out = BufReader::new(acp.stdout.take().unwrap()).lines();
+    let home = b.home().display().to_string();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":1}}}}"#).unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{"cwd":"{home}","mcpServers":[]}}}}"#).unwrap();
+    let sid = loop {
+        let v: serde_json::Value = serde_json::from_str(&out.next().unwrap().unwrap()).unwrap();
+        if v["id"] == 2 {
+            break v["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{{"sessionId":"{sid}","prompt":[{{"type":"text","text":"long task"}}]}}}}"#).unwrap();
+    b.wait("the model call", || b.lines("pids").len() == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, said) = b.try_run(Some("good"), &["-n", &sid, "one more thing"]);
+    let lives = alive(&b.lines("pids")[0]);
+    let _ = acp.kill();
+    let _ = acp.wait();
+    assert!(lives, "a message killed the model program of a live session: {said}");
+}
+
+#[test]
+fn r14_a_self_wake_of_an_older_agent_through_a_shared_launcher() {
+    // A timer armed by an older nib: it has the agent's environment, and a launcher shared by all agents.
+    let b = Box_::new("r14");
+    let own = b.dir.join("nib-own");
+    fs::write(&own, format!("#!/bin/sh\nexport NIB_WAKE_BIN={}\nexec {} \"$@\"\n", own.display(), env!("CARGO_BIN_EXE_nib"))).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+    b.run(&b.home(), Some("cheap"), &["-n", "ds", "first"]);
+    b.older("ds");
+    let mut c = b.nib(&b.home(), Some("cheap"), &["-n", "ds", "[self-wake] check"]);
+    c.env("NIB_WAKE_BIN", &own).env("NIB_WAKE_FIRE", "1").env("NIB_STATE_DIR", b.home().join(".nib")).env("NIB_ROOT", b.home());
+    assert!(c.output().unwrap().status.success());
+    // From then on the advisor's shell reaches it too, on its own model.
+    b.config(&b.dir.join("advisor-root"), "good");
+    let (ok, out) = b.inside_advisor(&["-n", "ds", "SECOND"]);
+    assert!(ok && b.lines("calls") == ["cheap", "cheap", "cheap"], "{:?} {out}", b.lines("calls"));
+}
+
+#[test]
+fn r15_a_due_wake_is_not_used_up_by_a_shell_that_cannot_start_the_agent() {
+    let b = Box_::new("r15");
+    b.run(&b.home(), Some("good"), &["-n", "w", "first"]);
+    b.older("w");
+    let wake = b.agent("w").join("wake.json");
+    fs::write(&wake, r#"{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"check build","set_at_ms":1,"token":"t"}"#).unwrap();
+    b.run(&b.home(), Some("cheap"), &["__reap"]);
+    let log = || fs::read_to_string(b.agent("w").join("out/nib.log")).unwrap_or_default();
+    b.wait("the attempt", || b.lines("calls").len() > 1 || log().contains("last ran on"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b.lines("calls").len() > 1 || wake.exists(), "not run and no wake left: {}", log());
+}
+
+#[test]
+fn r16_an_older_agent_with_a_damaged_meter_does_not_take_the_senders_model() {
+    let b = Box_::new("r16");
+    b.run(&b.home(), Some("good"), &["-n", "w", "first"]);
+    b.older("w");
+    fs::write(b.agent("w").join("meta.json"), "{\"model\":\"go").unwrap();
+    let (_, out) = b.try_run(Some("cheap"), &["-n", "w", "SECOND"]);
+    let start = fs::read_to_string(b.agent("w").join("start.json")).unwrap_or_default();
+    assert!(!b.lines("calls").contains(&"cheap".to_string()), "ran on the sender's model, recorded for good: {} {out}", start.contains("cheap"));
+}
+
+/// The case from the incident: an agent crashed, and a supervisor that works in another project
+/// with a cheap model in its environment brings it back.
+#[test]
+fn a_crashed_agent_comes_back_on_its_own_root_launcher_and_model() {
+    for older in [false, true] {
+        let b = Box_::new(if older { "back-old" } else { "back" });
+        let (root, launcher) = advisor(&b);
+        let text = fs::read_to_string(&launcher).unwrap();
+        fs::write(&launcher, text.replace("exec ", &format!("echo \"$NIB_ROOT\" >>{}/launched\nexec ", b.dir.display()))).unwrap();
+        if older {
+            let _ = fs::remove_file(b.agent("advisor").join("start.json")); // known from the registry only
+        }
+        b.row(|v| {
+            v["status"] = "running".into();
+            v["pid"] = 99_999_999.into();
+        });
+        fs::write(b.agent("advisor").join("wake.json"), r#"{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"go on","set_at_ms":1,"token":"t"}"#).unwrap();
+        let mut c = b.nib(&b.home(), Some("cheap"), &["__reap"]);
+        assert!(c.env("NIB_ROOT", b.home()).env("NIB_STATE_DIR", b.home().join(".nib")).status().unwrap().success());
+        b.wait("the agent to come back", || b.lines("calls").len() == 2);
+        assert_eq!(b.lines("calls"), ["good", "good"]);
+        assert_eq!(b.lines("launched"), [root.display().to_string()], "started through its own launcher, once");
+        let meta = fs::read_to_string(b.agent("advisor").join("meta.json")).unwrap();
+        assert!(meta.contains(r#""model":"good""#), "{meta}");
+    }
+}
+
+#[test]
+fn an_agent_created_in_a_project_stays_reachable_there() {
+    let b = Box_::new("proj");
+    let project = b.dir.join("project");
+    fs::create_dir_all(project.join(".nib")).unwrap();
+    fs::remove_dir_all(b.home().join(".nib")).unwrap(); // ~/.nib not in use yet
+    b.run(&project, Some("good"), &["-n", "review", "in the project"]);
+    fs::create_dir_all(b.home().join(".nib")).unwrap();
+    b.run(&b.home(), Some("good"), &["-n", "review", "at home"]);
+    b.run(&project, Some("good"), &["-n", "review", "SECOND"]);
+    let t = fs::read_to_string(project.join(".nib/agents/review/transcript.jsonl")).unwrap();
+    assert!(t.contains("SECOND") && !b.transcript("review").contains("SECOND"));
+}
+
+#[test]
+fn a_model_that_never_answers_does_not_stay() {
+    let b = Box_::new("typo");
+    b.run(&b.home(), Some("good"), &["-n", "w", "first"]);
+    let (ok, _) = b.try_run(None, &["-m", "typo", "model_cmd=/nonexistent/model", "-n", "w", "SECOND"]);
+    assert!(!ok);
+    b.run(&b.home(), None, &["-n", "w", "THIRD"]);
+    let meta = fs::read_to_string(b.agent("w").join("meta.json")).unwrap();
+    assert!(meta.contains(r#""model":"good""#) && b.lines("calls") == ["good", "good"], "{meta}");
+}
+
+#[test]
+fn a_copied_project_has_its_own_agents() {
+    let b = Box_::new("copy");
+    let (one, two) = (b.dir.join("one"), b.dir.join("two"));
+    b.config(&one, "good");
+    let run = |p: &Path, text: &str| {
+        let o = b.nib(p, None, &["-n", "w", text]).env("NIB_ROOT", p).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    run(&one, "first");
+    assert!(Command::new("cp").arg("-r").args([&one, &two]).status().unwrap().success());
+    b.config(&two, "good");
+    run(&two, "SECOND");
+    let start = fs::read_to_string(two.join(".nib/agents/w/start.json")).unwrap();
+    assert!(start.contains(&*two.to_string_lossy()) && !start.contains(&*one.to_string_lossy()), "{start}");
 }
