@@ -11223,6 +11223,7 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
 const NIB_GITIGNORE: &str = "# nib runtime state is not versioned; the generated AGENTS.md is.
 agents/
 agents.jsonl
+agents_md_noticed
 config.json
 prompt.md
 ops/
@@ -11240,17 +11241,68 @@ fn write_gitignore_in(state_dir: &Path) {
     }
 }
 
-/// Write `.nib/AGENTS.md` inside `state_dir` on first use. A file that exists is never touched.
+/// sha256 of every earlier text of docs/default-agents.md (trimmed), oldest first. When the manual
+/// changes, `stock_manual_history_is_complete` fails until its former hash is added here.
+const OLD_NIB_AGENTS_MD: &[&str] = &[
+    "b9544de09a66a9f42d18178bc0e05e492e7fe70946ba73d3db63afe61ae74f91", // v0.2.9
+    "eec5bba4e59b4f1ccc3340f707304bcd850d4e00fec3dd4478f04f099a2d02eb",
+    "90de30cab19835b3cdf0d42a81e80caf0d284fd513f9c8a86dad06959f2366e7",
+    "85dc574427a9a72e0be9a061f7d2d518ca748c4dd4167d248ffd2117965202be",
+    "8883ed53d67b64c54e90398b6a44a740b0946902bc474bff030e09535d92c91a", // v0.2.10 to v0.2.15
+    "dbad18f997c0ac1aae3a4522218369ae6e4f1a55322d917fb1c0bb65bd23eb50",
+    "0f75c6cc9ca4feeafa1888d2240af5c3a3975b7c6ef552fd310a79eaf39c3042",
+    "fc15ab5e39110f466dfcdd09fc126ebcf06e5c72a112ea5a3fcf79157c52377a", // v0.3.0
+    "baf6040ff766738f8e51c68d22d135a27eb15fb98c1bfa489778047a4e4ca363", // v0.3.1 to v0.3.2
+    "7478e5ff1fe942d9de4847190d2d97e98346bdcfb6091f6ba84c731ebebbbc67", // v0.3.3 to v0.3.8
+    "85ac36aae16cc1face48cf5799eed6463c867bcaf474482d1ab2b020d1c18162", // v0.3.9 to v0.3.19
+    "aedeb10a32163df83c8a6eb525b4fc8a980812cff4f91ce1e4bc35e2cf1bae4c",
+    "75aab127dedc17f3b178fffd4c430c3db42c98e28829d962b8447bd35d43c620", // v0.3.20
+    "e5cc2a8803e1608ee24b7dff31c0425f3a08c8eb99df1bad2351b9179e2562f2", // v0.3.21 to v0.3.22
+    "291b4616917dca4f13e919fe34af70721545c77fb65eb8a35a169013709b2625",
+];
+
+/// Write `.nib/AGENTS.md` inside `state_dir` on first use, and renew it when it is still the untouched
+/// text of an earlier nib: otherwise the agent gets old and new rules together. An edited file is
+/// never touched; when it still holds nib's old intro, that is said once per new manual.
 fn write_nib_agents_md_in(state_dir: &Path) {
     write_gitignore_in(state_dir);
     let p = state_dir.join("AGENTS.md");
-    if p.exists() {
-        return; // never clobber a project's edits
+    if !p.exists() {
+        let _ = fs::create_dir_all(state_dir);
+        let _ = fs::write(p, NIB_AGENTS_MD);
+        return;
     }
-    if let Some(d) = p.parent() {
-        let _ = fs::create_dir_all(d);
+    renew_nib_agents_md(&p, &state_dir.join("agents_md_noticed"));
+}
+
+fn renew_nib_agents_md(p: &Path, noticed: &Path) {
+    // A link leads to a file that someone keeps elsewhere: not nib's to replace.
+    if fs::symlink_metadata(p).map_or(true, |m| m.is_symlink()) {
+        return;
     }
-    let _ = fs::write(p, NIB_AGENTS_MD);
+    let Ok(text) = fs::read_to_string(p) else {
+        return;
+    };
+    if text.trim() == NIB_AGENTS_MD.trim() {
+        return;
+    }
+    let hash = |t: &str| sha256_hex(t.replace("\r\n", "\n").trim().as_bytes());
+    if OLD_NIB_AGENTS_MD.contains(&hash(&text).as_str()) {
+        if write_atomic(p, NIB_AGENTS_MD) {
+            eprintln!("nib: {} was the unedited manual of an earlier version; renewed", p.display());
+        }
+        return;
+    }
+    let now = hash(NIB_AGENTS_MD);
+    if text.contains("You are running in `nib`, a harness with")
+        && fs::read_to_string(noticed).ok().as_deref() != Some(now.as_str())
+    {
+        write_atomic(noticed, &now);
+        eprintln!(
+            "nib: {} is an edited copy of nib's manual and stays as it is; the current text is docs/default-agents.md in the nib repository",
+            p.display()
+        );
+    }
 }
 
 #[allow(dead_code)]
@@ -13027,6 +13079,11 @@ fn setup_agent_env(root: &Path, state_dir: &Path, name: &str) {
     }
     apply_agent_env(root, state_dir, name, |k, v| env::set_var(k, v));
     write_nib_agents_md_in(state_dir);
+    // With the state elsewhere, a manual that an earlier nib left in the project is read too.
+    let project = root.join(".nib/AGENTS.md");
+    if project.is_file() && state_dir != root.join(".nib") {
+        renew_nib_agents_md(&project, &state_dir.join("agents_md_noticed"));
+    }
     let _ = env::set_current_dir(root);
 }
 
@@ -15844,6 +15901,57 @@ mod tests {
         fs::write(&p, "# my rules\n").unwrap();
         write_nib_agents_md(&tmp.0);
         assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
+    }
+
+    #[test]
+    fn stock_manual_history_is_complete() {
+        const CURRENT: &str = "e2cc5c13ec841884f7f5eb2d00dadfa6f086fbfda058859c2494b2e843cad72a";
+        let now = sha256_hex(NIB_AGENTS_MD.replace("\r\n", "\n").trim().as_bytes());
+        assert_eq!(
+            now, CURRENT,
+            "docs/default-agents.md changed: add the old CURRENT to the end of OLD_NIB_AGENTS_MD and put the new hash here"
+        );
+        assert!(!OLD_NIB_AGENTS_MD.contains(&CURRENT));
+    }
+
+    #[test]
+    fn an_unedited_old_manual_is_renewed_and_an_edited_one_is_kept() {
+        let old = include_str!("../tests/fixtures/default-agents-v0.3.15.md");
+        let tmp = TempDir::new("renew-manual");
+        let p = tmp.0.join("AGENTS.md");
+        let notice = tmp.0.join("agents_md_noticed");
+        for text in [old.to_string(), old.replace("\r\n", "\n").replace('\n', "\r\n")] {
+            fs::write(&p, text).unwrap();
+            write_nib_agents_md_in(&tmp.0);
+            assert_eq!(fs::read_to_string(&p).unwrap(), NIB_AGENTS_MD);
+        }
+        assert!(!notice.exists());
+
+        #[cfg(unix)]
+        {
+            let kept = tmp.0.join("kept-elsewhere.md");
+            fs::write(&kept, old).unwrap();
+            fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(&kept, &p).unwrap();
+            write_nib_agents_md_in(&tmp.0);
+            assert!(fs::symlink_metadata(&p).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&kept).unwrap(), old);
+            fs::remove_file(&p).unwrap();
+        }
+
+        // One added rule: the file is the user's now. Said once, not again.
+        let edited = format!("{old}\n- my own rule\n");
+        fs::write(&p, &edited).unwrap();
+        write_nib_agents_md_in(&tmp.0);
+        assert_eq!(fs::read_to_string(&p).unwrap(), edited);
+        assert!(notice.is_file());
+
+        // Rules without nib's text: nothing to say.
+        fs::remove_file(&notice).unwrap();
+        fs::write(&p, "# my rules\n").unwrap();
+        write_nib_agents_md_in(&tmp.0);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# my rules\n");
+        assert!(!notice.exists());
     }
 
     /// The built-in `.nib/AGENTS.md` ships in the public repo and is written into every
