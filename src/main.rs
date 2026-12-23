@@ -3892,8 +3892,14 @@ fn load_config_env_in(
     }
     let mut ctx_win_explicit = false;
     let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
+    let mut damaged = false;
     for f in files {
-        if let Ok(s) = fs::read_to_string(&f) {
+        let read = fs::read_to_string(&f);
+        damaged |= match &read {
+            Ok(s) => !serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        };
+        if let Ok(s) = read {
             match serde_json::from_str::<Value>(&s) {
                 Ok(v) => {
                     if let Some(o) = v.as_object() {
@@ -3995,6 +4001,9 @@ fn load_config_env_in(
     }
     if max_turns_explicit {
         c["_explicit_max_turns"] = json!(true);
+    }
+    if damaged {
+        c["_config_damaged"] = json!(true);
     }
     let custom_providers = load_providers_txt(home);
     resolve_provider_with(
@@ -6796,6 +6805,19 @@ const MEMORY_COPIES_KEPT: usize = 3;
 /// When a copy saved before a cut was made, from its name; None for any other file.
 fn memory_copy_ms(name: &str) -> Option<u64> {
     name.strip_prefix("transcript.pre_cold_")?.strip_suffix(".jsonl")?.parse().ok()
+}
+
+/// Room for the copies in bytes, None = never delete. Not set = the built-in size. What nib cannot
+/// read may have meant "never", so then it deletes nothing and says why.
+fn memory_copies_limit(cfg: &Value) -> Result<Option<u64>, String> {
+    if cfg["_config_damaged"].as_bool() == Some(true) {
+        return Err("a config.json cannot be read".into());
+    }
+    let mb = match cfg.get("memory_copies_mb") {
+        None => MEMORY_COPIES_MB,
+        Some(v) => v.as_f64().ok_or_else(|| format!("memory_copies_mb is {v}, not a number"))?,
+    };
+    Ok((mb > 0.0).then_some((mb * 1e6) as u64))
 }
 
 /// Remove the oldest of these copies beyond `max_bytes`. Gives their number and size.
@@ -9989,12 +10011,15 @@ impl Agent {
                 "backup": cold.as_ref().map(|c| c.1.clone()).or_else(|| (window_saved && window_backup.exists()).then(|| window_backup.display().to_string()))
             }),
         );
-        let max_mb = self.cfg["memory_copies_mb"].as_f64().unwrap_or(MEMORY_COPIES_MB);
-        if max_mb > 0.0 {
-            let (files, bytes) = remove_old_memory_copies(&self.dir, (max_mb * 1e6) as u64);
-            if files > 0 {
-                self.event("memory_copies_removed", json!({"files": files, "bytes": bytes, "limit_mb": max_mb}));
+        match memory_copies_limit(&self.cfg) {
+            Ok(Some(max)) => {
+                let (files, bytes) = remove_old_memory_copies(&self.dir, max);
+                if files > 0 {
+                    self.event("memory_copies_removed", json!({"files": files, "bytes": bytes, "limit_bytes": max}));
+                }
             }
+            Ok(None) => {}
+            Err(why) => eprintln!("nib: {why}; the saved copies of the memory (transcript.pre_cold_*.jsonl) are all kept"),
         }
         self.adopt_current_system_prompt();
     }
@@ -27536,6 +27561,35 @@ Keep builds green.
             assert_eq!(old, want, "{tag}");
             assert!(others.iter().all(|f| dir.join(f).exists()), "{tag}: only its own copies");
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_limit_nib_cannot_read_deletes_no_copy() {
+        let left = |tag: &str, set: &dyn Fn(&mut Agent)| {
+            let (dir, mut a) = full_agent(&format!("copies-{tag}"), 40_000, "ORDER", 140);
+            for i in 1..9 {
+                // 240 MB together, as sparse files.
+                fs::File::create(dir.join(format!("transcript.pre_cold_{i}.jsonl"))).unwrap().set_len(30_000_000).unwrap();
+            }
+            set(&mut a);
+            assert!(a.auto_handoff_if_over_cap());
+            let left = (1..9).filter(|i| dir.join(format!("transcript.pre_cold_{i}.jsonl")).exists()).count();
+            let _ = fs::remove_dir_all(&dir);
+            left
+        };
+        assert_eq!(left("missing", &|_| ()), 6, "not set: 200 MB");
+        for (i, v) in [json!("0"), json!(false), Value::Null, json!("50 MB"), json!(-1), json!([])].into_iter().enumerate() {
+            assert_eq!(left(&format!("odd{i}"), &|a| a.cfg["memory_copies_mb"] = v.clone()), 8, "{v}");
+        }
+        // The whole file cannot be read: what it says about the copies is not known.
+        for (i, raw) in [&b"{\"memory_copies_mb\": 0,}"[..], b"\xff{\"memory_copies_mb\": 0}", b"[]"].into_iter().enumerate() {
+            let tmp = TempDir::new(&format!("copies-cfg{i}"));
+            fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+            fs::write(tmp.0.join(".nib/config.json"), raw).unwrap();
+            let loaded = load_config_env_in(&tmp.0, &tmp.0.join(".nib"), None, &[], &|_| None);
+            let win = json!(40_000);
+            assert_eq!(left(&format!("cfg{i}"), &|a| { a.cfg = loaded.clone(); a.cfg["context_window"] = win.clone(); }), 8, "{}", String::from_utf8_lossy(raw));
         }
     }
 
