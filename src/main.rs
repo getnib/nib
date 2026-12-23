@@ -12357,7 +12357,7 @@ fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
     wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
 }
 
-/// Start one wake firing in the background: `nib -n NAME "[self-wake] ..."` with
+/// Start one wake firing in the background: `nib -n NAME @inbox/msg-<ms>.md` with
 /// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
 fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
     let dir = agents_dir_in(state_dir).join(name);
@@ -12402,7 +12402,12 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
             cmd.arg("-m").arg(m);
         }
     }
-    cmd.arg(wake_msg)
+    // Same as run_wake_wait: argv carries the inbox file, not the text.
+    let arg = match write_inbox_msg(&dir, wake_msg) {
+        Some(p) => format!("@{}", p.display()),
+        None => wake_msg.to_string(), // better a visible reason than a lost wake
+    };
+    cmd.arg(arg)
         .current_dir(rec_root.as_deref().unwrap_or(root))
         .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
         .env("NIB_WAKE_FIRE", "1")
@@ -28441,12 +28446,17 @@ Keep builds green.
         let mut fired = String::new();
         for _ in 0..100 {
             fired = fs::read_to_string(&args_file).unwrap_or_default();
-            if fired.contains("[self-wake] do thing") {
+            if fired.contains(".md") {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(fired.trim(), "-n woken [self-wake] do thing", "launcher args: {fired:?}");
+        let file = fired
+            .trim()
+            .strip_prefix("-n woken @")
+            .unwrap_or_else(|| panic!("launcher args: {fired:?}"));
+        assert!(!file.contains(' '), "launcher args: {fired:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), "[self-wake] do thing");
     }
 
     fn cold_agent(tag: &str, cfg: Value, idle_ms: u64) -> (std::path::PathBuf, Agent) {
