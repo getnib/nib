@@ -6121,8 +6121,62 @@ fn recent_notes_ms(dir: &Path) -> Option<u64> {
 /// The provider keeps a prompt cached for one hour.
 const PROMPT_CACHE_MS: u64 = 60 * 60 * 1000;
 /// Below this a cold read costs well under a cent; shortening is not worth a lost detail.
-const COLD_WAKE_MIN_TOKENS: u64 = 40_000;
-const COLD_WAKE_KEEP_TOKENS: usize = 20_000;
+const COLD_WAKE_MIN_TOKENS: u64 = 80_000;
+const COLD_WAKE_KEEP_TOKENS: usize = 60_000;
+/// Room for the dropped messages of others, and for each of them.
+const COLD_WAKE_MESSAGES_CHARS: usize = 32_000;
+const COLD_WAKE_MESSAGE_CHARS: usize = 1_500;
+const EARLIER_HEAD: &str = "[earlier messages to you, oldest first, shortened by nib; orders and rules in them still hold unless a later message changed them]";
+const EARLIER_SEP: &str = "\n\n---\n";
+
+/// Size of a message as the model reads it: an image is some 1,500 tokens, not its base64 text.
+fn read_chars(m: &Value) -> usize {
+    match m["content"].as_array() {
+        Some(parts) => parts
+            .iter()
+            .map(|p| if p["type"] == "image_url" { 6_000 } else { p.to_string().len() })
+            .sum(),
+        None => m.to_string().len(),
+    }
+}
+
+/// The messages of others among `dropped`, newest first until the room is used, given back oldest
+/// first. An agent can search the saved transcript for a path it misses, but not for an order it no
+/// longer knows it was given. The block of an earlier cut is carried on.
+fn earlier_messages(dropped: &[Value]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    for m in dropped.iter().rev().filter(|m| m["role"] == "user") {
+        let Some(text) = m["content"].as_str() else {
+            continue; // an image
+        };
+        let parts: Vec<&str> = match text.strip_prefix(EARLIER_HEAD) {
+            Some(rest) => rest.split(EARLIER_SEP).collect(),
+            None => vec![text],
+        };
+        for t in parts.into_iter().rev().map(str::trim).filter(|t| !t.is_empty()) {
+            let own = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
+            if own.iter().any(|p| t.starts_with(p)) || !seen.insert(truncate_head(t, 300).to_string()) {
+                continue;
+            }
+            let short = truncate(t, COLD_WAKE_MESSAGE_CHARS);
+            size += short.len();
+            if size > COLD_WAKE_MESSAGES_CHARS {
+                break;
+            }
+            out.push(short);
+        }
+        if size > COLD_WAKE_MESSAGES_CHARS {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.reverse();
+    Some(format!("{EARLIER_HEAD}{EARLIER_SEP}{}", out.join(EARLIER_SEP)))
+}
 const COLD_WAKE_NOTES_CHARS: usize = 12_000;
 
 /// Time of the last model reply in events.jsonl (reads the tail only).
@@ -8935,7 +8989,7 @@ impl Agent {
             return false;
         }
         let min_ctx = self.cfg["cold_wake_min_tokens"].as_u64().unwrap_or(COLD_WAKE_MIN_TOKENS);
-        let chars: usize = self.msgs.iter().map(|m| m.to_string().len()).sum();
+        let chars: usize = self.msgs.iter().map(read_chars).sum();
         if ((chars / 4) as u64) < min_ctx {
             return false;
         }
@@ -9052,7 +9106,7 @@ impl Agent {
             _ => self.msgs.len(),
         };
         for (i, m) in self.msgs.iter().enumerate().skip(start).rev() {
-            let s = m.to_string().len();
+            let s = read_chars(m);
             if i < unanswered && !tail.is_empty() && size + s > tail_budget {
                 break;
             }
@@ -9060,6 +9114,15 @@ impl Agent {
             size += s;
         }
         tail.reverse();
+        let first_kept = self.msgs.len() - tail.len();
+        let earlier = cold.as_ref().and_then(|_| {
+            let dropped: Vec<Value> = self.msgs[start..first_kept]
+                .iter()
+                .filter(|m| Some(*m) != first_user.as_ref())
+                .cloned()
+                .collect();
+            earlier_messages(&dropped)
+        });
         // If the original first user message is already in the kept tail, don't
         // add a second copy (and the tail alone owns the budget).
         if let (Some(fu), Some(orig)) = (kept_fu.as_ref(), first_user.as_ref()) {
@@ -9089,6 +9152,10 @@ impl Agent {
             new_msgs.push(json!({"role": "user", "content": format!(
                 "[nib] You were away for {idle_min} minutes, so your memory was no longer free to read. nib shortened it from {} to about {} tokens before this turn{}. Nothing is lost: the full transcript is {backup}; search it with grep when you need a detail.\n\n{notes_text}",
                 self.ctx, size / 4, task_note)}));
+            if let Some(text) = earlier {
+                size += text.len();
+                new_msgs.push(json!({"role": "user", "content": text}));
+            }
         } else {
         new_msgs.push(json!({"role": "user", "content": format!(
             "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
@@ -16237,7 +16304,7 @@ mod tests {
 
     #[test]
     fn stock_manual_history_is_complete() {
-        const CURRENT: &str = "5e92a772b7d48dfeaa31bd20d98c8982bd271d699826c4e195aa3e1b5b13f89a";
+        const CURRENT: &str = "77f9040ca4e802f0b9ef968a5dd35bb6232546e6eba72932195a86adf45b5e70";
         let now = sha256_hex(NIB_AGENTS_MD.replace("\r\n", "\n").trim().as_bytes());
         assert_eq!(
             now, CURRENT,
@@ -26146,7 +26213,7 @@ Keep builds green.
             json!({"role": "system", "content": "sys"}),
             json!({"role": "user", "content": "TASK: keep the books"}),
         ];
-        for i in 0..200 {
+        for i in 0..400 {
             msgs.push(json!({"role": "assistant", "content": format!("step {i} {}", "w ".repeat(600))}));
         }
         msgs.push(json!({"role": "user", "content": "NEW MESSAGE: what is the total?"}));
@@ -26172,7 +26239,7 @@ Keep builds green.
         let last = a.last_turn_ms();
         assert!(a.compact_before_cold_read(last));
         let text = transcript_to_jsonl(&a.msgs);
-        assert!(text.len() / 4 < 25_000, "{}", text.len() / 4);
+        assert!(text.len() / 4 < 65_000, "{}", text.len() / 4);
         assert_eq!(a.msgs[0]["content"], "sys");
         assert!(text.contains("TASK: keep the books") && text.contains("total so far: 42 dollars"));
         assert_eq!(
@@ -26193,6 +26260,41 @@ Keep builds green.
         assert!(fs::read_to_string(dir.join("events.jsonl"))
             .unwrap()
             .contains("cold_wake_compact"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orders_from_before_the_cut_stay_known_also_after_a_second_cut() {
+        let (dir, mut a) = cold_agent("cold-orders", json!({}), 61 * 60_000);
+        let fill = |a: &mut Agent, tag: &str| {
+            for i in 0..300 {
+                a.msgs.push(json!({"role": "assistant", "content": format!("{tag} {i} {}", "w ".repeat(600))}));
+            }
+        };
+        a.msgs.insert(3, json!({"role": "user", "content": "RULE: at most 2 at a time"}));
+        a.msgs.insert(5, json!({"role": "user", "content": "[self-wake] look again"}));
+        a.msgs.insert(6, json!({"role": "user", "content": "RULE: at most 2 at a time"}));
+        fill(&mut a, "one");
+        assert!(a.sync_transcript() || a.save("running", None));
+        let last = a.last_turn_ms();
+        assert!(a.compact_before_cold_read(last));
+        let count = |a: &Agent, t: &str| transcript_to_jsonl(&a.msgs).matches(t).count();
+        assert_eq!((count(&a, "RULE: at most 2 at a time"), count(&a, "look again")), (1, 0));
+        a.msgs.push(json!({"role": "user", "content": "RULE: box nine stays off"}));
+        fill(&mut a, "two");
+        a.handoff_transcript(COLD_WAKE_KEEP_TOKENS * 4, Some((61, "x".into())));
+        assert_eq!((count(&a, "RULE: at most 2 at a time"), count(&a, "RULE: box nine stays off")), (1, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_screenshot_is_not_counted_as_text() {
+        let shot = json!({"role": "user", "content": [{"type": "text", "text": "shot"}, {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(900_000))}}]});
+        assert!(read_chars(&shot) < 7_000);
+        let (dir, mut a) = cold_agent("cold-shot", json!({}), 61 * 60_000);
+        a.msgs = vec![json!({"role": "user", "content": "TASK"}), shot, json!({"role": "assistant", "content": "seen"})];
+        let last = a.last_turn_ms();
+        assert!(!a.compact_before_cold_read(last), "a small memory with one screenshot stays whole");
         let _ = fs::remove_dir_all(&dir);
     }
 

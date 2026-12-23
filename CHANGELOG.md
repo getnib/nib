@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **The memory cut after a long rest keeps what others wrote to the agent:** in 42 real memories it lost 84% of the messages an agent had been sent, among them rules still in force; now 11%. The messages stay in shortened form, also through a second cut. nib now cuts above 80,000 tokens instead of 40,000 and keeps about 60,000 instead of 20,000; a screenshot counts as 1,500 tokens, not as its text. `cold_wake_min_tokens` and `cold_wake_compact: false` work as before.
 - **A wake is only gone when the agent has really started:** the timer and the reaper used to delete a due wake first and then run the start program. When that failed, refused the name or lost the message, the agent slept on with no wake. A due wake is now tried again after 5, 15 and 45 minutes; then `wake_failed` is recorded (#177).
 - **Agents no longer wake themselves every 45 minutes unless asked:** `require_wake_decision` is off by default. **Changed behaviour:** whoever wants the reminder and the 45-minute wake sets `NIB_REQUIRE_WAKE_DECISION=1`. When on, the wake is shown on the screen and not repeated after one that led to no work (#177).
 - **An update keeps waiting wakes:** a timer whose nib file was replaced starts the new file. Timers started by 0.3.22 or older still lose their wake at this update (#177).
