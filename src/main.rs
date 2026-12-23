@@ -1548,14 +1548,30 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-fn write_atomic(path: &Path, data: &str) {
+/// Replace a file in one step. False when it could not be written; the old file is then untouched.
+fn write_atomic(path: &Path, data: &str) -> bool {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("tmp{}", process::id()));
-    if fs::write(&tmp, data).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    let ok = fs::write(&tmp, data).is_ok() && fs::rename(&tmp, path).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
     }
+    ok
+}
+
+/// Append to a file that is `len` bytes long. When the write fails halfway (a full disk), the
+/// part that got in is cut off again, so the file never ends in half a line.
+fn append_or_undo(path: &Path, len: u64, data: &[u8]) -> bool {
+    let Ok(mut f) = fs::OpenOptions::new().append(true).open(path) else {
+        return false;
+    };
+    let ok = f.write_all(data).is_ok();
+    if !ok {
+        let _ = f.set_len(len);
+    }
+    ok
 }
 
 /// An exclusive lock on a file, created if needed and released on drop.
@@ -7619,20 +7635,18 @@ impl Agent {
             let can_append = !self.disk.is_empty()
                 && self.disk.ends_with('\n')
                 && fs::metadata(&tpath).is_ok_and(|m| m.len() == self.disk.len() as u64);
-            if can_append
-                && fs::OpenOptions::new()
-                    .append(true)
-                    .open(&tpath)
-                    .and_then(|mut f| f.write_all(delta.as_bytes()))
-                    .is_ok()
-            {
+            if can_append && append_or_undo(&tpath, self.disk.len() as u64, delta.as_bytes()) {
                 self.disk.push_str(&delta);
+                self.pending.clear();
             } else {
-                self.disk = transcript_to_jsonl(&self.msgs);
-                write_atomic(&tpath, &self.disk);
-                self.last_good_len = None;
+                let all = transcript_to_jsonl(&self.msgs);
+                if write_atomic(&tpath, &all) {
+                    self.disk = all;
+                    self.last_good_len = None;
+                    self.pending.clear();
+                }
+                // Not written (a full disk): the messages stay pending and the next save tries again.
             }
-            self.pending.clear();
         }
         readable
     }
@@ -7653,12 +7667,7 @@ impl Agent {
                 if prev_len == target_len {
                     return;
                 }
-                if fs::OpenOptions::new()
-                    .append(true)
-                    .open(&lg_path)
-                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[prev_len..]))
-                    .is_ok()
-                {
+                if append_or_undo(&lg_path, prev_len as u64, &self.disk.as_bytes()[prev_len..]) {
                     self.last_good_len = Some(target_len);
                     return;
                 }
@@ -7672,18 +7681,17 @@ impl Agent {
             if !existing.is_empty()
                 && existing.ends_with('\n')
                 && self.disk.starts_with(&existing)
-                && fs::OpenOptions::new()
-                    .append(true)
-                    .open(&lg_path)
-                    .and_then(|mut f| f.write_all(&self.disk.as_bytes()[existing.len()..]))
-                    .is_ok()
+                && append_or_undo(
+                    &lg_path,
+                    existing.len() as u64,
+                    &self.disk.as_bytes()[existing.len()..],
+                )
             {
                 self.last_good_len = Some(target_len);
                 return;
             }
         }
-        write_atomic(&lg_path, &self.disk);
-        self.last_good_len = Some(target_len);
+        self.last_good_len = write_atomic(&lg_path, &self.disk).then_some(target_len);
     }
 
     /// Bring the transcript file up to date, then write the meter and the

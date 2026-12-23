@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - **Finish check for one-shot runs (`finish_check`, `NIB_FINISH_CHECK`; `0` = off, the default):** when a one-shot run that used tools wants to end, nib sends the model back this many times. The message repeats the task text and asks for a command per requirement that would show it if the requirement were not met, with the expected outcome taken from the task instead of from the model's own work. When the task is about a kind of fault and not one exact place, it also asks for every other place where the same can happen, and for proof that the uses that must keep working still work. It is skipped when less than 5% of `deadline_s` (at least 60 s) is left. Events: `finish_check` (seconds left), and `finish_check` in the `stop` event (turns and seconds used after it). Tests: `finish_check_sends_a_one_shot_run_back_once_with_the_task`, `finish_check_stays_out_of_the_way`.
+- **A full disk no longer ends a run:** when a transcript write stopped halfway, nib kept half a line in `transcript.jsonl`, read it back as a broken edit and stopped with "transcript.jsonl does not parse", or went back to an older copy. The half line is now cut off again, the new messages wait, and the next save writes them. Test: `tests/full_disk_transcript.rs`.
 
 ## v0.3.21 (2026-12-22)
 
