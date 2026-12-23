@@ -168,7 +168,11 @@ fn an_agent_stopped_as_documented_stays_stopped() {
     let h = Home::new("stop");
     let mut run = h.command("finished", &["-n", "a", "long work"]).env("SLOW", "30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     h.wait("the model call", 20, || h.calls() == 1);
-    assert!(Command::new("sh").args(["-c", &how.replace("<pid>", &run.id().to_string())]).status().unwrap().success());
+    // The pid from the registry, as documented: `run` only waits for the agent.
+    let rows = fs::read_to_string(h.0.join(".nib/agents.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    let pid = row["pid"].as_u64().filter(|p| *p > 1).unwrap();
+    assert!(Command::new("sh").args(["-c", &how.replace("<pid>", &pid.to_string())]).status().unwrap().success());
     let t = Instant::now();
     while run.try_wait().unwrap().is_none() {
         assert!(t.elapsed() < Duration::from_secs(10), "still running after `{how}`");
