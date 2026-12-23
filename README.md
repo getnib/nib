@@ -267,7 +267,7 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 3. `{root}/.agents/AGENTS.md`
 4. `{root}/AGENTS.md`
 5. `{cwd}/AGENTS.md`
-6. `.nib/AGENTS.md`, the short built-in intro to `nib` that it writes on first use ([`docs/default-agents.md`](docs/default-agents.md))
+6. `.nib/AGENTS.md`, the short built-in intro to `nib` that it writes on first use and renews while you have not edited it ([`docs/default-agents.md`](docs/default-agents.md))
 7. `.nib/agents/<name>/AGENTS.md`, this agent's rules
 
 All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.md`. `AGENTS_DEPTH` (default `3`) limits how many tiers load. The hierarchy reloads every step, so an edit takes effect at the next one.
