@@ -306,7 +306,7 @@ Memory & prompt cache:
   The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once.
   The per-turn cost line shows your memory size and what a late wake-up costs:
     memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)
-Stop an agent with: kill <pid>. Edit a transcript under its lock:
+Stop an agent with: kill -INT <pid>. Edit a transcript under its lock:
   flock .nib/agents/NAME/transcript.lock <command>"#;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
@@ -2285,6 +2285,89 @@ fn spawn_wake_timer(
         .spawn()
         .map_err(|e| format!("cannot spawn wake timer: {e}"))?;
     Ok(Some(child.id()))
+}
+
+/// The agent rests now and its wake could not be stored (full disk): without this nobody wakes it
+/// before somebody happens to run nib here. A small process of its own keeps trying. It gets the
+/// wake over stdin, because there may be no file to put it in.
+fn store_wake_later(root: &Path, state_dir: &Path, name: &str, at_ms: u64, reason: Option<&str>) {
+    if cfg!(test) {
+        return; // the test binary is not nib
+    }
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("__wake-store")
+        .current_dir(root)
+        .env("NIB_ROOT", root)
+        .env("NIB_STATE_DIR", state_dir)
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    let child = cmd.group().spawn();
+    #[cfg(windows)]
+    let child = cmd
+        .group()
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .spawn();
+    if let Ok(mut child) = child {
+        // Where things stand now: whatever comes later is a newer decision.
+        let dir = agents_dir_in(state_dir).join(name);
+        let events = fs::metadata(dir.join("events.jsonl")).map_or(0, |m| m.len());
+        let wake = read_wake_state(&dir).map(|w| w.token);
+        let doc = json!({"root": root, "state_dir": state_dir, "name": name, "at_ms": at_ms, "reason": reason, "nib": process::id(), "events": events, "wake": wake});
+        if let Some(mut stdin) = child.inner().stdin.take() {
+            let _ = stdin.write_all(doc.to_string().as_bytes());
+        }
+    }
+}
+
+const WAKE_STORE_PAUSE: Duration = Duration::from_secs(10);
+
+/// `nib __wake-store`: see `store_wake_later`. Ends when the wake is stored, when the agent ran
+/// again or has another wake (that decision is newer), or after a day.
+fn cmd_wake_store() -> i32 {
+    let mut text = String::new();
+    let _ = io::stdin().read_to_string(&mut text);
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return 1;
+    };
+    let path = |k: &str| PathBuf::from(doc[k].as_str().unwrap_or_default());
+    let (root, state_dir) = (path("root"), path("state_dir"));
+    let (name, at_ms) = (doc["name"].as_str().unwrap_or_default(), doc["at_ms"].as_u64().unwrap_or(0));
+    if validate_agent_name(name).is_err() {
+        return 1;
+    }
+    let dir = agents_dir_in(&state_dir).join(name);
+    let (nib, events) = (doc["nib"].as_i64().unwrap_or(0), doc["events"].as_u64().unwrap_or(0));
+    for _ in 0..24 * 360 {
+        thread::sleep(WAKE_STORE_PAUSE);
+        if json!(read_wake_state(&dir).map(|w| w.token)) != doc["wake"] || decided_since(&dir, events) {
+            return 0;
+        }
+        if alive(nib) {
+            continue; // it goes on, because a message arrived meanwhile
+        }
+        let at = at_ms.max(now_ms() as u64 + 1000);
+        if set_wake_state_in(&root, &state_dir, name, at, doc["reason"].as_str(), true, "stored_late").is_ok() {
+            return 0;
+        }
+    }
+    1
+}
+
+/// Did the agent start again, or decide to rest without a wake, after the first `from` bytes of its
+/// events.jsonl?
+fn decided_since(dir: &Path, from: u64) -> bool {
+    let raw = fs::read(dir.join("events.jsonl")).unwrap_or_default();
+    let new = raw.get(usize::try_from(from).unwrap_or(0)..).unwrap_or_default();
+    String::from_utf8_lossy(new)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|e| e["kind"] == "start" || (e["kind"] == "wake_decision" && e["decision"] == "none"))
 }
 
 fn sync_wake_to_meta_and_registry(
@@ -7159,6 +7242,7 @@ impl Agent {
             }
             Err(e) => {
                 self.event("auto_rearm_failed", json!({"why": why, "error": truncate(&e, 200)}));
+                store_wake_later(&self.root, &self.state_dir, &self.name, wake_at_ms, Some(&reason));
             }
         }
     }
@@ -9561,6 +9645,7 @@ impl Agent {
                                     ) {
                                         eprintln!("nib: {e}");
                                         self.event("wake_not_set", json!({"error": e}));
+                                        store_wake_later(&self.root, &self.state_dir, &self.name, *wake_at_ms, reason.as_deref());
                                     }
                                 }
                                 let include_secs = wake_at_ms.saturating_sub(now_u64) < 120_000;
@@ -11101,6 +11186,17 @@ fn open_agent_with_state(
             match read_transcript(&tpath, "") {
                 Err(why) => repair_transcript(&dir, &why).map(Some),
                 whole => whole,
+            }
+        }
+        // Emptied (`cat new > transcript.jsonl` on a full disk), not new: a fresh start removes both.
+        Ok(None)
+            if tpath.is_file()
+                && fs::metadata(dir.join(LAST_GOOD_TRANSCRIPT)).is_ok_and(|m| m.len() > 0) =>
+        {
+            let _lock = Flock::acquire(&dir.join("transcript.lock")).ok();
+            match read_transcript(&tpath, "") {
+                Ok(None) => repair_transcript(&dir, "it is empty").map(Some),
+                changed => changed,
             }
         }
         whole => whole,
@@ -14072,6 +14168,10 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
     a.push_msg(json!({"role": "user", "content": task_text}));
+    // An interrupt (Ctrl-C, `kill -INT`) stops the agent and it rests. Without this it counted as
+    // crashed, and the reaper resumed it a minute later. Not before here: starting does not look at it.
+    a.use_global_cancel = true;
+    install_sigint_handler();
     a.run()
 }
 
@@ -14812,6 +14912,7 @@ fn main() {
         Some("scaffold") => cmd_external("nib-scaffold", &args[1..]),
         Some("meter") => cmd_external("nib-meter", &args[1..]),
         Some("__wake-wait") => cmd_wake_wait(&root, &args[1..]),
+        Some("__wake-store") => cmd_wake_store(),
         Some("__reap") | Some("reap") => cmd_reap(&root, &args[1..]),
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
