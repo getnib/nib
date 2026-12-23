@@ -73,6 +73,7 @@ Runs the missed-wake reaper once and prints what changed (`reaped` / `crashed` /
 
 - **A dead pid is never `running`.** A `.nib/agents.jsonl` entry with `status: running` and a dead pid (a zombie counts as dead; a live `__wake-wait` timer does not keep it running) is `crashed` — distinct from `running`, `stopped` and `errored`. On read it is rewritten to `status: crashed`, `reason: died` (and `meta.json` the same, plus one `crashed` event). The reaper sets `status: crashed`, `reason: reaped`, `pid: null` in the registry line and `meta.json`, appends a `reaped` event, and logs `nib: reaped NAME (...)`.
 - **A message or due wake restarts a dead agent.** `nib -n NAME "msg"` for a crashed agent starts it again (it does not queue into the void); if the agent ran under its own launcher wrapper (`launcher` recorded from `NIB_WAKE_BIN`, e.g. `nib-wake-opus` for a `model_cmd` agent), the restart spawns through that wrapper, never plain `nib`. A due/overdue wake is delivered the same way.
+- **The end of a sender does not end the turn.** `nib -n NAME "msg"` starts the turn in a process of its own, shows its output and waits for it. `timeout`, Ctrl-C, a tool's time limit or a closed terminal ends only the waiting; the output so far is in `.nib/agents/NAME/out/restart-*.log`. To stop the agent itself, use its pid from the registry. `nib -p` runs stay part of their caller and end with it.
 - **Queued wakes are delivered.** If the reaped (or any other) agent still has a `wake.json` whose `__wake-wait` timer is gone: an overdue wake (`wake_at_ms <= now`) is cleared and fired now as `[self-wake] <reason>` (logged as `wake_fire`, `source: reap`); a future wake gets a new timer.
 - **Skipped when the host schedules wakes.** With `NIB_EXTERNAL_WAKE_SCHEDULER=1` the wake-timer checks are off (the external scheduler owns delivery); only stale statuses are reaped.
 - On a busy box, run `nib __reap` at boot/resume and from the watchdog.
@@ -147,12 +148,7 @@ A message never decides how a named agent runs. `agents/NAME/start.json` holds i
 | `NIB_AUTO_REARM_DELAY_S` | Delay in seconds for the auto-rearmed wake (default `120`; `auto_rearm_overflow_s`, default `1800`, after `context_overflow`). |
 | `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |
 | `NIB_WAKE_BIN` | Alternate wake timer executable. |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses the signed-in `claude`, `codex`, `agy` and `opencode` CLIs without a key. |
-| `NIB_CLAUDE_BIN`, `NIB_CODEX_BIN`, `NIB_AGY_BIN` | Override the subscription CLI binary (default `claude`, `codex`, `agy`). |
-| `NIB_CODEX_DIRECT` | `0`/`false`/`off` makes `codex/*` always use the `codex` CLI instead of the direct Responses API. |
-| `NIB_CODEX_RESPONSES_URL` | Endpoint for direct `codex/*` calls (same as `codex_responses_url`). |
-| `CODEX_AUTH_JSON_PATH`, `CODEX_HOME` | Where to find the Codex CLI sign-in (`auth.json`) for direct `codex/*` calls. |
-| `NIB_AGY_PERSISTENT` | `0`/`false`/`off` starts a fresh `agy` process every turn instead of a persistent one. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses a signed-in `opencode` CLI without a key. |
 | `NIB_TAIL_EFFORT`, `NIB_TAIL_EFFORT_TURN` | Env defaults for the `tail_effort` / `tail_effort_turn` settings. |
 | `NIB_COLOR` | `1` forces colour in the interactive session; `NO_COLOR` disables it. |
 | `NIB_QUIET` | Set (any value) to silence progress output in non-interactive runs. |

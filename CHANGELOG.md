@@ -10,6 +10,12 @@
   - The sender's `NIB_API_KEY` is not used for an agent that works with another server.
   - *Agents of an older nib* have no `start.json`. They take the setup, their project's or the sender's, that gives the model they last ran on. When neither does, only a model whose name says where it runs (Sail, OpenCode) is called. For any other the message is kept, a due wake is set again for 45 minutes later, no model is called and nib exits with 1, until their own launcher or `-m` starts them.
   - *Turn.* When nib was killed, its `model_cmd` program went on working beside the next turn. The next start, or the reaper, now ends it first (Linux), and only when the nib that started it is dead.
+- **Two false statements in the texts for agents:** the memory warning comes at 67%, not 80%, and the price list no longer names the claude, codex and agy backends that were removed in v0.3.6.
+- **A message may begin like a setting, an option or a file:** `RESULT=ok, merged`, `- item one` and `@name please look` were taken for a setting, an unknown option or a file, and the message was lost. Settings are written in small letters; one with spaces in it counts only when nib knows its name.
+- **A helper left behind by the model program no longer holds nib:** when the program (`model_cmd`) had ended or timed out but something it started kept its output open, nib waited without limit and answered no message. It now goes on when nothing has come for five seconds and logs `model_cmd_left_over`.
+- **Long Sail replies are not paid for several times:** a reply that was `in_progress` for 600 seconds was given up and sent again, up to eight times, while the old ones went on and were billed. nib now waits as long as `max_output_tokens` takes at 27 tokens a second (at least 600 seconds; `sail_in_progress_timeout_s` still wins), sends a stuck reply again once only, and records its id as `sail_abandoned` in `events.jsonl`. The limit for the queue (`sail_queue_timeout_s`) no longer ends a reply that has started.
+- **Unreachable code removed:** the claude/agy/codex command-line backends were refused since 2026-12-20 and could no longer be reached; their code and tests are gone. No change in behaviour: the model ids are refused with the same message.
+- **First start offers only models that work:** the model picker still listed signed-in Claude Code, Antigravity and Codex models first, although nib refuses them since v0.3.6. Pressing Enter saved such a model and every later run failed. They are no longer offered.
 
 ## v0.3.22 (2026-12-23)
 

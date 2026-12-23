@@ -144,7 +144,11 @@ fn the_lock_of_a_killed_process_is_free_at_once() {
     lab.script("model", &format!("cat >/dev/null; cd {}; echo x >> calls; [ $(wc -l < calls) = 1 ] && sleep 6; cat r1", lab.0.display()));
     let mut first = lab.send(&["question one"]);
     lab.until_call(1);
-    first.kill().unwrap();
+    // The agent's own nib; ending the sender does not end the turn.
+    let meter = std::fs::read_to_string(lab.0.join(".nib/agents/t/meta.json")).unwrap();
+    let pid = serde_json::from_str::<serde_json::Value>(&meter).unwrap()["pid"].as_u64().unwrap();
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::Kill).unwrap();
     first.wait().unwrap();
     let t = Instant::now();
     let text = out(lab.send(&["question two"]));

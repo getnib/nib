@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex,
+    Arc,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
@@ -145,6 +145,32 @@ fn child_wait(c: &mut SpawnedChild) -> io::Result<process::ExitStatus> {
     c.inner().wait()
 }
 
+/// How long nib waits for more output after a model program has ended.
+const MODEL_CMD_SILENCE: Duration = Duration::from_secs(5);
+
+/// Read a pipe in a thread of its own; what has come so far can be looked at any time.
+fn read_in_background<R: Read + Send + 'static>(
+    mut pipe: Option<R>,
+) -> (Arc<std::sync::Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = buf.clone();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 16 * 1024];
+        while let Some(p) = pipe.as_mut() {
+            match p.read(&mut chunk) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut b) = to.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    });
+    (buf, reader)
+}
+
 #[cfg(unix)]
 fn child_kill_group(c: &mut SpawnedChild) {
     if let Some(p) = rustix::process::Pid::from_raw(c.id() as i32) {
@@ -228,7 +254,7 @@ const PROMPT: &str = "You are an agent running in nib, a minimal loop: it sends 
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 67%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> --message-file msg.md &` and message it with `nib -n <name> --message-file msg.md` (or `--message-stdin`); keep message text out of argv so a shared word cannot match another process; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
@@ -243,7 +269,7 @@ const SINGLE_SHOT_PROMPT: &str = "You are an agent running in nib, a minimal loo
 
 Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in the working directory; default timeout is {timeout_s}s (pass timeout_s up to {max_timeout_s} or background=true for builds, installs, or long runs). background=true returns at once with a pid and a log file.
 
-Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
+Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 67%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
 After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Everything nib stores is under {nibdir}.
 
@@ -336,17 +362,8 @@ const PROVIDER_ENVS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands (bash) or image views (view_image) to execute next in the workspace. Every bash/python command or image view you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash","view_image"]},"command":{"type":"string","description":"Exact shell command to execute when name is \"bash\"."},"timeout_s":{"type":"integer"},"background":{"type":"boolean"},"path":{"type":"string","description":"Image file path (png, jpg, gif, webp) to inspect visually when name is \"view_image\"."}},"required":["name"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
-
-/// The same schema in the strict form `codex exec --output-schema` enforces: every
-/// property is required and allows no others, so the optional ones are nullable.
-const CODEX_BASH_TOOL_SCHEMA_JSON: &str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string \"\" whenever tool_calls is non-empty. Never put a bash or python command here to run it."},"tool_calls":{"type":"array","description":"Shell commands (bash) or image views (view_image) to execute next in the workspace. Every bash/python command or image view you want to run must go here with content \"\". Leave empty [] ONLY when the entire task is done.","items":{"type":"object","properties":{"name":{"type":"string","enum":["bash","view_image"]},"command":{"type":["string","null"],"description":"Exact shell command to execute when name is \"bash\"; null for view_image."},"timeout_s":{"type":["integer","null"]},"background":{"type":["boolean","null"]},"path":{"type":["string","null"],"description":"Image file path (png, jpg, gif, webp) to inspect visually when name is \"view_image\"; null for bash."}},"required":["name","command","timeout_s","background","path"],"additionalProperties":false}}},"required":["content","tool_calls"],"additionalProperties":false}"#;
-
-static AGY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static CLI_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 const DEFAULT_OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
 // Sail Research: flex tier runs only as background /v1/responses jobs that we poll.
@@ -362,262 +379,6 @@ const SAIL_FLEX_PRICES: (f64, f64, f64) = (0.05, 0.0, 0.15);
 const SAIL_PRICE_TTL: Duration = Duration::from_secs(3600);
 static SAIL_MODELS_CACHE: std::sync::Mutex<BTreeMap<String, (Instant, Value)>> =
     std::sync::Mutex::new(BTreeMap::new());
-
-const AGY_BRIDGE_AGENT_MD: &str = "---\nname: nib-bridge\ndescription: Stateless model relay for external tool execution.\ntools:\n  - read_file\n  - finish\nmainAgent: true\nsubagent: false\n---\nYou are a stateless model relay for external tool execution. Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. To run a shell command, call finish with tool_calls: [{\"name\":\"bash\",\"command\":\"...\"}] and content: \"\". To visually inspect an image file from the workspace, call finish with tool_calls: [{\"name\":\"view_image\",\"path\":\"...\"}] and content: \"\". Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n";
-
-const AGY_PLAIN_AGENT_MD: &str = "---\nname: nib-plain\ndescription: Stateless non-agentic model relay with zero built-in tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\nYou are a stateless non-agentic model relay with zero built-in tools. Respond directly to the user prompt.\n";
-
-const AGY_DENY_SETTINGS_JSON: &str = r#"{"toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"deny":["command(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SubBackend {
-    #[allow(dead_code)] // matched for historical routing; no longer constructed (backends removed)
-    Claude,
-    Agy,
-    Codex,
-}
-
-/// Prefix-verified CLI session handle reused across turns for prompt caching.
-#[derive(Clone, Debug, PartialEq)]
-struct SubCliSession {
-    backend: SubBackend,
-    model_key: String,
-    session_id: String,
-    sys_prompt: String,
-    synced_msgs: Vec<Value>,
-    cli_cum_usage: (u64, u64, u64),
-}
-
-struct SubCliParsed {
-    resp: Value,
-    session_id: Option<String>,
-    raw_usage: Value,
-}
-
-fn is_cli_auth_error(low: &str) -> bool {
-    low.contains("not logged in")
-        || low.contains("please login")
-        || low.contains("log in")
-        || low.contains("authentication required")
-        || low.contains("not authenticated")
-        || low.contains("unauthorized")
-        || low.contains("401")
-}
-
-enum PersistentTurnErr {
-    Interrupted,
-    TimedOut(u64),
-    Broken(String),
-    Exited {
-        code: Option<i32>,
-        stdout: String,
-        stderr: String,
-    },
-}
-
-/// Long-lived `agy --input-format stream-json --output-format stream-json` worker
-/// kept alive across turns to avoid per-turn CLI startup overhead.
-struct PersistentAgyProc {
-    key: String,
-    child: process::Child,
-    stdin: Option<process::ChildStdin>,
-    stdout_rx: mpsc::Receiver<Option<String>>,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
-}
-
-impl PersistentAgyProc {
-    fn spawn(cmd: &mut Command, key: String) -> Result<Self, String> {
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            let not_found = e.kind() == io::ErrorKind::NotFound;
-            format!("spawn_err:{not_found}:{e}")
-        })?;
-        let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "spawn_err:false:missing stdout pipe".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "spawn_err:false:missing stderr pipe".to_string())?;
-        let (tx, rx) = mpsc::channel::<Option<String>>();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = tx.send(None);
-                        break;
-                    }
-                    Ok(_) => {
-                        if tx.send(Some(line.clone())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = tx.send(None);
-                        break;
-                    }
-                }
-            }
-        });
-        let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buf = stderr_tail.clone();
-        thread::spawn(move || {
-            let mut r = stderr;
-            let mut chunk = [0u8; 4096];
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut b) = stderr_buf.lock() {
-                            b.extend_from_slice(&chunk[..n]);
-                            if b.len() > 16_384 {
-                                let excess = b.len() - 16_384;
-                                b.drain(..excess);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Self {
-            key,
-            child,
-            stdin,
-            stdout_rx: rx,
-            stderr_tail,
-        })
-    }
-
-    fn is_alive(&mut self) -> bool {
-        self.stdin.is_some() && matches!(self.child.try_wait(), Ok(None))
-    }
-
-    fn kill_now(&mut self) {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-
-    fn take_stderr_string(&self) -> String {
-        self.stderr_tail
-            .lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
-    }
-
-    fn clear_stderr(&self) {
-        if let Ok(mut b) = self.stderr_tail.lock() {
-            b.clear();
-        }
-    }
-
-    /// Sends one NDJSON user line and reads events until `{"event":"result",...}` or EOF.
-    /// Returns `(turn_stdout, process_exited_cleanly)`.
-    fn send_and_read_turn(
-        &mut self,
-        ndjson_line: &str,
-        timeout: Duration,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<(String, bool), PersistentTurnErr> {
-        if !self.is_alive() {
-            return Err(PersistentTurnErr::Broken(
-                "process exited before turn".into(),
-            ));
-        }
-        self.clear_stderr();
-        if let Some(ref mut sin) = self.stdin {
-            if let Err(e) = sin
-                .write_all(ndjson_line.as_bytes())
-                .and_then(|()| sin.flush())
-            {
-                self.kill_now();
-                return Err(PersistentTurnErr::Broken(format!("stdin write: {e}")));
-            }
-        } else {
-            return Err(PersistentTurnErr::Broken("stdin closed".into()));
-        }
-
-        let deadline = Instant::now() + timeout;
-        let mut turn_out = String::new();
-        loop {
-            if cancel() {
-                self.kill_now();
-                return Err(PersistentTurnErr::Interrupted);
-            }
-            if Instant::now() >= deadline {
-                self.kill_now();
-                return Err(PersistentTurnErr::TimedOut(timeout.as_secs()));
-            }
-            match self.stdout_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Some(line)) => {
-                    let is_result = serde_json::from_str::<Value>(line.trim())
-                        .ok()
-                        .and_then(|v| {
-                            v.get("event")
-                                .and_then(|e| e.as_str())
-                                .map(|s| s == "result")
-                        })
-                        .unwrap_or(false);
-                    turn_out.push_str(&line);
-                    if is_result {
-                        return Ok((turn_out, false));
-                    }
-                }
-                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let mut exit_code = None;
-                    for _ in 0..50 {
-                        match self.child.try_wait() {
-                            Ok(Some(st)) => {
-                                exit_code = st.code();
-                                break;
-                            }
-                            Ok(None) => thread::sleep(Duration::from_millis(10)),
-                            Err(_) => break,
-                        }
-                    }
-                    if exit_code.is_none() {
-                        let _ = self.child.kill();
-                        if let Ok(st) = self.child.wait() {
-                            exit_code = st.code();
-                        }
-                    }
-                    self.stdin.take();
-                    if exit_code == Some(0) && !turn_out.trim().is_empty() {
-                        return Ok((turn_out, true));
-                    }
-                    return Err(PersistentTurnErr::Exited {
-                        code: exit_code,
-                        stdout: turn_out,
-                        stderr: self.take_stderr_string(),
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
-    }
-}
-
-impl Drop for PersistentAgyProc {
-    fn drop(&mut self) {
-        self.stdin.take();
-        for _ in 0..50 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Subscription backends (Claude Code CLI, Antigravity CLI, Codex CLI) were REMOVED from the nib
 /// harness (the owner via Claude Code 2026-12-20): an advisor is its own subscription session run by its
@@ -644,29 +405,11 @@ fn removed_subscription_error(model: &str, name: &str) -> String {
     )
 }
 
-fn parse_subscription_model(_model: &str) -> Option<(SubBackend, String)> {
-    // Removed: see removed_subscription_model. Never return a subscription backend.
-    None
-}
-
 /// Pricing bookkeeping for ids that USED to be subscription seats (claude/*, agy/*, codex/*):
 /// historical ledgers and transcripts keep the `api_equivalent` cost basis and API-equivalent prices
 /// even though the backends themselves are removed and the ids are refused at call time.
 fn historically_subscription_model(model: &str) -> bool {
     removed_subscription_model(model).is_some()
-}
-
-fn normalize_agy_model(model: &str, effort: &str) -> String {
-    let eff = match effort.trim().to_ascii_lowercase().as_str() {
-        "low" | "medium" | "high" | "xhigh" => effort.trim().to_ascii_lowercase(),
-        _ => "high".to_string(),
-    };
-    match model.trim() {
-        m @ ("gemini-4-carbon" | "gemini-4-neon" | "claude-opus-5-5" | "claude-sonnet-5-5") => {
-            format!("{m}-{eff}")
-        }
-        other => other.to_string(),
-    }
 }
 
 fn parse_opencode_go_model(model: &str) -> Option<String> {
@@ -956,10 +699,7 @@ fn sail_response_to_chat(
     prices: (f64, f64, f64),
     latency_ms: u64,
 ) -> Result<Value, String> {
-    let mut acc = ResponsesStreamAcc::default();
-    let ev = json!({"type": "response.completed", "response": resp});
-    acc.feed(&ev, &mut |_| {}, &mut |_| {});
-    let mut v = acc.finish()?.value;
+    let mut v = responses_to_chat(resp);
     let mut reasoning = String::new();
     for item in resp["output"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if item["type"].as_str() != Some("reasoning") {
@@ -1428,8 +1168,7 @@ fn opencode_go_session_id(root: &Path, name: &str) -> String {
 
 fn provider_hint_env(model: &str) -> Option<&'static str> {
     let m = model.trim();
-    if m.is_empty() || parse_subscription_model(m).is_some() || parse_opencode_go_model(m).is_some()
-    {
+    if m.is_empty() || parse_opencode_go_model(m).is_some() {
         return None;
     }
     if m.contains('/') {
@@ -1878,7 +1617,9 @@ fn update_goal_state_in(
     };
 
     if let Some(ref g) = next_goal {
-        write_atomic(&dir.join(GOAL_FILE), &format!("{g}\n"));
+        if !write_atomic(&dir.join(GOAL_FILE), &format!("{g}\n")) {
+            return Err(format!("goal not saved: cannot write {} (disk full?)", dir.join(GOAL_FILE).display()));
+        }
     } else if let Err(e) = fs::remove_file(dir.join(GOAL_FILE)) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(format!("cannot remove {GOAL_FILE}: {e}"));
@@ -2709,11 +2450,7 @@ fn set_wake_state_in(
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    if let Some(prev) = read_wake_state(&dir) {
-        if let Some(pid) = prev.timer_pid {
-            kill_pid(pid);
-        }
-    }
+    let prev = read_wake_state(&dir);
     let now = now_ms() as u64;
     let wake_at = format_iso_utc(wake_at_ms, true);
     let clean_reason = reason
@@ -2729,7 +2466,13 @@ fn set_wake_state_in(
         token: token.clone(),
         timer_pid: None,
     };
-    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
+    if !write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string()) {
+        return Err(format!("no wake set: cannot write {} (disk full?)", dir.join(WAKE_FILE).display()));
+    }
+    // Only now: a wake that could not be replaced keeps its timer.
+    if let Some(pid) = prev.and_then(|w| w.timer_pid) {
+        kill_pid(pid);
+    }
 
     if allow_timer && !external_wake_scheduler_enabled() {
         match spawn_wake_timer(root, state_dir, name, wake_at_ms, &token) {
@@ -3711,9 +3454,6 @@ fn resolve_provider_with(
     let base = cfg["api_base"].as_str().unwrap_or("");
     let key_env = cfg["api_key_env"].as_str().unwrap_or("");
     let model = cfg["model"].as_str().unwrap_or("").to_string();
-    if parse_subscription_model(&model).is_some() {
-        return;
-    }
     if parse_opencode_go_model(&model).is_some() {
         if cfg["api_format"].as_str().unwrap_or("").is_empty() {
             cfg["api_format"] = json!("openai");
@@ -3976,6 +3716,14 @@ fn clamp_timeout(t: u64, remaining: Option<f64>, reserve: f64) -> u64 {
         Some(rem) => t.min((rem - reserve).max(10.0).floor() as u64),
         None => t,
     }
+}
+
+/// How long a Sail reply may be `in_progress` before it counts as stuck: the time to write
+/// `max_output_tokens` at 27 tokens a second, at least ten minutes. A setting wins.
+fn sail_in_progress_timeout_s(cfg: &Value) -> u64 {
+    cfg["sail_in_progress_timeout_s"].as_u64().unwrap_or_else(|| {
+        cfg["max_output_tokens"].as_u64().unwrap_or(16384).div_ceil(27).max(600)
+    })
 }
 
 /// Seconds kept in reserve for the wrap-up: 20s after the nudge was sent, else
@@ -5459,15 +5207,6 @@ fn parse_retry_after(val: Option<&str>) -> Option<u64> {
         .map(|s| s.clamp(1, 300))
 }
 
-fn is_transient_rate_limit(low: &str) -> bool {
-    low.contains("429")
-        || low.contains("rate limit")
-        || low.contains("rate_limit")
-        || low.contains("too many requests")
-        || low.contains("overloaded")
-        || low.contains("resource_exhausted")
-}
-
 fn validate_model_resp(v: Value) -> Result<Value, String> {
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let msg = err["message"]
@@ -5865,280 +5604,115 @@ fn parse_anthropic_sse<R: BufRead>(
     Ok((resp, was_cancelled))
 }
 
-enum ResponsesEventOutcome {
-    Continue,
-    Completed,
-    Error { message: String },
-}
-
-struct ResponsesParsed {
-    value: Value,
-}
-
-#[derive(Default)]
-struct ResponsesStreamAcc {
-    items_by_idx: BTreeMap<usize, Value>,
-    fallback_text: String,
-    completed: Option<Value>,
-    turn_state: Option<String>,
-}
-
-fn header_lookup_ci<'a>(headers: &'a Value, name: &str) -> Option<&'a Value> {
-    let obj = headers.as_object()?;
-    for (k, v) in obj {
-        if k.eq_ignore_ascii_case(name) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-impl ResponsesStreamAcc {
-    fn feed(
-        &mut self,
-        v: &Value,
-        on_text: &mut dyn FnMut(&str),
-        on_thinking: &mut dyn FnMut(&str),
-    ) -> ResponsesEventOutcome {
-        match v["type"].as_str().unwrap_or("") {
-            "codex.response.metadata" => {
-                if let Some(ts) = header_lookup_ci(&v["headers"], "x-codex-turn-state")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+/// A terminal Responses API object to the chat completion shape the loop reads.
+fn responses_to_chat(resp_obj: &Value) -> Value {
+    let output_items = resp_obj["output"].as_array().cloned().unwrap_or_default();
+    let mut texts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut reasoning_items = Vec::new();
+    for item in &output_items {
+        match item["type"].as_str().unwrap_or("") {
+            "reasoning" => {
+                if item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
                 {
-                    self.turn_state = Some(ts.to_string());
-                }
-                ResponsesEventOutcome::Continue
-            }
-            "response.output_text.delta" => {
-                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
-                    on_text(d);
-                    self.fallback_text.push_str(d);
-                }
-                ResponsesEventOutcome::Continue
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
-                    on_thinking(d);
-                }
-                ResponsesEventOutcome::Continue
-            }
-            "response.output_item.done" => {
-                if v["item"].is_object() {
-                    let idx = v["output_index"]
-                        .as_u64()
-                        .unwrap_or(self.items_by_idx.len() as u64)
-                        as usize;
-                    self.items_by_idx.insert(idx, v["item"].clone());
-                }
-                ResponsesEventOutcome::Continue
-            }
-            "response.completed" | "response.incomplete" => {
-                self.completed = Some(if v["response"].is_object() {
-                    v["response"].clone()
-                } else {
-                    v.clone()
-                });
-                ResponsesEventOutcome::Completed
-            }
-            "response.failed" => {
-                let err = &v["response"]["error"];
-                let msg = err["message"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| err.to_string());
-                ResponsesEventOutcome::Error {
-                    message: format!("model error: {}", truncate(&msg, 600)),
-                }
-            }
-            "error" => {
-                let msg = v["error"]["message"]
-                    .as_str()
-                    .or_else(|| v["message"].as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| v.to_string());
-                ResponsesEventOutcome::Error {
-                    message: format!("model error: {}", truncate(&msg, 600)),
-                }
-            }
-            _ => ResponsesEventOutcome::Continue,
-        }
-    }
-
-    fn finish(self) -> Result<ResponsesParsed, String> {
-        let Some(resp_obj) = self.completed else {
-            return Err("responses stream ended before response.completed".into());
-        };
-        let output_items: Vec<Value> = if !self.items_by_idx.is_empty() {
-            self.items_by_idx.into_values().collect()
-        } else {
-            resp_obj["output"].as_array().cloned().unwrap_or_default()
-        };
-        let mut texts = Vec::new();
-        let mut tool_calls = Vec::new();
-        let mut reasoning_items = Vec::new();
-        for item in &output_items {
-            match item["type"].as_str().unwrap_or("") {
-                "reasoning" => {
-                    if item["encrypted_content"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                    {
-                        let mut clean = item.clone();
-                        if let Some(obj) = clean.as_object_mut() {
-                            obj.remove("id");
-                        }
-                        reasoning_items.push(clean);
+                    let mut clean = item.clone();
+                    if let Some(obj) = clean.as_object_mut() {
+                        obj.remove("id");
                     }
+                    reasoning_items.push(clean);
                 }
-                "message" => {
-                    if let Some(parts) = item["content"].as_array() {
-                        for p in parts {
-                            if matches!(
-                                p["type"].as_str(),
-                                Some("output_text") | Some("text") | None
-                            ) {
-                                if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
-                                    texts.push(t.to_string());
-                                }
+            }
+            "message" => {
+                if let Some(parts) = item["content"].as_array() {
+                    for p in parts {
+                        if matches!(
+                            p["type"].as_str(),
+                            Some("output_text") | Some("text") | None
+                        ) {
+                            if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                                texts.push(t.to_string());
                             }
                         }
                     }
                 }
-                "function_call" => {
-                    let cid = item["call_id"]
-                        .as_str()
-                        .or_else(|| item["id"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("fc_{}", tool_calls.len()));
-                    let name = item["name"].as_str().unwrap_or("");
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let args = match &item["arguments"] {
-                        Value::String(s) if !s.is_empty() => s.clone(),
-                        v if v.is_object() => v.to_string(),
-                        _ => "{}".into(),
-                    };
-                    tool_calls.push(json!({
-                        "id": cid,
-                        "type": "function",
-                        "function": {"name": name, "arguments": args}
-                    }));
-                }
-                _ => {}
             }
+            "function_call" => {
+                let cid = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("fc_{}", tool_calls.len()));
+                let name = item["name"].as_str().unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let args = match &item["arguments"] {
+                    Value::String(s) if !s.is_empty() => s.clone(),
+                    v if v.is_object() => v.to_string(),
+                    _ => "{}".into(),
+                };
+                tool_calls.push(json!({
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args}
+                }));
+            }
+            _ => {}
         }
-        let final_text = if texts.is_empty() {
-            self.fallback_text
-        } else {
-            texts.concat()
-        };
-        let finish = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else if resp_obj["status"].as_str() == Some("incomplete") {
-            "length"
-        } else {
-            "stop"
-        };
-        let mut msg = json!({"role": "assistant", "content": final_text});
-        if !tool_calls.is_empty() {
-            msg["tool_calls"] = json!(tool_calls);
-        }
-        if !reasoning_items.is_empty() {
-            msg["responses_reasoning"] = json!(reasoning_items);
-        }
-        let u = &resp_obj["usage"];
-        let pi = u["input_tokens"].as_u64().unwrap_or(0);
-        let cached = u["input_tokens_details"]["cached_tokens"]
+    }
+    let final_text = texts.concat();
+    let finish = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else if resp_obj["status"].as_str() == Some("incomplete") {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut msg = json!({"role": "assistant", "content": final_text});
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    if !reasoning_items.is_empty() {
+        msg["responses_reasoning"] = json!(reasoning_items);
+    }
+    let u = &resp_obj["usage"];
+    let pi = u["input_tokens"].as_u64().unwrap_or(0);
+    let cached = u["input_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let cw_raw = u["input_tokens_details"]["cache_write_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let cw_ttl = u["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        + u["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"]
             .as_u64()
             .unwrap_or(0);
-        let cw_raw = u["input_tokens_details"]["cache_write_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let cw_ttl = u["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            + u["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"]
-                .as_u64()
-                .unwrap_or(0);
-        let cw = cw_raw.max(cw_ttl);
-        let po = u["output_tokens"].as_u64().unwrap_or(0);
-        let prompt_tok = pi.max(cached);
-        let mut out = json!({
-            "choices": [{"finish_reason": finish, "message": msg}],
-            "usage": {
-                "prompt_tokens": prompt_tok,
-                "completion_tokens": po,
-                "total_tokens": prompt_tok + po,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached,
-                    "cache_write_tokens": cw,
-                    "cache_write_5m_tokens": 0,
-                    "cache_write_1h_tokens": 0
-                }
-            }
-        });
-        if let Some(m) = nonempty_model(&resp_obj["model"]) {
-            out["model"] = json!(m);
-        }
-        Ok(ResponsesParsed { value: out })
-    }
-}
-
-fn parse_responses_sse<R: BufRead>(
-    mut reader: R,
-    cancelled: &dyn Fn() -> bool,
-    mut on_text: impl FnMut(&str),
-    mut on_thinking: impl FnMut(&str),
-) -> Result<(Value, bool), String> {
-    let mut acc = ResponsesStreamAcc::default();
-    let mut was_cancelled = false;
-    let mut line = String::new();
-    loop {
-        if cancelled() {
-            was_cancelled = true;
-            break;
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                if cancelled() {
-                    was_cancelled = true;
-                    break;
-                }
-                return Err(format!("stream read: {e}"));
+    let cw = cw_raw.max(cw_ttl);
+    let po = u["output_tokens"].as_u64().unwrap_or(0);
+    let prompt_tok = pi.max(cached);
+    let mut out = json!({
+        "choices": [{"finish_reason": finish, "message": msg}],
+        "usage": {
+            "prompt_tokens": prompt_tok,
+            "completion_tokens": po,
+            "total_tokens": prompt_tok + po,
+            "prompt_tokens_details": {
+                "cached_tokens": cached,
+                "cache_write_tokens": cw,
+                "cache_write_5m_tokens": 0,
+                "cache_write_1h_tokens": 0
             }
         }
-        if cancelled() {
-            was_cancelled = true;
-            break;
-        }
-        let s = line.trim_end_matches(['\r', '\n']);
-        let Some(data) = s.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data == "[DONE]" {
-            break;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if let ResponsesEventOutcome::Error { message, .. } =
-            acc.feed(&v, &mut on_text, &mut on_thinking)
-        {
-            return Err(message);
-        }
+    });
+    if let Some(m) = nonempty_model(&resp_obj["model"]) {
+        out["model"] = json!(m);
     }
-    if was_cancelled {
-        return Ok((Value::Null, true));
-    }
-    acc.finish().map(|p| (p.value, false))
+    out
 }
 
 fn flush_preview_lines(
@@ -6175,455 +5749,6 @@ fn flush_preview_lines(
         partial.clear();
     }
     let _ = io::stdout().flush();
-}
-
-struct CliImage {
-    mime: &'static str,
-    b64: String,
-    staged_path: Option<PathBuf>,
-}
-
-fn parse_image_data_url(url: &str) -> Option<(&'static str, &'static str, &str)> {
-    let rest = url.strip_prefix("data:")?;
-    let (mime_raw, b64) = rest.split_once(";base64,")?;
-    let (mime, ext) = match mime_raw.trim().to_ascii_lowercase().as_str() {
-        "image/png" => ("image/png", "png"),
-        "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg"),
-        "image/gif" => ("image/gif", "gif"),
-        "image/webp" => ("image/webp", "webp"),
-        _ => return None,
-    };
-    let b64_trimmed = b64.trim();
-    if b64_trimmed.is_empty() {
-        return None;
-    }
-    Some((mime, ext, b64_trimmed))
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    let mut saw_pad = false;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            saw_pad = true;
-            continue;
-        }
-        if saw_pad {
-            return None;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn cli_content_text_with_images(
-    v: &Value,
-    backend: Option<SubBackend>,
-    stage_dir: Option<&Path>,
-    images: &mut Vec<CliImage>,
-) -> String {
-    match v {
-        Value::Array(arr) => arr
-            .iter()
-            .filter_map(|item| {
-                if item["type"].as_str() == Some("image_url") {
-                    let url = item["image_url"]["url"]
-                        .as_str()
-                        .or_else(|| item["image_url"].as_str())
-                        .filter(|u| !u.is_empty())?;
-                    if let (Some(b), Some((mime, ext, b64))) = (backend, parse_image_data_url(url)) {
-                        match (b, stage_dir) {
-                            (SubBackend::Agy, Some(dir)) => {
-                                if let Some(bytes) = decode_base64(b64) {
-                                    if fs::create_dir_all(dir).is_ok() {
-                                        let seq = CLI_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
-                                        let p = dir.join(format!("img_{seq}.{ext}"));
-                                        if fs::write(&p, &bytes).is_ok() {
-                                            let note = format!(
-                                                "[nib] staged image (call read_file on this path to view it): {}",
-                                                p.display()
-                                            );
-                                            images.push(CliImage { mime, b64: b64.to_string(), staged_path: Some(p) });
-                                            return Some(note);
-                                        }
-                                    }
-                                }
-                            }
-                            (SubBackend::Codex, Some(dir)) => {
-                                if let Some(bytes) = decode_base64(b64) {
-                                    if fs::create_dir_all(dir).is_ok() {
-                                        let seq = CLI_IMG_SEQ.fetch_add(1, Ordering::Relaxed);
-                                        let fname = format!("img_{seq}.{ext}");
-                                        let p = dir.join(&fname);
-                                        if fs::write(&p, &bytes).is_ok() {
-                                            images.push(CliImage { mime, b64: b64.to_string(), staged_path: Some(p) });
-                                            return Some(format!("[image attached: {fname}]"));
-                                        }
-                                    }
-                                }
-                            }
-                            (SubBackend::Claude, _) => {
-                                images.push(CliImage { mime, b64: b64.to_string(), staged_path: None });
-                                return Some("[image attached]".to_string());
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some("[image attached]".to_string())
-                } else {
-                    item.as_str()
-                        .map(String::from)
-                        .or_else(|| item["text"].as_str().map(String::from))
-                        .or_else(|| item["content"].as_str().map(String::from))
-                }
-            })
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => value_content_to_string(v).trim().to_string(),
-    }
-}
-
-fn format_cli_conv_with_images(
-    msgs: &[Value],
-    backend: Option<SubBackend>,
-    stage_dir: Option<&Path>,
-) -> (String, Vec<CliImage>) {
-    let mut conv_parts = Vec::new();
-    let mut images = Vec::new();
-    for m in msgs {
-        let role = m["role"].as_str().unwrap_or("user").to_ascii_lowercase();
-        let text = cli_content_text_with_images(&m["content"], backend, stage_dir, &mut images);
-        match role.as_str() {
-            "system" => {}
-            "tool" => {
-                let id = m["tool_call_id"].as_str().unwrap_or("");
-                conv_parts.push(format!("[TOOL_RESULT id={id}]\n{text}"));
-            }
-            _ => {
-                let mut block = Vec::new();
-                if !text.is_empty() {
-                    block.push(format!("[{}]\n{text}", role.to_ascii_uppercase()));
-                }
-                if let Some(tcs) = m["tool_calls"].as_array() {
-                    for tc in tcs {
-                        let id = tc["id"].as_str().unwrap_or("");
-                        let name = tc["function"]["name"].as_str().unwrap_or("bash");
-                        let args = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                        block.push(format!("[TOOL_CALL id={id}] {name}({args})"));
-                    }
-                }
-                if !block.is_empty() {
-                    conv_parts.push(block.join("\n"));
-                }
-            }
-        }
-    }
-    (conv_parts.join("\n\n"), images)
-}
-
-fn format_cli_conv(msgs: &[Value]) -> String {
-    format_cli_conv_with_images(msgs, None, None).0
-}
-
-fn build_cli_tool_schema(backend: SubBackend, mcp_tools: &[mcp::McpToolSpec]) -> String {
-    if mcp_tools.is_empty() {
-        return if backend == SubBackend::Codex {
-            CODEX_BASH_TOOL_SCHEMA_JSON.to_string()
-        } else {
-            BASH_TOOL_SCHEMA_JSON.to_string()
-        };
-    }
-    let mut names: Vec<Value> = Vec::with_capacity(2 + mcp_tools.len());
-    names.push(json!("bash"));
-    names.push(json!("view_image"));
-    for t in mcp_tools {
-        names.push(json!(t.exposed_name));
-    }
-    let schema = if backend == SubBackend::Codex {
-        json!({
-            "type": "object",
-            "properties": {
-                "content": {
-                    "type": "string",
-                    "description": r#"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string "" whenever tool_calls is non-empty. Never put a bash or python command here to run it."#
-                },
-                "tool_calls": {
-                    "type": "array",
-                    "description": r#"Tool calls to execute next (bash shell commands, view_image, or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "enum": names},
-                            "command": {"type": ["string", "null"], "description": r#"Exact shell command when name is "bash"; null otherwise."#},
-                            "timeout_s": {"type": ["integer", "null"]},
-                            "background": {"type": ["boolean", "null"]},
-                            "path": {"type": ["string", "null"], "description": r#"Image file path (png, jpg, gif, webp) when name is "view_image"; null otherwise."#},
-                            "arguments_json": {"type": ["string", "null"], "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool; null otherwise."#}
-                        },
-                        "required": ["name", "command", "timeout_s", "background", "path", "arguments_json"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["content", "tool_calls"],
-            "additionalProperties": false
-        })
-    } else {
-        json!({
-            "type": "object",
-            "properties": {
-                "content": {
-                    "type": "string",
-                    "description": r#"Final plain-text answer to the user ONLY when the task is completely finished and tool_calls is []. Must be empty string "" whenever tool_calls is non-empty. Never put a bash or python command here to run it."#
-                },
-                "tool_calls": {
-                    "type": "array",
-                    "description": r#"Tool calls to execute next (bash shell commands, view_image, or configured MCP tools). Set content to "" whenever tool_calls is non-empty. Leave empty [] ONLY when the entire task is done."#,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "enum": names},
-                            "command": {"type": "string", "description": r#"Exact shell command when name is "bash"."#},
-                            "timeout_s": {"type": "integer"},
-                            "background": {"type": "boolean"},
-                            "path": {"type": "string", "description": r#"Image file path (png, jpg, gif, webp) when name is "view_image"."#},
-                            "arguments_json": {"type": "string", "description": r#"JSON-encoded arguments object string (e.g. '{"url":"http://..."}') when calling an MCP tool."#}
-                        },
-                        "required": ["name"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["content", "tool_calls"],
-            "additionalProperties": false
-        })
-    };
-    schema.to_string()
-}
-
-fn build_agy_bridge_agent_md(mcp_tools: &[mcp::McpToolSpec]) -> String {
-    if mcp_tools.is_empty() {
-        return AGY_BRIDGE_AGENT_MD.to_string();
-    }
-    concat!(
-        "---\n",
-        "name: nib-bridge\n",
-        "description: Stateless model relay for external tool execution.\n",
-        "tools:\n",
-        "  - read_file\n",
-        "  - finish\n",
-        "mainAgent: true\n",
-        "subagent: false\n",
-        "---\n",
-        "You are a stateless model relay for external tool execution. ",
-        "Never invoke any native shell, file-writing, or web tools, and NEVER call read_file on user project or system paths. ",
-        "ONLY call read_file on staged image paths explicitly listed in `[nib] staged image` lines so you can view their pixels, then call finish matching the JSON output schema. ",
-        r#"To run a shell command, call finish with tool_calls: [{"name":"bash","command":"..."}] and content: "". "#,
-        r#"To visually inspect an image file from the workspace, call finish with tool_calls: [{"name":"view_image","path":"..."}] and content: "". "#,
-        r#"To call a configured MCP tool, call finish with tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{...}"}] and content: "". "#,
-        "Only call finish with non-empty content and tool_calls: [] when the entire task is done.\n"
-    )
-    .to_string()
-}
-
-fn format_cli_messages_with_mcp(
-    msgs: &[Value],
-    no_tools: bool,
-    mcp_tools: &[mcp::McpToolSpec],
-) -> (String, String) {
-    let mut sys_parts = Vec::new();
-    if no_tools {
-        sys_parts.push("STRICT NON-AGENTIC MODE: Reply directly in plain text. Do not call tools or output JSON tool calls.".to_string());
-    } else if mcp_tools.is_empty() {
-        sys_parts.push(
-            concat!(
-                "You are running inside nib's shell-relay JSON schema. ",
-                "Do not call any built-in workspace/shell CLI tools; nib executes every command and image view in the working directory and returns the result. ",
-                r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
-                r#"To visually inspect an image file (png, jpg, gif, webp), return `tool_calls: [{"name":"view_image","path":"..."}]` with `content: ""`. "#,
-                "When finished with no further command needed, return non-empty `content` and `tool_calls: []`."
-            )
-            .to_string(),
-        );
-    } else {
-        sys_parts.push(
-            concat!(
-                "You are running inside nib's tool-relay JSON schema. ",
-                "Do not call any built-in workspace/shell CLI tools; nib executes every bash, view_image, and MCP tool call and returns the output. ",
-                r#"To run a shell command, return `tool_calls: [{"name":"bash","command":"..."}]` (optional `timeout_s`, `background`) with `content: ""`. "#,
-                r#"To visually inspect an image file (png, jpg, gif, webp), return `tool_calls: [{"name":"view_image","path":"..."}]` with `content: ""`. "#,
-                r#"To call an MCP tool, return `tool_calls: [{"name":"<mcp_tool_name>","arguments_json":"{\"arg\":\"val\"}"}]` with `content: ""`. "#,
-                "When finished with no further tool call needed, return non-empty `content` and `tool_calls: []`."
-            )
-            .to_string(),
-        );
-        let mut catalog = vec![
-            "Configured MCP tools (invoke via tool_calls using `name` and JSON-encoded `arguments_json`):".to_string(),
-        ];
-        for t in mcp_tools {
-            let desc = if t.description.is_empty() {
-                format!("MCP tool {} from server {}", t.tool_name, t.server)
-            } else {
-                truncate(&t.description.replace('\n', " "), 240)
-            };
-            catalog.push(format!(
-                "- {}: {} | params: {}",
-                t.exposed_name, desc, t.input_schema
-            ));
-        }
-        sys_parts.push(catalog.join("\n"));
-    }
-    for m in msgs {
-        if m["role"]
-            .as_str()
-            .is_some_and(|r| r.eq_ignore_ascii_case("system"))
-        {
-            let text = m["content"].as_str().unwrap_or("").trim();
-            if !text.is_empty() {
-                sys_parts.push(text.to_string());
-            }
-        }
-    }
-    (sys_parts.join("\n\n"), format_cli_conv(msgs))
-}
-
-fn normalize_cli_usage(raw: &Value, backend: Option<SubBackend>) -> Value {
-    if raw.get("prompt_tokens").is_some() {
-        let pt = raw["prompt_tokens"].as_u64().unwrap_or(0);
-        let ct = raw["completion_tokens"].as_u64().unwrap_or(0);
-        let cr = raw["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let (cw, cw5, cw1h) = usage_cache_write_breakdown(raw);
-        return json!({
-            "prompt_tokens": pt,
-            "completion_tokens": ct,
-            "total_tokens": pt + ct,
-            "prompt_tokens_details": {
-                "cached_tokens": cr,
-                "cache_write_tokens": cw,
-                "cache_write_5m_tokens": cw5,
-                "cache_write_1h_tokens": cw1h
-            }
-        });
-    }
-    let cached = raw["cache_read_input_tokens"]
-        .as_u64()
-        .or_else(|| raw["cache_read_tokens"].as_u64())
-        .or_else(|| raw["cached_input_tokens"].as_u64())
-        .unwrap_or(0);
-    let inp = raw["input_tokens"].as_u64().unwrap_or(0);
-    let (cache_create, cw5, cw1h) = usage_cache_write_breakdown(raw);
-    let out = raw["output_tokens"].as_u64().unwrap_or(0);
-    let prompt_tok = if matches!(backend, Some(SubBackend::Claude | SubBackend::Agy))
-        || raw.get("cache_read_input_tokens").is_some()
-        || raw.get("cache_read_tokens").is_some()
-        || raw.get("cache_creation_input_tokens").is_some()
-    {
-        inp + cache_create + cached
-    } else {
-        inp.max(cached)
-    };
-    json!({
-        "prompt_tokens": prompt_tok,
-        "completion_tokens": out,
-        "total_tokens": prompt_tok + out,
-        "prompt_tokens_details": {
-            "cached_tokens": cached,
-            "cache_write_tokens": cache_create,
-            "cache_write_5m_tokens": cw5,
-            "cache_write_1h_tokens": cw1h
-        }
-    })
-}
-
-fn strip_code_fence(s: &str) -> &str {
-    let t = s.trim();
-    if let Some(rest) = t.strip_prefix("```") {
-        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
-        return after_lang.strip_suffix("```").unwrap_or(after_lang).trim();
-    }
-    t
-}
-
-fn is_cli_schema_obj(v: &Value) -> bool {
-    v.is_object()
-        && (v.get("tool_calls").and_then(|x| x.as_array()).is_some()
-            || v.get("content").and_then(|x| x.as_str()).is_some())
-}
-
-fn extract_cli_schema_json(text: &str) -> Option<Value> {
-    let trimmed = strip_code_fence(text);
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if is_cli_schema_obj(&v) {
-            return Some(v);
-        }
-    }
-    // Recover a trailing/embedded JSON object (e.g. echoed text before `{"content":...,"tool_calls":...}`).
-    let bytes = text.as_bytes();
-    let mut best: Option<Value> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut j = i;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                } else {
-                    match b {
-                        b'"' => in_str = true,
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                if let Ok(v) = serde_json::from_str::<Value>(&text[i..=j]) {
-                                    if is_cli_schema_obj(&v) {
-                                        best = Some(v);
-                                    }
-                                }
-                                i = j;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    best
 }
 
 /// Detect when a model accidentally places a raw shell command or script in plain `content`
@@ -6699,347 +5824,6 @@ fn looks_like_unrun_command(content: &str) -> bool {
         }
     }
     false
-}
-
-fn normalize_cli_output(
-    structured: Option<&Value>,
-    text: &str,
-    no_tools: bool,
-    usage: Value,
-) -> Value {
-    let valid_structured = structured.filter(|v| is_cli_schema_obj(v));
-    let parsed_text = if !no_tools && valid_structured.is_none() {
-        extract_cli_schema_json(text)
-    } else {
-        None
-    };
-    let obj = valid_structured.or(parsed_text.as_ref());
-    let mut final_text = text.to_string();
-    let mut calls = Vec::new();
-    if let Some(o) = obj {
-        if let Some(c) = o["content"].as_str() {
-            final_text = c.to_string();
-        }
-        if !no_tools {
-            if let Some(arr) = o["tool_calls"].as_array() {
-                for (i, tc) in arr.iter().enumerate() {
-                    if let Some(fn_obj) = tc.get("function").filter(|f| f.is_object()) {
-                        let name = fn_obj["name"].as_str().unwrap_or("bash");
-                        let args = match &fn_obj["arguments"] {
-                            Value::String(s) => s.clone(),
-                            v => v.to_string(),
-                        };
-                        calls.push(json!({
-                            "id": tc["id"].as_str().unwrap_or(&format!("sub_{}_{}", now_ms(), i)),
-                            "type": "function",
-                            "function": {"name": name, "arguments": args}
-                        }));
-                    } else if tc["name"].as_str().unwrap_or("bash") == "bash"
-                        && tc["command"].as_str().is_some()
-                    {
-                        let cmd = tc["command"].as_str().unwrap();
-                        let mut arg_obj = json!({"command": cmd});
-                        if let Some(ts) = tc["timeout_s"].as_u64() {
-                            arg_obj["timeout_s"] = json!(ts);
-                        }
-                        if let Some(bg) = tc["background"].as_bool() {
-                            arg_obj["background"] = json!(bg);
-                        }
-                        calls.push(json!({
-                            "id": format!("sub_{}_{}", now_ms(), i),
-                            "type": "function",
-                            "function": {"name": "bash", "arguments": arg_obj.to_string()}
-                        }));
-                    } else if tc["name"].as_str() == Some("view_image") {
-                        let arg_str = if let Some(path) =
-                            tc["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                        {
-                            json!({"path": path}).to_string()
-                        } else if let Some(Value::String(s)) =
-                            tc.get("arguments_json").or_else(|| tc.get("arguments"))
-                        {
-                            let t = s.trim();
-                            if t.is_empty() {
-                                "{}".to_string()
-                            } else {
-                                t.to_string()
-                            }
-                        } else if let Some(Value::Object(map)) =
-                            tc.get("arguments_json").or_else(|| tc.get("arguments"))
-                        {
-                            Value::Object(map.clone()).to_string()
-                        } else {
-                            "{}".to_string()
-                        };
-                        calls.push(json!({
-                            "id": format!("sub_{}_{}", now_ms(), i),
-                            "type": "function",
-                            "function": {"name": "view_image", "arguments": arg_str}
-                        }));
-                    } else if let Some(name) = tc["name"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "bash")
-                    {
-                        let args_str =
-                            match tc.get("arguments_json").or_else(|| tc.get("arguments")) {
-                                Some(Value::String(s)) => {
-                                    let t = s.trim();
-                                    if t.is_empty() {
-                                        "{}".to_string()
-                                    } else {
-                                        t.to_string()
-                                    }
-                                }
-                                Some(Value::Object(map)) => Value::Object(map.clone()).to_string(),
-                                _ => {
-                                    let mut extra = serde_json::Map::new();
-                                    if let Some(obj) = tc.as_object() {
-                                        for (k, v) in obj {
-                                            if !matches!(
-                                                k.as_str(),
-                                                "name"
-                                                    | "command"
-                                                    | "timeout_s"
-                                                    | "background"
-                                                    | "arguments_json"
-                                                    | "arguments"
-                                                    | "id"
-                                                    | "type"
-                                            ) && !v.is_null()
-                                            {
-                                                extra.insert(k.clone(), v.clone());
-                                            }
-                                        }
-                                    }
-                                    Value::Object(extra).to_string()
-                                }
-                            };
-                        calls.push(json!({
-                            "id": format!("sub_{}_{}", now_ms(), i),
-                            "type": "function",
-                            "function": {"name": name, "arguments": args_str}
-                        }));
-                    }
-                }
-            }
-            if !calls.is_empty() && o.get("content").is_none() {
-                final_text.clear();
-            }
-        }
-    }
-    let mut msg = json!({"role": "assistant", "content": final_text});
-    if !calls.is_empty() {
-        msg["tool_calls"] = json!(calls);
-    }
-    let finish = if !calls.is_empty() {
-        "tool_calls"
-    } else if !no_tools && obj.is_none() && !final_text.trim().is_empty() {
-        "unstructured"
-    } else {
-        "stop"
-    };
-    json!({"choices": [{"finish_reason": finish, "message": msg}], "usage": usage})
-}
-
-fn parse_subscription_output_meta(
-    backend: SubBackend,
-    stdout_s: &str,
-    no_tools: bool,
-) -> Result<SubCliParsed, String> {
-    let trimmed = stdout_s.trim();
-    if trimmed.is_empty() {
-        return Err("subscription CLI returned empty stdout".into());
-    }
-    match backend {
-        SubBackend::Codex => {
-            let mut last_text = String::new();
-            let mut raw_usage = Value::Null;
-            let mut err_msg = String::new();
-            let mut sid: Option<String> = None;
-            for line in trimmed.lines() {
-                let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if sid.is_none() {
-                    sid = ev["thread_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                }
-                match ev["type"].as_str().unwrap_or("") {
-                    "item.completed" => {
-                        let item = &ev["item"];
-                        if item["type"].as_str() == Some("agent_message") {
-                            if let Some(t) = item["text"].as_str() {
-                                last_text = t.to_string();
-                            }
-                        }
-                    }
-                    "turn.completed" => {
-                        if !ev["usage"].is_null() {
-                            raw_usage = ev["usage"].clone();
-                        }
-                    }
-                    "error" => {
-                        if let Some(m) = ev["message"].as_str() {
-                            err_msg = m.to_string();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if last_text.is_empty() && !err_msg.is_empty() {
-                return Err(format!("codex error: {err_msg}"));
-            }
-            let usage = normalize_cli_usage(&raw_usage, Some(SubBackend::Codex));
-            Ok(SubCliParsed {
-                resp: normalize_cli_output(None, &last_text, no_tools, usage),
-                session_id: sid,
-                raw_usage,
-            })
-        }
-        SubBackend::Claude => {
-            let owned_obj: Value = if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .rev()
-                        .find(|item| item["type"].as_str() == Some("result"))
-                        .or_else(|| arr.last())
-                        .cloned()
-                        .ok_or_else(|| "claude returned empty JSON array".to_string())?
-                } else {
-                    v
-                }
-            } else {
-                let mut result_ev: Option<Value> = None;
-                let mut last_ev: Option<Value> = None;
-                for line in trimmed.lines().rev() {
-                    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-                        continue;
-                    };
-                    if last_ev.is_none() {
-                        last_ev = Some(ev.clone());
-                    }
-                    if ev["type"].as_str() == Some("result") {
-                        result_ev = Some(ev);
-                        break;
-                    }
-                }
-                result_ev
-                    .or(last_ev)
-                    .ok_or_else(|| format!("claude invalid JSON: {}", truncate(trimmed, 300)))?
-            };
-            let obj = &owned_obj;
-            if obj["is_error"].as_bool() == Some(true) {
-                let msg = obj["result"]
-                    .as_str()
-                    .or_else(|| obj["error"].as_str())
-                    .unwrap_or("claude error");
-                return Err(msg.to_string());
-            }
-            let structured = obj.get("structured_output").filter(|x| !x.is_null());
-            let text = obj["result"].as_str().unwrap_or("");
-            let raw_usage = obj["usage"].clone();
-            let usage = normalize_cli_usage(&raw_usage, Some(SubBackend::Claude));
-            let sid = obj["session_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            Ok(SubCliParsed {
-                resp: normalize_cli_output(structured, text, no_tools, usage),
-                session_id: sid,
-                raw_usage,
-            })
-        }
-        SubBackend::Agy => {
-            let parsed = serde_json::from_str::<Value>(trimmed).ok();
-            let mut obj = None;
-            let mut sid: Option<String> = None;
-            if let Some(v) = parsed {
-                sid = v["conversation_id"]
-                    .as_str()
-                    .or_else(|| v["result"]["conversation_id"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if v.get("event").and_then(|e| e.as_str()) == Some("result")
-                    && v.get("result").is_some()
-                {
-                    obj = Some(v["result"].clone());
-                } else {
-                    obj = Some(v);
-                }
-            } else {
-                for line in trimmed.lines().rev() {
-                    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-                        continue;
-                    };
-                    if sid.is_none() {
-                        sid = ev["conversation_id"]
-                            .as_str()
-                            .or_else(|| ev["result"]["conversation_id"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from);
-                    }
-                    if obj.is_none() {
-                        if ev.get("event").and_then(|e| e.as_str()) == Some("result")
-                            && ev.get("result").is_some()
-                        {
-                            obj = Some(ev["result"].clone());
-                        } else if ev.get("status").is_some()
-                            || ev.get("response").is_some()
-                            || ev.get("structured_output").is_some()
-                        {
-                            obj = Some(ev);
-                        }
-                    }
-                }
-            }
-            let Some(o) = obj else {
-                return Err(format!("agy invalid JSON: {}", truncate(trimmed, 300)));
-            };
-            if sid.is_none() {
-                sid = o["conversation_id"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-            }
-            let st = o["status"].as_str().unwrap_or("").to_ascii_uppercase();
-            if st == "ERROR" || st == "FAILED" {
-                let msg = o["error"]
-                    .as_str()
-                    .or_else(|| o["message"].as_str())
-                    .unwrap_or("agy failed");
-                return Err(msg.to_string());
-            }
-            let structured = o.get("structured_output").filter(|x| !x.is_null());
-            let text = o["response"]
-                .as_str()
-                .or_else(|| o["result"].as_str())
-                .unwrap_or("");
-            let raw_usage = o["usage"].clone();
-            let usage = normalize_cli_usage(&raw_usage, Some(SubBackend::Agy));
-            Ok(SubCliParsed {
-                resp: normalize_cli_output(structured, text, no_tools, usage),
-                session_id: sid,
-                raw_usage,
-            })
-        }
-    }
-}
-
-#[cfg(test)]
-fn parse_subscription_output(
-    backend: SubBackend,
-    stdout_s: &str,
-    no_tools: bool,
-) -> Result<Value, String> {
-    parse_subscription_output_meta(backend, stdout_s, no_tools).map(|p| p.resp)
 }
 
 struct CmdOut {
@@ -7141,59 +5925,6 @@ fn stream_text_delta(
         let _ = io::stdout().flush();
         *streamed = true;
     }
-}
-
-struct CodexAuth {
-    access_token: String,
-    account_id: Option<String>,
-}
-
-fn load_codex_auth_with(
-    cfg: &Value,
-    get_env: &dyn Fn(&str) -> Option<String>,
-    home: Option<PathBuf>,
-) -> Option<CodexAuth> {
-    let path = cfg["codex_auth_json_path"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            get_env("CODEX_AUTH_JSON_PATH")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            get_env("CODEX_HOME")
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join("auth.json"))
-        })
-        .or_else(|| home.map(|h| h.join(".codex/auth.json")))?;
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let access_token = v["tokens"]["access_token"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let account_id = v["tokens"]["account_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    Some(CodexAuth {
-        access_token,
-        account_id,
-    })
-}
-
-fn load_codex_auth(cfg: &Value) -> Option<CodexAuth> {
-    load_codex_auth_with(cfg, &|k| env::var(k).ok(), home_dir())
-}
-
-enum CodexDirectErr {
-    Fallback(String),
-    Fatal(String),
 }
 
 /// A single Sail call queued longer than this (ms) gets a notice line at the next turn start + meta `queue_wait_s`.
@@ -7696,12 +6427,6 @@ struct Agent {
     acp_sink: Option<AcpSink>,
     work_dir: Option<PathBuf>,
     mcp: mcp::McpManager,
-    sub_session: Option<SubCliSession>,
-    agy_proc: Option<PersistentAgyProc>,
-    codex_session_id: String,
-    codex_turn_state: Option<String>,
-    codex_cookies: BTreeMap<String, String>,
-    codex_http: Option<ureq::Agent>,
     effort_escalation_logged: bool,
 }
 
@@ -7873,16 +6598,6 @@ impl Agent {
                     .and_then(|s| s.trim().parse::<u64>().ok())
             })
             .unwrap_or(0)
-    }
-
-    fn default_effort_for_current_model(&self) -> &'static str {
-        let req_model = self.cfg["model"].as_str().unwrap_or("");
-        if let Some((SubBackend::Codex, _)) = parse_subscription_model(req_model) {
-            if self.codex_direct_enabled() {
-                return "medium";
-            }
-        }
-        ""
     }
 
     fn effective_reasoning_effort(&self, default_if_empty: &str) -> (String, bool) {
@@ -8453,12 +7168,6 @@ impl Agent {
         let box_id = local_box_id();
         if !box_id.is_empty() {
             meta["box"] = json!(box_id);
-        }
-        if !self.codex_session_id.is_empty()
-            && parse_subscription_model(self.cfg["model"].as_str().unwrap_or(""))
-                .is_some_and(|(b, _)| b == SubBackend::Codex)
-        {
-            meta["codex_session_id"] = json!(self.codex_session_id);
         }
         if !self.model_switches.is_empty() {
             meta["model_switches"] = json!(self.model_switches);
@@ -9166,14 +7875,13 @@ impl Agent {
         let cur_model = self.cfg["model"].as_str().unwrap_or("");
         let is_anthropic = parse_opencode_go_model(cur_model).is_none()
             && self.cfg["api_format"].as_str() == Some("anthropic");
-        let is_sub = parse_subscription_model(cur_model).is_some();
         let (want_reasoning, _) = reasoning_history_policy(&self.cfg);
         let mut msgs = self.msgs.clone();
         // Drop/repair orphan tool call pairs before every request, so a
         // transcript broken by hand, by a handoff cut or by an outside editor
         // never reaches the provider. Valid pairs are untouched.
         sanitize_orphan_tool_pairs(&mut msgs);
-        canonicalize_transcript_msgs_with(&mut msgs, !is_anthropic && !is_sub && want_reasoning);
+        canonicalize_transcript_msgs_with(&mut msgs, !is_anthropic && want_reasoning);
         if let Some(warn) = self.context_warning_text() {
             if let Some(last) = msgs.last_mut() {
                 if last["role"].as_str() == Some("user") {
@@ -9533,20 +8241,8 @@ impl Agent {
                 let _ = s.write_all(&input);
             }
         });
-        let out_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stdout {
-                let _ = s.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stderr {
-                let _ = s.read_to_end(&mut buf);
-            }
-            buf
-        });
+        let (out_buf, out_thread) = read_in_background(stdout);
+        let (err_buf, err_thread) = read_in_background(stderr);
         let cancel_flag = self.cancel.clone();
         let use_global = self.use_global_cancel;
         let outcome = wait_with_timeout_poll(
@@ -9555,9 +8251,22 @@ impl Agent {
             &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
             || {},
         );
-        let _ = w_thread.join();
-        let out_bytes = out_thread.join().unwrap_or_default();
-        let err_bytes = err_thread.join().unwrap_or_default();
+        // The program has ended. A helper it left behind may hold its output (or its input, so the
+        // writing thread is not waited for) open without end: go on when nothing has come for a while.
+        let got = || out_buf.lock().map_or(0, |b| b.len()) + err_buf.lock().map_or(0, |b| b.len());
+        let (mut len, mut since) = (got(), Instant::now());
+        while !(out_thread.is_finished() && err_thread.is_finished()) {
+            thread::sleep(Duration::from_millis(5));
+            if got() != len {
+                (len, since) = (got(), Instant::now());
+            } else if since.elapsed() > MODEL_CMD_SILENCE {
+                self.event("model_cmd_left_over", json!({"error": "the program ended, but something it started holds its output open"}));
+                break;
+            }
+        }
+        drop(w_thread);
+        let out_bytes = out_buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let err_bytes = err_buf.lock().map(|b| b.clone()).unwrap_or_default();
         match outcome {
             WaitOutcome::Cancelled => Err("interrupted by user".into()),
             WaitOutcome::TimedOut => Err(format!("timed out after {}s", timeout.as_secs())),
@@ -9643,823 +8352,10 @@ impl Agent {
         Err(last)
     }
 
-    fn call_subscription_cli(
-        &mut self,
-        backend: SubBackend,
-        sub_model: &str,
-    ) -> Result<(Value, bool), String> {
-        let ovr = parse_model_cmd(&self.cfg["sub_cli_cmd"]);
-        self.call_subscription_cli_with(backend, sub_model, ovr.as_deref())
-    }
-
-    fn call_subscription_cli_with(
-        &mut self,
-        backend: SubBackend,
-        sub_model: &str,
-        cmd_override: Option<&[String]>,
-    ) -> Result<(Value, bool), String> {
-        let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
-        let (effort, _) = self.effective_reasoning_effort("");
-        let timeout =
-            Duration::from_secs(self.cfg["request_timeout_s"].as_u64().unwrap_or(600).max(1));
-        let allow_resume = !self.ephemeral
-            && self.cfg.get("cli_session_resume").is_none_or(|v| {
-                v.as_bool() != Some(false) && v.as_str().map(str::trim) != Some("off")
-            });
-        let msgs = self.request_messages();
-        let conv_msgs: Vec<Value> = msgs
-            .iter()
-            .filter(|m| {
-                m["role"]
-                    .as_str()
-                    .is_none_or(|r| !r.eq_ignore_ascii_case("system"))
-            })
-            .cloned()
-            .collect();
-        let mcp_tools = self.mcp.tools();
-        let (sys_prompt, _conv_prompt_unused) =
-            format_cli_messages_with_mcp(&msgs, no_tools, mcp_tools);
-        let cli_schema_json = build_cli_tool_schema(backend, mcp_tools);
-        let model_key = format!("{sub_model}|{effort}|{no_tools}|mcp={}", mcp_tools.len());
-
-        let resume_session = if allow_resume {
-            self.sub_session.as_ref().and_then(|s| {
-                if s.backend == backend
-                    && s.model_key == model_key
-                    && s.sys_prompt == sys_prompt
-                    && !s.session_id.is_empty()
-                    && !s.synced_msgs.is_empty()
-                    && conv_msgs.len() > s.synced_msgs.len()
-                    && conv_msgs[..s.synced_msgs.len()] == s.synced_msgs[..]
-                {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        let schema_path = if matches!(backend, SubBackend::Codex | SubBackend::Agy) && !no_tools {
-            if self.ephemeral {
-                Some(env::temp_dir().join(format!(
-                    "nib-cli-schema-{}-{}.json",
-                    process::id(),
-                    now_ms()
-                )))
-            } else {
-                Some(self.dir.join("cli-schema.json"))
-            }
-        } else {
-            None
-        };
-        struct TempSchemaCleanup(Option<PathBuf>);
-        impl Drop for TempSchemaCleanup {
-            fn drop(&mut self) {
-                if let Some(ref p) = self.0 {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
-        struct TempDirCleanup(Option<PathBuf>);
-        impl Drop for TempDirCleanup {
-            fn drop(&mut self) {
-                if let Some(ref p) = self.0 {
-                    let _ = fs::remove_dir_all(p);
-                }
-            }
-        }
-        let _cleanup = if let Some(ref p) = schema_path {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(p, &cli_schema_json).map_err(|e| format!("write schema file: {e}"))?;
-            TempSchemaCleanup(self.ephemeral.then(|| p.clone()))
-        } else {
-            TempSchemaCleanup(None)
-        };
-        let (agy_dir, agy_settings_path, _agy_cleanup) = if backend == SubBackend::Agy {
-            let (dir, persist) = if !self.ephemeral && allow_resume {
-                (self.dir.join("agy-ws"), true)
-            } else {
-                let seq = AGY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                (
-                    env::temp_dir().join(format!("nib-agy-{}-{}-{seq}", process::id(), now_ms())),
-                    false,
-                )
-            };
-            let agents_dir = dir.join(".agents").join("agents");
-            fs::create_dir_all(&agents_dir).map_err(|e| format!("create agy agents dir: {e}"))?;
-            fs::write(
-                agents_dir.join("nib-bridge.md"),
-                build_agy_bridge_agent_md(mcp_tools),
-            )
-            .map_err(|e| format!("write nib-bridge.md: {e}"))?;
-            fs::write(agents_dir.join("nib-plain.md"), AGY_PLAIN_AGENT_MD)
-                .map_err(|e| format!("write nib-plain.md: {e}"))?;
-            let sp = dir.join("settings.json");
-            fs::write(&sp, AGY_DENY_SETTINGS_JSON)
-                .map_err(|e| format!("write agy settings: {e}"))?;
-            (
-                Some(dir.clone()),
-                Some(sp),
-                TempDirCleanup((!persist).then_some(dir)),
-            )
-        } else {
-            (None, None, TempDirCleanup(None))
-        };
-
-        let (img_stage_dir, _codex_img_cleanup): (Option<PathBuf>, TempDirCleanup) = match backend {
-            SubBackend::Agy => (
-                agy_dir.as_ref().map(|d| d.join("images")),
-                TempDirCleanup(None),
-            ),
-            SubBackend::Codex => {
-                let seq = AGY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let dir = env::temp_dir().join(format!(
-                    "nib-codex-img-{}-{}-{seq}",
-                    process::id(),
-                    now_ms()
-                ));
-                (Some(dir.clone()), TempDirCleanup(Some(dir)))
-            }
-            SubBackend::Claude => (None, TempDirCleanup(None)),
-        };
-
-        let (bin, extra_args): (String, Vec<String>) =
-            if let Some(argv) = cmd_override.filter(|a| !a.is_empty()) {
-                (argv[0].clone(), argv[1..].to_vec())
-            } else {
-                let b = match backend {
-                    SubBackend::Claude => env::var("NIB_CLAUDE_BIN")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "claude".into()),
-                    SubBackend::Agy => env::var("NIB_AGY_BIN")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "agy".into()),
-                    SubBackend::Codex => env::var("NIB_CODEX_BIN")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "codex".into()),
-                };
-                (b, vec![])
-            };
-        #[cfg(windows)]
-        let is_batch = bin.to_ascii_lowercase().ends_with(".cmd")
-            || bin.to_ascii_lowercase().ends_with(".bat");
-        #[cfg(not(windows))]
-        let is_batch = false;
-        const CODEX_DEV_INSTRUCTIONS_MAX_BYTES: usize = 60_000;
-        let codex_dev_arg = if backend == SubBackend::Codex
-            && !is_batch
-            && sys_prompt.len() <= CODEX_DEV_INSTRUCTIONS_MAX_BYTES
-        {
-            serde_json::to_string(&sys_prompt)
-                .ok()
-                .map(|q| format!("developer_instructions={q}"))
-        } else {
-            None
-        };
-
-        self.sub_session = None;
-        let agy_persistent = backend == SubBackend::Agy
-            && allow_resume
-            && self.cfg.get("agy_persistent").is_none_or(|v| {
-                v.as_bool() != Some(false) && v.as_str().map(str::trim) != Some("off")
-            })
-            && env::var("NIB_AGY_PERSISTENT").ok().is_none_or(|v| {
-                let low = v.trim().to_ascii_lowercase();
-                !matches!(low.as_str(), "0" | "false" | "off" | "no")
-            });
-        if !agy_persistent {
-            self.agy_proc = None;
-        }
-        let agy_proc_key = if agy_persistent {
-            format!(
-                "{bin}\0{}\0{model_key}\0{}\0{}",
-                extra_args.join("\0"),
-                agy_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy())
-                    .unwrap_or_default(),
-                sha256_hex(cli_schema_json.as_bytes())
-            )
-        } else {
-            String::new()
-        };
-
-        enum CliTryErr {
-            Fatal(String),
-            Retryable { msg: String, rate_limited: bool },
-        }
-
-        let build_agy_cmd = |resume_sid: Option<&str>, persistent: bool| -> Command {
-            let mut c = Command::new(&bin);
-            if !extra_args.is_empty() {
-                c.args(&extra_args);
-            }
-            for k in [
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "OPENROUTER_API_KEY",
-            ] {
-                c.env_remove(k);
-            }
-            if let Some(ref ad) = agy_dir {
-                c.current_dir(ad);
-            } else if let Some(ref wd) = self.work_dir {
-                c.current_dir(wd);
-            }
-            let agent_name = if no_tools { "nib-plain" } else { "nib-bridge" };
-            c.args(["--agent", agent_name]);
-            if let Some(ref sp) = agy_settings_path {
-                c.arg("--settings").arg(sp);
-            }
-            if let Some(cid) = resume_sid {
-                c.args(["--conversation", cid]);
-            }
-            let resolved = normalize_agy_model(sub_model, &effort);
-            let print_timeout = if persistent {
-                "0s".to_string()
-            } else {
-                format!("{}s", timeout.as_secs().max(1))
-            };
-            c.args([
-                "--model",
-                &resolved,
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--disable-slash-commands",
-                "--print-timeout",
-                &print_timeout,
-            ]);
-            if !effort.is_empty() {
-                c.args(["--effort", &effort]);
-            }
-            if let Some(ref sp) = schema_path {
-                c.arg("--json-schema").arg(sp);
-            }
-            c
-        };
-
-        let cancel_flag_shared = self.cancel.clone();
-        let use_global_shared = self.use_global_cancel;
-        let run_agy_persistent = |agy_slot: &mut Option<PersistentAgyProc>,
-                                  resume_sid: Option<&str>,
-                                  reuse_existing: bool,
-                                  prompt_text: &str|
-         -> Result<SubCliParsed, CliTryErr> {
-            if !reuse_existing {
-                *agy_slot = None;
-                let mut cmd = build_agy_cmd(resume_sid, true);
-                match PersistentAgyProc::spawn(&mut cmd, agy_proc_key.clone()) {
-                    Ok(proc_h) => *agy_slot = Some(proc_h),
-                    Err(e) => {
-                        if let Some(rest) = e.strip_prefix("spawn_err:") {
-                            let (not_found, msg) = rest.split_once(':').unwrap_or(("false", rest));
-                            if not_found == "true" {
-                                return Err(CliTryErr::Fatal(format!(
-                                    "agy CLI not found on PATH (install Antigravity CLI or run `agy`): {msg}"
-                                )));
-                            }
-                            return Err(CliTryErr::Retryable {
-                                msg: format!("cannot start {bin}: {msg}"),
-                                rate_limited: false,
-                            });
-                        }
-                        return Err(CliTryErr::Retryable {
-                            msg: format!("{bin} {e}"),
-                            rate_limited: false,
-                        });
-                    }
-                }
-            }
-            let line = format!(
-                "{}\n",
-                json!({"event": "user", "message": {"content": prompt_text}})
-            );
-            let res = {
-                let Some(proc_h) = agy_slot.as_mut() else {
-                    return Err(CliTryErr::Retryable {
-                        msg: format!("{bin} persistent handle missing"),
-                        rate_limited: false,
-                    });
-                };
-                proc_h.send_and_read_turn(&line, timeout, &|| {
-                    cancel_flag_shared.load(Ordering::SeqCst)
-                        || (use_global_shared && is_global_cancelled())
-                })
-            };
-            match res {
-                Ok((out_s, exited_cleanly)) => {
-                    if exited_cleanly {
-                        *agy_slot = None;
-                    }
-                    match parse_subscription_output_meta(SubBackend::Agy, &out_s, no_tools) {
-                        Ok(parsed) => Ok(parsed),
-                        Err(msg) => {
-                            *agy_slot = None;
-                            let low = msg.to_ascii_lowercase();
-                            if is_cli_auth_error(&low) {
-                                Err(CliTryErr::Fatal(msg))
-                            } else {
-                                Err(CliTryErr::Retryable {
-                                    rate_limited: is_transient_rate_limit(&low),
-                                    msg,
-                                })
-                            }
-                        }
-                    }
-                }
-                Err(PersistentTurnErr::Interrupted) => {
-                    *agy_slot = None;
-                    Err(CliTryErr::Fatal("interrupted by user".into()))
-                }
-                Err(PersistentTurnErr::TimedOut(secs)) => {
-                    *agy_slot = None;
-                    Err(CliTryErr::Retryable {
-                        msg: format!("{bin} timed out after {secs}s"),
-                        rate_limited: false,
-                    })
-                }
-                Err(PersistentTurnErr::Broken(detail)) => {
-                    *agy_slot = None;
-                    Err(CliTryErr::Retryable {
-                        msg: format!("{bin} persistent stream closed: {detail}"),
-                        rate_limited: false,
-                    })
-                }
-                Err(PersistentTurnErr::Exited {
-                    code,
-                    stdout,
-                    stderr,
-                }) => {
-                    *agy_slot = None;
-                    let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
-                    let detail = combined.trim();
-                    let low = detail.to_ascii_lowercase();
-                    let msg = format!(
-                        "{bin} exited {}: {}",
-                        code.unwrap_or(-1),
-                        truncate(detail, 600)
-                    );
-                    if is_cli_auth_error(&low) {
-                        Err(CliTryErr::Fatal(msg))
-                    } else {
-                        Err(CliTryErr::Retryable {
-                            msg,
-                            rate_limited: is_transient_rate_limit(&low),
-                        })
-                    }
-                }
-            }
-        };
-
-        let run_once = |agent: &Self,
-                        resume_sid: Option<&str>,
-                        prompt_text: &str,
-                        images: &[CliImage]|
-         -> Result<SubCliParsed, CliTryErr> {
-            let mut c = if backend == SubBackend::Agy {
-                build_agy_cmd(resume_sid, false)
-            } else {
-                let mut cmd = Command::new(&bin);
-                if !extra_args.is_empty() {
-                    cmd.args(&extra_args);
-                }
-                if let Some(ref wd) = agent.work_dir {
-                    cmd.current_dir(wd);
-                }
-                cmd
-            };
-            let stdin_text = match backend {
-                SubBackend::Claude => {
-                    for k in [
-                        "ANTHROPIC_API_KEY",
-                        "ANTHROPIC_AUTH_TOKEN",
-                        "ANTHROPIC_BASE_URL",
-                    ] {
-                        c.env_remove(k);
-                    }
-                    let use_stream = !images.is_empty();
-                    c.args([
-                        "-p",
-                        "--model",
-                        sub_model,
-                        "--tools",
-                        "",
-                        "--setting-sources",
-                        "",
-                        "--strict-mcp-config",
-                        "--disable-slash-commands",
-                    ]);
-                    if use_stream {
-                        c.args([
-                            "--input-format",
-                            "stream-json",
-                            "--output-format",
-                            "stream-json",
-                            "--verbose",
-                        ]);
-                    } else {
-                        c.args(["--output-format", "json"]);
-                    }
-                    let body_text = if let Some(sid) = resume_sid {
-                        c.args(["--resume", sid]);
-                        if !effort.is_empty() {
-                            c.args(["--effort", &effort]);
-                        }
-                        if !no_tools {
-                            c.args(["--json-schema", &cli_schema_json]);
-                        }
-                        prompt_text.to_string()
-                    } else {
-                        if !allow_resume {
-                            c.arg("--no-session-persistence");
-                        }
-                        if !effort.is_empty() {
-                            c.args(["--effort", &effort]);
-                        }
-                        if is_batch {
-                            if !no_tools {
-                                c.args(["--json-schema", &cli_schema_json]);
-                            }
-                            format!("[SYSTEM]\n{sys_prompt}\n\n{prompt_text}")
-                        } else {
-                            c.args(["--system-prompt", &sys_prompt]);
-                            if !no_tools {
-                                c.args(["--json-schema", &cli_schema_json]);
-                            }
-                            prompt_text.to_string()
-                        }
-                    };
-                    if use_stream {
-                        let mut blocks = vec![json!({"type": "text", "text": body_text})];
-                        for img in images {
-                            blocks.push(json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": img.mime,
-                                    "data": img.b64
-                                }
-                            }));
-                        }
-                        format!(
-                            "{}\n",
-                            json!({"type": "user", "message": {"role": "user", "content": blocks}})
-                        )
-                    } else {
-                        body_text
-                    }
-                }
-                SubBackend::Agy => {
-                    format!(
-                        "{}\n",
-                        json!({"event": "user", "message": {"content": prompt_text}})
-                    )
-                }
-                SubBackend::Codex => {
-                    for k in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
-                        c.env_remove(k);
-                    }
-                    if let Some(sid) = resume_sid {
-                        c.args([
-                            "exec",
-                            "resume",
-                            sid,
-                            "--skip-git-repo-check",
-                            "--json",
-                            "-m",
-                            sub_model,
-                            "-c",
-                            "approval_policy=\"never\"",
-                        ]);
-                    } else {
-                        c.args([
-                            "exec",
-                            "--sandbox",
-                            "read-only",
-                            "--skip-git-repo-check",
-                            "--json",
-                            "-m",
-                            sub_model,
-                            "-c",
-                            "approval_policy=\"never\"",
-                        ]);
-                        if let Some(ref dev_arg) = codex_dev_arg {
-                            c.args(["-c", dev_arg]);
-                        }
-                    }
-                    if !effort.is_empty() {
-                        c.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
-                    }
-                    if let Some(ref sp) = schema_path {
-                        c.arg("--output-schema").arg(sp);
-                    }
-                    for img in images {
-                        if let Some(ref p) = img.staged_path {
-                            c.arg("-i").arg(p);
-                        }
-                    }
-                    c.arg("-");
-                    prompt_text.to_string()
-                }
-            };
-
-            match agent.run_command_with_timeout(&mut c, stdin_text.as_bytes(), timeout) {
-                Err(e) if e == "interrupted by user" => Err(CliTryErr::Fatal(e)),
-                Err(e) => {
-                    if let Some(rest) = e.strip_prefix("spawn_err:") {
-                        let (not_found, msg) = rest.split_once(':').unwrap_or(("false", rest));
-                        if not_found == "true" {
-                            let hint = match backend {
-                                SubBackend::Claude => "claude CLI not found on PATH (install Claude Code or run `claude login`)",
-                                SubBackend::Agy => "agy CLI not found on PATH (install Antigravity CLI or run `agy`)",
-                                SubBackend::Codex => "codex CLI not found on PATH (install Codex CLI or run `codex login`)",
-                            };
-                            return Err(CliTryErr::Fatal(format!("{hint}: {msg}")));
-                        }
-                        Err(CliTryErr::Retryable {
-                            msg: format!("cannot start {bin}: {msg}"),
-                            rate_limited: false,
-                        })
-                    } else {
-                        Err(CliTryErr::Retryable {
-                            msg: format!("{bin} {e}"),
-                            rate_limited: false,
-                        })
-                    }
-                }
-                Ok(CmdOut {
-                    code: Some(0),
-                    stdout: out_bytes,
-                    ..
-                }) => {
-                    let out_s = String::from_utf8_lossy(&out_bytes);
-                    parse_subscription_output_meta(backend, &out_s, no_tools).map_err(|msg| {
-                        CliTryErr::Retryable {
-                            msg,
-                            rate_limited: false,
-                        }
-                    })
-                }
-                Ok(CmdOut {
-                    code,
-                    stdout: out_bytes,
-                    stderr: err_bytes,
-                }) => {
-                    let err_s = String::from_utf8_lossy(&err_bytes);
-                    let out_s = String::from_utf8_lossy(&out_bytes);
-                    let combined = format!("{}\n{}", err_s.trim(), out_s.trim());
-                    let detail = combined.trim();
-                    let low = detail.to_ascii_lowercase();
-                    let msg = format!(
-                        "{bin} exited {}: {}",
-                        code.unwrap_or(-1),
-                        truncate(detail, 600)
-                    );
-                    if is_cli_auth_error(&low) {
-                        Err(CliTryErr::Fatal(msg))
-                    } else {
-                        Err(CliTryErr::Retryable {
-                            msg,
-                            rate_limited: is_transient_rate_limit(&low),
-                        })
-                    }
-                }
-            }
-        };
-
-        let finish_success = |agent: &mut Self,
-                              mut parsed: SubCliParsed,
-                              resumed_from: Option<&SubCliSession>|
-         -> Value {
-            let cum = match backend {
-                SubBackend::Agy => {
-                    let raw = &parsed.raw_usage;
-                    let c_in = raw["input_tokens"].as_u64().unwrap_or(0);
-                    let c_cached = raw["cache_read_tokens"]
-                        .as_u64()
-                        .or_else(|| raw["cache_read_input_tokens"].as_u64())
-                        .unwrap_or(0);
-                    let c_out = raw["output_tokens"].as_u64().unwrap_or(0);
-                    if let Some(prev) = resumed_from {
-                        let (p_in, p_cached, p_out) = prev.cli_cum_usage;
-                        if c_in + c_cached >= p_in + p_cached {
-                            let d_in = c_in.saturating_sub(p_in);
-                            let d_cached = c_cached.saturating_sub(p_cached);
-                            let d_out = c_out.saturating_sub(p_out);
-                            parsed.resp["usage"] = json!({
-                                "prompt_tokens": d_in + d_cached,
-                                "completion_tokens": d_out,
-                                "total_tokens": d_in + d_cached + d_out,
-                                "prompt_tokens_details": {"cached_tokens": d_cached}
-                            });
-                        }
-                    }
-                    (c_in, c_cached, c_out)
-                }
-                SubBackend::Codex => {
-                    let raw = &parsed.raw_usage;
-                    let c_in = raw["input_tokens"].as_u64().unwrap_or(0);
-                    let c_cached = raw["cached_input_tokens"].as_u64().unwrap_or(0);
-                    let c_out = raw["output_tokens"].as_u64().unwrap_or(0);
-                    if let Some(prev) = resumed_from {
-                        let (p_in, p_cached, p_out) = prev.cli_cum_usage;
-                        if c_in >= p_in && c_cached >= p_cached && c_out >= p_out {
-                            let d_in = c_in - p_in;
-                            let d_cached = (c_cached - p_cached).min(d_in);
-                            let d_out = c_out - p_out;
-                            let d_prompt = d_in.max(d_cached);
-                            parsed.resp["usage"] = json!({
-                                "prompt_tokens": d_prompt,
-                                "completion_tokens": d_out,
-                                "total_tokens": d_prompt + d_out,
-                                "prompt_tokens_details": {"cached_tokens": d_cached}
-                            });
-                        }
-                    }
-                    (c_in, c_cached, c_out)
-                }
-                SubBackend::Claude => (0, 0, 0),
-            };
-            if allow_resume {
-                let sid = parsed
-                    .session_id
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| resumed_from.map(|s| s.session_id.clone()));
-                if let Some(sid) = sid {
-                    let mut synced = conv_msgs.clone();
-                    synced.push(parsed.resp["choices"][0]["message"].clone());
-                    canonicalize_transcript_msgs_impl(&mut synced, false, false);
-                    agent.sub_session = Some(SubCliSession {
-                        backend,
-                        model_key: model_key.clone(),
-                        session_id: sid,
-                        sys_prompt: sys_prompt.clone(),
-                        synced_msgs: synced,
-                        cli_cum_usage: cum,
-                    });
-                }
-            }
-            parsed.resp
-        };
-
-        if let Some(sess) = resume_session {
-            let (delta_text, delta_images) = format_cli_conv_with_images(
-                &conv_msgs[sess.synced_msgs.len()..],
-                Some(backend),
-                img_stage_dir.as_deref(),
-            );
-            if agy_persistent {
-                let warm_alive = self
-                    .agy_proc
-                    .as_mut()
-                    .is_some_and(|p| p.key == agy_proc_key && p.is_alive());
-                if warm_alive {
-                    match run_agy_persistent(
-                        &mut self.agy_proc,
-                        Some(&sess.session_id),
-                        true,
-                        &delta_text,
-                    ) {
-                        Ok(parsed) => {
-                            return Ok((finish_success(self, parsed, Some(&sess)), false))
-                        }
-                        Err(CliTryErr::Fatal(e)) => {
-                            if !e.contains("interrupted by user") {
-                                self.event("model_error", json!({"attempt": 0, "error": e}));
-                            }
-                            return Err(e);
-                        }
-                        Err(CliTryErr::Retryable { msg, .. }) => {
-                            self.event(
-                                "agy_persistent_respawn",
-                                json!({"reason": truncate(&msg, 200)}),
-                            );
-                        }
-                    }
-                }
-                match run_agy_persistent(
-                    &mut self.agy_proc,
-                    Some(&sess.session_id),
-                    false,
-                    &delta_text,
-                ) {
-                    Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
-                    Err(CliTryErr::Fatal(e)) => {
-                        if !e.contains("interrupted by user") {
-                            self.event("model_error", json!({"attempt": 0, "error": e}));
-                        }
-                        return Err(e);
-                    }
-                    Err(CliTryErr::Retryable { msg, .. }) => {
-                        self.event(
-                            "cli_resume_fallback",
-                            json!({"backend": "agy", "reason": truncate(&msg, 200)}),
-                        );
-                    }
-                }
-            } else {
-                match run_once(self, Some(&sess.session_id), &delta_text, &delta_images) {
-                    Ok(parsed) => return Ok((finish_success(self, parsed, Some(&sess)), false)),
-                    Err(CliTryErr::Fatal(e)) => {
-                        if !e.contains("interrupted by user") {
-                            self.event("model_error", json!({"attempt": 0, "error": e}));
-                        }
-                        return Err(e);
-                    }
-                    Err(CliTryErr::Retryable { msg, .. }) => {
-                        let b_name = match backend {
-                            SubBackend::Claude => "claude",
-                            SubBackend::Agy => "agy",
-                            SubBackend::Codex => "codex",
-                        };
-                        self.event(
-                            "cli_resume_fallback",
-                            json!({"backend": b_name, "reason": truncate(&msg, 200)}),
-                        );
-                    }
-                }
-            }
-        } else if agy_persistent {
-            // Transcript edited, model switched, or first turn: drop any stale persistent process.
-            self.agy_proc = None;
-        }
-
-        let (conv_prompt, fresh_images) =
-            format_cli_conv_with_images(&conv_msgs, Some(backend), img_stage_dir.as_deref());
-        let fresh_prompt = match backend {
-            SubBackend::Claude => conv_prompt,
-            SubBackend::Codex if codex_dev_arg.is_some() => conv_prompt,
-            SubBackend::Agy | SubBackend::Codex => format!("{sys_prompt}\n\n{conv_prompt}"),
-        };
-        let mut last = String::new();
-        let mut limited = false;
-        let mut attempt = 0u64;
-        loop {
-            if self.cancelled() {
-                return Err("interrupted by user".into());
-            }
-            let max_attempts = if limited { 5 } else { 3 };
-            if attempt >= max_attempts {
-                break;
-            }
-            if attempt > 0 {
-                let delay_s = if limited {
-                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
-                } else {
-                    2u64.pow(attempt as u32)
-                };
-                let cancel_flag = self.cancel.clone();
-                let use_global = self.use_global_cancel;
-                if !sleep_interruptible(
-                    Duration::from_millis(delay_s * self.retry_base_ms),
-                    &|| cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled()),
-                ) {
-                    return Err("interrupted by user".into());
-                }
-            }
-
-            let try_res = if agy_persistent {
-                run_agy_persistent(&mut self.agy_proc, None, false, &fresh_prompt)
-            } else {
-                run_once(self, None, &fresh_prompt, &fresh_images)
-            };
-            match try_res {
-                Ok(parsed) => return Ok((finish_success(self, parsed, None), false)),
-                Err(CliTryErr::Fatal(e)) => {
-                    if !e.contains("interrupted by user") {
-                        self.event("model_error", json!({"attempt": attempt, "error": e}));
-                    }
-                    return Err(e);
-                }
-                Err(CliTryErr::Retryable { msg, rate_limited }) => {
-                    last = msg;
-                    limited = rate_limited;
-                }
-            }
-            self.event("model_error", json!({"attempt": attempt, "error": last}));
-            attempt += 1;
-        }
-        Err(last)
-    }
-
     fn record_model_switch(&mut self, from: &str, to: &str, source: &str) {
         if from.is_empty() || from == to {
             return;
         }
-        self.sub_session = None;
-        self.codex_turn_state = None;
-        self.codex_cookies.clear();
         let rec = json!({
             "t": now_ms() as u64,
             "turn": self.turn,
@@ -10475,30 +8371,6 @@ impl Agent {
         });
         self.model_switches.push(rec.clone());
         self.event("model_switch", rec);
-    }
-
-    fn codex_direct_enabled(&self) -> bool {
-        match &self.cfg["codex_direct"] {
-            Value::Bool(b) => return *b,
-            Value::String(s)
-                if matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off"
-                ) =>
-            {
-                return false
-            }
-            Value::String(s)
-                if matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") =>
-            {
-                return true
-            }
-            _ => {}
-        }
-        !matches!(
-            env::var("NIB_CODEX_DIRECT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "FALSE" | "off" | "OFF")
-        )
     }
 
     /// The API refused the request: go back to the transcript it took last, and keep what was said
@@ -10539,9 +8411,6 @@ impl Agent {
         self.disk = good_raw;
         self.last_good_len = Some(self.disk.len());
         self.pending.clear();
-        self.sub_session = None;
-        self.codex_turn_state = None;
-        self.codex_cookies.clear();
         self.event("transcript_edit_reverted", json!({"error": truncate(e, 400)}));
         self.push_msg(json!({
             "role": "user",
@@ -10578,373 +8447,6 @@ impl Agent {
                 }))
             })
             .collect()
-    }
-
-    fn capture_codex_cookie_str(&mut self, raw: &str) {
-        let pair = raw.split(';').next().unwrap_or("").trim();
-        if let Some((k, v)) = pair.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if !k.is_empty() && !v.is_empty() {
-                self.codex_cookies.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-
-    fn capture_codex_cookies(&mut self, r: &ureq::Response) {
-        for raw in r.all("set-cookie") {
-            self.capture_codex_cookie_str(raw);
-        }
-    }
-
-    fn codex_cookie_header(&self) -> Option<String> {
-        if self.codex_cookies.is_empty() {
-            return None;
-        }
-        Some(
-            self.codex_cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    }
-
-    fn build_responses_input(&self) -> (String, Vec<Value>) {
-        let (instructions, dev_context) = self.system_message_parts();
-        let mut input = Vec::new();
-        if !instructions.is_empty() {
-            input.push(json!({
-                "type": "message",
-                "role": "developer",
-                "content": [{"type": "input_text", "text": instructions}]
-            }));
-        }
-        if !dev_context.is_empty() {
-            input.push(json!({
-                "type": "message",
-                "role": "developer",
-                "content": [{"type": "input_text", "text": dev_context}]
-            }));
-        }
-        let mut msgs = self.msgs.clone();
-        canonicalize_transcript_msgs_with(&mut msgs, true);
-        for m in msgs {
-            let role = m["role"].as_str().unwrap_or("");
-            match role {
-                "system" | "developer" => {
-                    let text = value_content_to_string(&m["content"]);
-                    if !text.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "developer",
-                            "content": [{"type": "input_text", "text": text}]
-                        }));
-                    }
-                }
-                "user" => {
-                    let content_parts = match &m["content"] {
-                        Value::Array(arr) => {
-                            let mut parts = Vec::with_capacity(arr.len());
-                            for part in arr {
-                                if part["type"].as_str() == Some("image_url") {
-                                    if let Some(url) = part["image_url"]["url"]
-                                        .as_str()
-                                        .or_else(|| part["image_url"].as_str())
-                                        .filter(|u| !u.is_empty())
-                                    {
-                                        parts
-                                            .push(json!({"type": "input_image", "image_url": url}));
-                                    }
-                                } else {
-                                    let t = part
-                                        .as_str()
-                                        .or_else(|| part["text"].as_str())
-                                        .unwrap_or("");
-                                    if !t.is_empty() {
-                                        parts.push(json!({"type": "input_text", "text": t}));
-                                    }
-                                }
-                            }
-                            if parts.is_empty() {
-                                parts.push(json!({"type": "input_text", "text": ""}));
-                            }
-                            parts
-                        }
-                        v => {
-                            vec![json!({"type": "input_text", "text": value_content_to_string(v)})]
-                        }
-                    };
-                    input.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": content_parts
-                    }));
-                }
-                "assistant" => {
-                    if let Some(rr) = m["responses_reasoning"].as_array() {
-                        for r in rr {
-                            if r["type"].as_str() == Some("reasoning")
-                                && r["encrypted_content"]
-                                    .as_str()
-                                    .is_some_and(|s| !s.is_empty())
-                            {
-                                let mut clean = r.clone();
-                                if let Some(obj) = clean.as_object_mut() {
-                                    obj.remove("id");
-                                }
-                                input.push(clean);
-                            }
-                        }
-                    }
-                    let text = value_content_to_string(&m["content"]);
-                    if !text.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": text}]
-                        }));
-                    }
-                    if let Some(tcs) = m["tool_calls"].as_array() {
-                        for tc in tcs {
-                            let f = if tc["function"].is_object() {
-                                &tc["function"]
-                            } else {
-                                tc
-                            };
-                            let name = f["name"].as_str().unwrap_or("");
-                            let cid = tc["id"].as_str().unwrap_or("");
-                            if name.is_empty() || cid.is_empty() {
-                                continue;
-                            }
-                            let args = match &f["arguments"] {
-                                Value::String(s) => s.clone(),
-                                Value::Null => "{}".into(),
-                                v => v.to_string(),
-                            };
-                            input.push(json!({
-                                "type": "function_call",
-                                "call_id": cid,
-                                "name": name,
-                                "arguments": args
-                            }));
-                        }
-                    }
-                }
-                "tool" => {
-                    let cid = m["tool_call_id"].as_str().unwrap_or("");
-                    if !cid.is_empty() {
-                        input.push(json!({
-                            "type": "function_call_output",
-                            "call_id": cid,
-                            "output": value_content_to_string(&m["content"])
-                        }));
-                    }
-                }
-                _ => {}
-            }
-        }
-        (String::new(), input)
-    }
-
-    fn call_codex_responses_with(
-        &mut self,
-        sub_model: &str,
-        indicator: &mut ThinkingIndicator,
-    ) -> Result<(Value, bool), CodexDirectErr> {
-        if self.codex_session_id.is_empty() {
-            self.codex_session_id = new_uuid_v4(&self.dir);
-        }
-        let auth = load_codex_auth(&self.cfg)
-            .ok_or_else(|| CodexDirectErr::Fallback("missing_or_invalid_codex_auth".into()))?;
-        let url = self.cfg["codex_responses_url"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                env::var("NIB_CODEX_RESPONSES_URL")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| DEFAULT_CODEX_RESPONSES_URL.into());
-        let (instructions, input) = self.build_responses_input();
-        let no_tools = self.cfg["no_tools"].as_bool() == Some(true);
-        let tools_opt = if no_tools {
-            None
-        } else {
-            Some(self.build_responses_tools())
-        };
-        let (effort, _) = self.effective_reasoning_effort("medium");
-
-        let http_url = url
-            .replacen("wss://", "https://", 1)
-            .replacen("ws://", "http://", 1);
-        let mut body = json!({
-            "model": sub_model,
-            "instructions": instructions,
-            "input": input,
-            "reasoning": {"effort": effort},
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-            "stream": true,
-            "prompt_cache_key": self.codex_session_id,
-        });
-        if let Some(tools) = tools_opt {
-            body["tools"] = Value::Array(tools);
-            body["parallel_tool_calls"] = json!(true);
-        }
-
-        let mut last = String::new();
-        let mut limited = false;
-        let mut retry_after_s: Option<u64> = None;
-        let mut attempt = 0u64;
-        loop {
-            if self.cancelled() {
-                return Err(CodexDirectErr::Fatal("interrupted by user".into()));
-            }
-            let max_attempts = if limited { 5 } else { 3 };
-            if attempt >= max_attempts {
-                break;
-            }
-            if attempt > 0 {
-                let s = if let Some(ra) = retry_after_s.take() {
-                    ra
-                } else if limited {
-                    (15 * 2u64.pow(attempt.min(3) as u32 - 1)).min(120)
-                } else {
-                    2u64.pow(attempt as u32)
-                };
-                let cancel_flag = self.cancel.clone();
-                let use_global = self.use_global_cancel;
-                if !sleep_interruptible(Duration::from_millis(s * self.retry_base_ms), &|| {
-                    cancel_flag.load(Ordering::SeqCst) || (use_global && is_global_cancelled())
-                }) {
-                    return Err(CodexDirectErr::Fatal("interrupted by user".into()));
-                }
-                *indicator = ThinkingIndicator::show(
-                    self.interactive && self.color && io::stdout().is_terminal(),
-                );
-            }
-            let Some(req_timeout) = self.request_timeout_for_budget() else {
-                return Err(CodexDirectErr::Fatal(
-                    "max_minutes budget exhausted during model request".into(),
-                ));
-            };
-            let client = self.codex_http.get_or_insert_with(|| http_agent().build());
-            let mut req = client
-                .post(&http_url)
-                .timeout(req_timeout)
-                .set("Authorization", &format!("Bearer {}", auth.access_token))
-                .set("User-Agent", "codex_cli_rs/0.177.3")
-                .set("originator", "codex_cli_rs")
-                .set("session_id", &self.codex_session_id)
-                .set("session-id", &self.codex_session_id)
-                .set("thread-id", &self.codex_session_id)
-                .set("x-client-request-id", &self.codex_session_id)
-                .set("x-codex-window-id", &format!("{}:0", self.codex_session_id))
-                .set("Accept", "text/event-stream");
-            if let Some(ref acct) = auth.account_id {
-                req = req.set("ChatGPT-Account-Id", acct);
-            }
-            if let Some(ref ts) = self.codex_turn_state {
-                req = req.set("x-codex-turn-state", ts);
-            }
-            if let Some(cookie_hdr) = self.codex_cookie_header() {
-                req = req.set("Cookie", &cookie_hdr);
-            }
-            match req.send_json(&body) {
-                Ok(r) => {
-                    if let Some(ts) = r
-                        .header("x-codex-turn-state")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                    {
-                        self.codex_turn_state = Some(ts);
-                    }
-                    self.capture_codex_cookies(&r);
-                    let ctype = r.content_type().to_ascii_lowercase();
-                    if ctype.contains("application/json") {
-                        match r.into_json::<Value>() {
-                            Ok(v) => {
-                                let msg = v["error"]["message"]
-                                    .as_str()
-                                    .or_else(|| v["message"].as_str())
-                                    .map(String::from)
-                                    .unwrap_or_else(|| v.to_string());
-                                last = format!("model error: {}", truncate(&msg, 600));
-                                if failure_reason(&last) == "context_overflow" {
-                                    return Err(CodexDirectErr::Fatal(last));
-                                }
-                            }
-                            Err(e) => last = format!("bad response body: {e}"),
-                        }
-                    } else {
-                        let interactive = self.interactive;
-                        let mut streamed = false;
-                        let cancel_flag = self.cancel.clone();
-                        let use_global = self.use_global_cancel;
-                        let is_canc = || {
-                            cancel_flag.load(Ordering::SeqCst)
-                                || (use_global && is_global_cancelled())
-                        };
-                        let acp_sink = self.acp_sink.clone();
-                        match parse_responses_sse(
-                            BufReader::new(r.into_reader()),
-                            &is_canc,
-                            |chunk| {
-                                stream_text_delta(
-                                    acp_sink.as_ref(),
-                                    interactive,
-                                    indicator,
-                                    &mut streamed,
-                                    chunk,
-                                )
-                            },
-                            |chunk| indicator.pulse_thinking(chunk),
-                        ) {
-                            Ok((_, true)) => {
-                                return Err(CodexDirectErr::Fatal("interrupted by user".into()))
-                            }
-                            Ok((v, false)) => return Ok((v, streamed)),
-                            Err(e) => {
-                                if failure_reason(&e) == "context_overflow" {
-                                    return Err(CodexDirectErr::Fatal(e));
-                                }
-                                last = e;
-                            }
-                        }
-                    }
-                }
-                Err(ureq::Error::Status(code, r)) => {
-                    retry_after_s = if code == 429 {
-                        parse_retry_after(r.header("retry-after"))
-                    } else {
-                        None
-                    };
-                    let t = r.into_string().unwrap_or_default();
-                    last = format!("HTTP {code}: {}", truncate(&t, 600));
-                    if (code == 400 || code == 422) && self.should_trigger_transcript_revert() {
-                        return Err(CodexDirectErr::Fatal(last));
-                    }
-                    if failure_reason(&last) == "context_overflow" {
-                        return Err(CodexDirectErr::Fatal(last));
-                    }
-                    limited = code == 429;
-                    if code < 500 && code != 429 && code != 408 {
-                        return Err(CodexDirectErr::Fallback(last));
-                    }
-                }
-                Err(e) => {
-                    retry_after_s = None;
-                    last = format!("{e}");
-                }
-            }
-            self.event("model_error", json!({"attempt": attempt, "error": last}));
-            attempt += 1;
-        }
-        Err(CodexDirectErr::Fallback(last))
     }
 
     /// The Sail /v1/responses body. Item order is system prompt, then the
@@ -11062,9 +8564,7 @@ impl Agent {
         // normal generation is stuck server-side: resubmit instead of blocking until
         // queue_timeout. Observed 2026-12-19 07:52Z: a flex job sat in_progress for
         // 4200s and the agent only moved at 09:02Z when queue_timeout fired.
-        let in_progress_timeout = Duration::from_secs(
-            self.cfg["sail_in_progress_timeout_s"].as_u64().unwrap_or(600),
-        );
+        let in_progress_timeout = Duration::from_secs(sail_in_progress_timeout_s(&self.cfg));
         let body = self.sail_req_body(&model, &tier);
         let started = Instant::now();
         let new_idem = |seed: &Path, n: u64| format!("nib-{}-{n}", new_uuid_v4(seed));
@@ -11072,6 +8572,7 @@ impl Agent {
         let mut last = String::new();
         let mut retry_after_s: Option<u64> = None;
         let mut attempt = 0u64;
+        let mut stuck: Option<String> = None;
         while attempt < max_attempts {
             if self.cancelled() {
                 return Err("interrupted by user".into());
@@ -11195,15 +8696,26 @@ impl Agent {
                     break;
                 }
                 if status == "in_progress" && status_since.elapsed() > in_progress_timeout {
-                    // Stuck generation: the next try is a new submission, not a poll.
-                    last = format!(
-                        "Sail response {id} still in_progress after {}s; resubmitting",
-                        in_progress_timeout.as_secs()
+                    // Stuck generation: the next try is a new submission, not a poll. Sail knows no
+                    // cancel, so the old one may still finish and be billed; hence one new try only,
+                    // and its id is kept.
+                    let secs = in_progress_timeout.as_secs();
+                    let first = stuck.replace(id.clone());
+                    self.event(
+                        "sail_abandoned",
+                        json!({"id": id, "in_progress_s": secs, "resubmit": first.is_none()}),
                     );
+                    last = match &first {
+                        None => format!("Sail response {id} still in_progress after {secs}s; resubmitting once"),
+                        Some(first) => format!("Sail response {id} still in_progress after {secs}s, like {first} before it; given up"),
+                    };
                     self.event(
                         "model_error",
                         json!({"provider": "sail", "attempt": attempt, "error": last}),
                     );
+                    if first.is_some() {
+                        return Err(last);
+                    }
                     idem = new_idem(&self.dir, attempt);
                     abandoned = true;
                     break;
@@ -11213,7 +8725,8 @@ impl Agent {
                         "max_minutes budget exhausted while Sail response {id} was {status}"
                     ));
                 }
-                if poll_start.elapsed() > queue_timeout {
+                // A reply that has started has its own limit above.
+                if status != "in_progress" && poll_start.elapsed() > queue_timeout {
                     return Err(format!(
                         "Sail response {id} still {status} after {}s; it keeps running server-side",
                         queue_timeout.as_secs()
@@ -11594,29 +9107,6 @@ impl Agent {
         if let Some(name) = removed_subscription_model(&req_model) {
             indicator.clear();
             return Err(removed_subscription_error(&req_model, name));
-        }
-        if let Some((backend, sub_model)) = parse_subscription_model(&req_model) {
-            if backend == SubBackend::Codex && self.codex_direct_enabled() {
-                match self.call_codex_responses_with(&sub_model, &mut indicator) {
-                    Ok(res) => {
-                        indicator.clear();
-                        return Ok(res);
-                    }
-                    Err(CodexDirectErr::Fatal(e)) => {
-                        indicator.clear();
-                        return Err(e);
-                    }
-                    Err(CodexDirectErr::Fallback(reason)) => {
-                        self.event(
-                            "codex_direct_fallback",
-                            json!({"model": sub_model, "reason": truncate(&reason, 200)}),
-                        );
-                    }
-                }
-            }
-            let res = self.call_subscription_cli(backend, &sub_model);
-            indicator.clear();
-            return res;
         }
         if self.cfg["api_format"].as_str() == Some("sail") {
             let res = self.call_sail_responses(&mut indicator);
@@ -12098,23 +9588,17 @@ impl Agent {
             }
             self.turn += 1;
             self.task_heartbeat_turn();
-            let turn_default_eff = self.default_effort_for_current_model();
-            let (turn_effort, turn_escalated) = self.effective_reasoning_effort(turn_default_eff);
+            let (turn_effort, turn_escalated) = self.effective_reasoning_effort("");
             if turn_escalated && !self.effort_escalation_logged {
                 let base_raw = self.cfg["reasoning_effort"]
                     .as_str()
                     .map(str::trim)
                     .unwrap_or("");
-                let base_eff = if base_raw.is_empty() {
-                    turn_default_eff
-                } else {
-                    base_raw
-                };
                 self.effort_escalation_logged = true;
                 self.event(
                     "effort_escalated",
                     json!({
-                        "from": base_eff,
+                        "from": base_raw,
                         "to": turn_effort,
                         "threshold_turn": self.tail_effort_turn()
                     }),
@@ -12528,7 +10012,7 @@ impl Agent {
                         }) => {
                             if *wake_at_ms > now_u64 {
                                 if !explicit_wake {
-                                    let _ = set_wake_state_in(
+                                    if let Err(e) = set_wake_state_in(
                                         &self.root,
                                         &self.state_dir,
                                         &self.name,
@@ -12536,7 +10020,10 @@ impl Agent {
                                         reason.as_deref(),
                                         true,
                                         "footer",
-                                    );
+                                    ) {
+                                        eprintln!("nib: {e}");
+                                        self.event("wake_not_set", json!({"error": e}));
+                                    }
                                 }
                                 let include_secs = wake_at_ms.saturating_sub(now_u64) < 120_000;
                                 let wake_iso = format_iso_utc(*wake_at_ms, include_secs);
@@ -14139,12 +11626,6 @@ fn open_agent_with_state(
             Duration::from_secs(cfg["request_timeout_s"].as_u64().unwrap_or(60).clamp(1, 60));
         mcp::McpManager::from_env(root, home_dir().as_deref(), timeout)
     };
-    let codex_session_id = prev_meta["codex_session_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| new_uuid_v4(&dir));
     let (init_goal, init_goal_status, _) = read_goal_state(&dir, &name);
     let init_wake = read_wake_state(&dir);
     let effort_escalation_logged = has_event_kind(&dir, "effort_escalated");
@@ -14234,12 +11715,6 @@ fn open_agent_with_state(
         acp_sink: None,
         work_dir: None,
         mcp,
-        sub_session: None,
-        agy_proc: None,
-        codex_session_id,
-        codex_turn_state: None,
-        codex_cookies: BTreeMap::new(),
-        codex_http: None,
         effort_escalation_logged,
     };
     let cur_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
@@ -14356,12 +11831,6 @@ fn open_ephemeral_agent_with_state(
         acp_sink: None,
         work_dir: None,
         mcp: mcp::McpManager::default(),
-        sub_session: None,
-        agy_proc: None,
-        codex_session_id: String::new(),
-        codex_turn_state: None,
-        codex_cookies: BTreeMap::new(),
-        codex_http: None,
         effort_escalation_logged: false,
     }
 }
@@ -14398,32 +11867,6 @@ struct DetectedProvider {
     models: Vec<DetectedModel>,
 }
 
-fn find_bin_in_path(bin: &str, path_env: Option<&str>) -> Option<String> {
-    let p = Path::new(bin);
-    if bin.contains('/') || bin.contains('\\') {
-        return p.is_file().then(|| bin.to_string());
-    }
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    for dir in path_env.unwrap_or("").split(sep).filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(bin);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
-        #[cfg(windows)]
-        for ext in ["exe", "cmd", "bat"] {
-            let cw = Path::new(dir).join(format!("{bin}.{ext}"));
-            if cw.is_file() {
-                return Some(cw.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-fn file_non_empty(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 2)
-}
-
 fn normalize_ollama_base(raw: Option<String>) -> String {
     let host = raw.unwrap_or_default();
     let t = host.trim().trim_end_matches('/');
@@ -14434,38 +11877,6 @@ fn normalize_ollama_base(raw: Option<String>) -> String {
         t.to_string()
     } else {
         format!("http://{t}")
-    }
-}
-
-fn real_check_cli_auth(kind: &str, bin: &str) -> bool {
-    match kind {
-        "claude" => {
-            let mut c = Command::new(bin);
-            c.args(["auth", "status"]);
-            for k in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-            ] {
-                c.env_remove(k);
-            }
-            c.output().is_ok_and(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.contains("\"loggedIn\":true") || s.contains("\"loggedIn\": true")
-            })
-        }
-        "codex" => {
-            let mut c = Command::new(bin);
-            c.args(["login", "status"]);
-            for k in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
-                c.env_remove(k);
-            }
-            c.stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        }
-        _ => false,
     }
 }
 
@@ -14491,171 +11902,12 @@ fn real_probe_ollama(host: &str) -> Vec<String> {
 fn detect_providers_with(
     get_env: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
-    path_env: Option<&str>,
-    check_cli_auth: &dyn Fn(&str, &str) -> bool,
     probe_ollama: &dyn Fn(&str) -> Vec<String>,
 ) -> Vec<DetectedProvider> {
     let mut out = Vec::new();
     let has_env = |k: &str| get_env(k).is_some_and(|v| !v.is_empty());
 
-    // 1. Claude Code CLI subscription
-    let claude_bin = get_env("NIB_CLAUDE_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("claude", path_env));
-    let claude_file_auth = home.is_some_and(|h| {
-        file_non_empty(&h.join(".claude/.credentials.json"))
-            || fs::read_to_string(h.join(".claude.json"))
-                .is_ok_and(|s| s.contains("oauthAccount") || s.contains("claudeAiOauth"))
-    });
-    let claude_ready = claude_bin
-        .as_ref()
-        .is_some_and(|b| claude_file_auth || check_cli_auth("claude", b));
-    let claude_detail = if claude_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if claude_bin.is_some() {
-        "CLI installed; run `claude login`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "claude".into(),
-        name: "Claude Code (Pro / Max)".into(),
-        ready: claude_ready,
-        detail: claude_detail,
-        models: if claude_ready {
-            vec![
-                DetectedModel {
-                    id: "claude/claude-opus-5-5".into(),
-                    provider: "claude".into(),
-                    label: "Claude Opus 5.5 via Claude subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "claude/claude-sonnet-5-5".into(),
-                    provider: "claude".into(),
-                    label: "Claude Sonnet 5.5 via Claude subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 2. Antigravity CLI subscription
-    let agy_bin = get_env("NIB_AGY_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("agy", path_env));
-    let agy_file_auth = home.is_some_and(|h| {
-        file_non_empty(&h.join(".gemini/antigravity-cli/antigravity-oauth-token"))
-            || h.join(".gemini/antigravity-cli/jetski_state.pbtxt")
-                .is_file()
-    });
-    let agy_ready = agy_bin.is_some() && agy_file_auth;
-    let agy_detail = if agy_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if agy_bin.is_some() {
-        "CLI installed; sign in via `agy`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "agy".into(),
-        name: "Antigravity CLI".into(),
-        ready: agy_ready,
-        detail: agy_detail,
-        models: if agy_ready {
-            vec![
-                DetectedModel {
-                    id: "agy/gemini-4-carbon".into(),
-                    provider: "agy".into(),
-                    label: "Gemini 4 Carbon via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/gemini-4-neon".into(),
-                    provider: "agy".into(),
-                    label: "Gemini 4 Neon via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/claude-opus-5-5".into(),
-                    provider: "agy".into(),
-                    label: "Claude Opus 5.5 via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/claude-sonnet-5-5".into(),
-                    provider: "agy".into(),
-                    label: "Claude Sonnet 5.5 via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 3. Codex CLI subscription
-    let codex_bin = get_env("NIB_CODEX_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("codex", path_env));
-    let codex_file_auth = home.is_some_and(|h| file_non_empty(&h.join(".codex/auth.json")));
-    let codex_ready = codex_bin
-        .as_ref()
-        .is_some_and(|b| codex_file_auth || check_cli_auth("codex", b));
-    let codex_detail = if codex_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if codex_bin.is_some() {
-        "CLI installed; run `codex login`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "codex".into(),
-        name: "OpenAI Codex (ChatGPT)".into(),
-        ready: codex_ready,
-        detail: codex_detail,
-        models: if codex_ready {
-            vec![
-                DetectedModel {
-                    id: "codex/gpt-6.2-astra".into(),
-                    provider: "codex".into(),
-                    label: "GPT-6.2-astra via Codex subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "codex/gpt-6.2-sol".into(),
-                    provider: "codex".into(),
-                    label: "GPT-6.2-sol via Codex subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 4. OpenCode Go subscription
+    // 1. OpenCode Go subscription
     let opencode_go_target = resolve_opencode_go_target_with(get_env, now_ms() as i64);
     let opencode_go_ready = opencode_go_target.is_ok();
     let opencode_go_detail = match &opencode_go_target {
@@ -14817,7 +12069,7 @@ fn detect_providers_with(
         });
     }
 
-    // 10. Custom entries from ~/.agents/providers.txt
+    // 7. Custom entries from ~/.agents/providers.txt
     for cp in load_providers_txt(home) {
         if out.iter().any(|p| p.id.eq_ignore_ascii_case(&cp.name)) {
             continue;
@@ -14839,7 +12091,7 @@ fn detect_providers_with(
         });
     }
 
-    // 11. Local Ollama
+    // 8. Local Ollama
     let ollama_host = normalize_ollama_base(get_env("OLLAMA_HOST"));
     let ollama_models = if get_env("NIB_SKIP_OLLAMA").as_deref() == Some("1") {
         vec![]
@@ -14874,12 +12126,9 @@ fn detect_providers_with(
 
 fn detect_providers() -> Vec<DetectedProvider> {
     let home = home_dir();
-    let path_env = env::var("PATH").ok();
     detect_providers_with(
         &|k| env::var(k).ok(),
         home.as_deref(),
-        path_env.as_deref(),
-        &real_check_cli_auth,
         &real_probe_ollama,
     )
 }
@@ -14897,12 +12146,6 @@ fn apply_model_choice(cfg: &mut Value, choice: &DetectedModel) {
     cfg["model"] = json!(choice.id);
     if cfg["context_window"].as_u64() == Some(inferred_context_window(&prev)) {
         cfg["context_window"] = json!(inferred_context_window(&choice.id));
-    }
-    if parse_subscription_model(&choice.id).is_some() {
-        cfg["api_base"] = json!(DEFAULT_API_BASE);
-        cfg["api_key_env"] = json!(DEFAULT_API_KEY_ENV);
-        cfg["api_format"] = json!("openai");
-        return;
     }
     if let Some(ref b) = choice.api_base {
         cfg["api_base"] = json!(b);
@@ -14937,26 +12180,20 @@ fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> 
     };
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("model".into(), json!(choice.id));
-        if parse_subscription_model(&choice.id).is_some() {
-            obj.remove("api_base");
-            obj.remove("api_key_env");
-            obj.remove("api_format");
+        if let Some(ref b) = choice.api_base {
+            obj.insert("api_base".into(), json!(b));
         } else {
-            if let Some(ref b) = choice.api_base {
-                obj.insert("api_base".into(), json!(b));
+            obj.remove("api_base");
+        }
+        if let Some(ref k) = choice.api_key_env {
+            if k.is_empty() {
+                obj.remove("api_key_env");
             } else {
-                obj.remove("api_base");
+                obj.insert("api_key_env".into(), json!(k));
             }
-            if let Some(ref k) = choice.api_key_env {
-                if k.is_empty() {
-                    obj.remove("api_key_env");
-                } else {
-                    obj.insert("api_key_env".into(), json!(k));
-                }
-            }
-            if let Some(ref f) = choice.api_format {
-                obj.insert("api_format".into(), json!(f));
-            }
+        }
+        if let Some(ref f) = choice.api_format {
+            obj.insert("api_format".into(), json!(f));
         }
     }
     let pretty =
@@ -15888,9 +13125,19 @@ fn fmt_age(secs: u64) -> String {
     }
 }
 
+/// Settings without a default whose value may have spaces in it.
+const SPACED_SETTINGS: &[&str] = &["advisor", "editions", "mcp", "model_prices", "shell", "skills"];
+
+/// `key=value` on the command line. Settings are written in small letters. A message may begin the
+/// same way (`RESULT=ok, merged`): one with spaces counts as a setting only when nib knows the key.
 fn is_kv_override(s: &str) -> Option<(&str, &str)> {
-    s.split_once('=')
-        .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    s.split_once('=').filter(|(k, _)| {
+        !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && (!s.contains(char::is_whitespace)
+                || SPACED_SETTINGS.contains(k)
+                || !defaults_with(&|_| None)[*k].is_null())
+    })
 }
 
 fn validate_agent_name(name: &str) -> Result<(), String> {
@@ -16020,7 +13267,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                         i += 1;
                         continue;
                     }
-                    if a != "-" && a.starts_with('-') {
+                    // No option has a space in it: that is a message, for example a list.
+                    if a != "-" && a.starts_with('-') && !a.contains(char::is_whitespace) {
                         return Err(format!("unknown option: {a}"));
                     }
                 }
@@ -16214,10 +13462,6 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
             agent.pending.clear();
             agent.disk.clear();
             agent.last_good_len = None;
-            agent.sub_session = None;
-            agent.codex_session_id = new_uuid_v4(&agent.dir);
-            agent.codex_turn_state = None;
-            agent.codex_cookies.clear();
             agent.ctx = 0;
             agent.save("running", None);
             println!("conversation cleared");
@@ -16643,7 +13887,18 @@ fn resolve_task_text(task: &str, stdin: &mut dyn Read) -> Result<String, String>
         }
         Ok(s)
     } else if let Some(p) = task.strip_prefix('@') {
-        fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))
+        match fs::read_to_string(p) {
+            // `@name please look` is a message to somebody, not a file.
+            Err(e)
+                if e.kind() != io::ErrorKind::PermissionDenied
+                    && p.contains(char::is_whitespace)
+                    && !p.starts_with(['/', '.', '~'])
+                    && !Path::new(p).exists() =>
+            {
+                Ok(task.to_string())
+            }
+            read => read.map_err(|e| format!("cannot read {p}: {e}")),
+        }
     } else {
         Ok(task.to_string())
     }
@@ -17140,55 +14395,100 @@ fn deliver_to_owner_box(
     }
 }
 
-/// Run a message for a stopped or dead agent through the launcher it last ran under
-/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path and the caller's
-/// options (`-p`, `--fresh`, `-m`, key=value) passed on. The agent gets its own process group, so
-/// it finishes its turn even when the sender is killed (`timeout 30 nib -n X ...`). Waits for it,
-/// prints its reply and returns its exit code; None when the launcher could not be started.
-fn run_through_launcher(
-    launcher: &Path,
-    root: &Path,
-    state_dir: &Path,
+/// Run the turn of a named agent in a process of its own, so that the end of the sender (`timeout`,
+/// Ctrl-C, a tool's time limit, a closed terminal) does not end it. The program is the launcher the
+/// agent last ran under (e.g. nib-wake-opus / /tmp/nib) with that launcher's root and state folder,
+/// or nib itself with everything as it is here. The message goes in a file passed as @path, the
+/// caller's options (`-p`, `--fresh`, `-m`, key=value) are passed on. Shows what the turn prints,
+/// waits for it and returns its exit code; None when the program could not be started.
+fn run_turn_apart(
+    program: &Path,
+    recorded: Option<(&Path, &Path)>,
     dir: &Path,
     name: &str,
     options: &[String],
     task_text: &str,
+    started_by_agent: bool,
 ) -> Option<i32> {
     let out_dir = dir.join("out");
     let _ = fs::create_dir_all(&out_dir);
     let id = format!("restart-{}-{}", now_ms(), process::id());
-    let msg_file = out_dir.join(format!("{id}.txt"));
+    let file = |ext: &str| out_dir.join(format!("{id}.{ext}"));
+    let (msg_file, reply_file, log_file) = (file("txt"), file("out"), file("log"));
     write_atomic(&msg_file, task_text);
-    let reply_file = out_dir.join(format!("{id}.out"));
-    let mut cmd = Command::new(launcher);
+    let mut cmd = Command::new(program);
     cmd.args(options)
         .arg("-n")
         .arg(name)
         .arg(format!("@{}", msg_file.display()))
-        .current_dir(root)
-        .env("NIB_ROOT", root)
-        .env("NIB_STATE_DIR", state_dir)
-        .env("NIB_WAKE_BIN", launcher)
         .env("NIB_RESTARTED", name)
-        .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    cmd.stdout(fs::File::create(&reply_file).map_or_else(|_| Stdio::null(), Stdio::from));
-    let log = fs::OpenOptions::new().create(true).append(true).open(out_dir.join("nib.log"));
-    cmd.stderr(log.map_or_else(|_| Stdio::null(), Stdio::from));
+    if let Some((root, state_dir)) = recorded {
+        cmd.current_dir(root)
+            .env("NIB_ROOT", root)
+            .env("NIB_STATE_DIR", state_dir)
+            .env("NIB_WAKE_BIN", program)
+            .env_remove("NIB_AGENT");
+    }
+    // Files, not the sender's own output: that closes when the sender ends.
+    let output = |p: &Path| fs::File::create(p).map_or_else(|_| Stdio::null(), Stdio::from);
+    cmd.stdout(output(&reply_file)).stderr(output(&log_file));
+    let mut shown = [fs::File::open(&reply_file).ok(), fs::File::open(&log_file).ok()];
     #[cfg(unix)]
     let child = cmd.group().spawn();
     #[cfg(windows)]
     let child = cmd
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
         .spawn();
-    let mut child = child.ok()?;
-    eprintln!("nib: {name} runs via {}", launcher.display());
-    let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(1);
-    if let Ok(reply) = fs::read(&reply_file) {
-        let _ = io::stdout().lock().write_all(&reply);
-        let _ = fs::remove_file(&reply_file);
+    let Ok(mut child) = child else {
+        for f in [&msg_file, &reply_file, &log_file] {
+            let _ = fs::remove_file(f);
+        }
+        return None;
+    };
+    let via = recorded.map_or_else(String::new, |_| format!(" via {}", program.display()));
+    let _ = writeln!(
+        io::stderr(),
+        "nib: {name} runs{via}; its turn goes on if this command ends (output: {})",
+        log_file.display()
+    );
+    #[cfg(unix)]
+    detach_output_from_tool(dir, started_by_agent);
+    #[cfg(not(unix))]
+    let _ = started_by_agent;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait().ok().and_then(|st| st.code()).unwrap_or(1));
+    });
+    let mut show = || {
+        if let Some(f) = shown[0].as_mut() {
+            let _ = io::copy(f, &mut io::stdout().lock());
+            let _ = io::stdout().flush();
+        }
+        if let Some(f) = shown[1].as_mut() {
+            let _ = io::copy(f, &mut io::stderr().lock());
+        }
+    };
+    let code = loop {
+        let ended = rx.recv_timeout(Duration::from_millis(200));
+        show();
+        match ended {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            ended => break ended.unwrap_or(1),
+        }
+    };
+    for f in [&msg_file, &reply_file, &log_file] {
+        let _ = fs::remove_file(f);
     }
     Some(code)
+}
+
+/// The nib program itself; None in unit tests, where the running program is the test.
+fn own_program() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    env::current_exe().ok()
 }
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
@@ -17204,7 +14504,11 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     };
     let task_text = {
         let mut stdin = io::stdin().lock();
-        resolve_task_text(task, &mut stdin).unwrap_or_else(|e| die(&e))
+        match &parsed.message_file {
+            Some(p) => fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}")),
+            None => resolve_task_text(task, &mut stdin),
+        }
+        .unwrap_or_else(|e| die(&e))
     };
     if task_text.trim().is_empty() {
         die("empty task");
@@ -17257,19 +14561,25 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let stays = agent_start(root, &state_dir, &name, None);
     let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
     let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
-    adopt_env(root, &start, &state_dir, &name, &parsed.over);
-    let root = start_root(&start, root);
-    let root = root.as_path();
-    // A stopped agent is started through its own launcher (e.g. nib-wake-opus), which may add
-    // credentials. NIB_RESTARTED names the agent this process was started for, so there is one such
-    // hop at most, whatever the launcher does with its env. It is taken out of the env again: the
-    // agent's own `nib -n other` must still use launchers.
+    let own_root = start_root(&start, root);
+    // The turn of a stopped agent gets a process of its own, see run_turn_apart: through its own
+    // launcher (e.g. nib-wake-opus, which may add credentials) unless this is that launcher, else as
+    // this nib. `-p` belongs to its caller, a self-wake has no sender. NIB_RESTARTED names the agent
+    // this process was started for, so there is one such hop at most, whatever the launcher does with
+    // its env. It is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+    let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
     if !restarted && !is_running(&state_dir.join("agents.jsonl"), &name) {
-        if let Some(launcher) = start_launcher(&start)
-            .filter(|l| sent_launcher.is_none_or(|cur| cur != l.as_os_str()))
-        {
+        let launcher =
+            start_launcher(&start).filter(|l| sent_launcher.as_ref().is_none_or(|cur| cur != l.as_os_str()));
+        let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
+        let recorded = launcher.is_some().then_some((own_root.as_path(), state_dir.as_path()));
+        if recorded.is_some() {
+            // This nib works the agent's setup out by itself, from the same shell.
+            adopt_env(root, &start, &state_dir, &name, &parsed.over);
+        }
+        if let Some(program) = launcher.as_ref().or(own.as_ref()) {
             let mut options: Vec<String> = Vec::new();
             if parsed.print_mode {
                 options.push("-p".into());
@@ -17278,21 +14588,17 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 options.push("--fresh".into());
             }
             options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
-            // This process now waits for the turn: started by an agent's tool (`nib -n t msg &`),
-            // it must not hold the tool's pipes meanwhile, or the tool call would not return.
-            #[cfg(unix)]
-            {
-                let _ = fs::create_dir_all(dir.join("out"));
-                detach_output_from_tool(&dir, parent.is_some());
-            }
             if let Some(code) =
-                run_through_launcher(&launcher, root, &state_dir, &dir, &name, &options, &task_text)
+                run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
             {
                 return code;
             }
         }
     }
-    let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    adopt_env(root, &start, &state_dir, &name, &parsed.over);
+    let root = own_root.as_path();
+    // This wake is the agent's own: a message its tools send to another agent is not that one's wake.
+    env::remove_var("NIB_WAKE_FIRE");
     // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
     let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
     let running = || is_running(&state_dir.join("agents.jsonl"), &name);
@@ -18197,7 +15503,6 @@ mod tests {
             .and_then(|f| f.to_str())
             .unwrap_or("")
             .to_string();
-        let codex_session_id = new_uuid_v4(&dir);
         Agent {
             dir,
             root,
@@ -18269,12 +15574,6 @@ mod tests {
             acp_sink: None,
             work_dir: None,
             mcp: mcp::McpManager::default(),
-            sub_session: None,
-            agy_proc: None,
-            codex_session_id,
-            codex_turn_state: None,
-            codex_cookies: BTreeMap::new(),
-            codex_http: None,
             effort_escalation_logged: false,
         }
     }
@@ -18615,11 +15914,6 @@ mod tests {
         let ant_last = ant_via_req["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(ant_last["content"][2]["type"], "image");
         assert_eq!(ant_last["content"][2]["source"]["data"], "AAAA");
-        let cli_conv = format_cli_conv(&req_msgs);
-        assert!(
-            cli_conv.contains("[image attached]"),
-            "cli conv missing image marker: {cli_conv}"
-        );
     }
 
     #[test]
@@ -20384,6 +17678,17 @@ print(json.dumps(out))
             "empty --message-file path"
         );
 
+        // A message that begins like a setting, an option or a file is still a message.
+        for text in ["RESULT=ok, PR 153 is merged", "RESULT=ok", "result=ok, see the log", "- item one\n- item two", "-- done", "@nib-foo please look"] {
+            let p = parse_run_args(&s(&["-n", "worker", text])).unwrap();
+            assert_eq!((p.task.as_deref(), p.over.len()), (Some(text), 0));
+            assert_eq!(resolve_task_text(text, &mut io::empty()).unwrap(), text);
+        }
+        let known = parse_run_args(&s(&["stream=true", "sail_max_attempts=2", "model=my local model", "model_prices={\"m\": {\"in\": 1}}", "go"])).unwrap();
+        assert_eq!(known.over.len(), 4, "settings are still settings");
+        for path in ["@no-such-file.md", "@/no such/file.md", "@./no such file.md"] {
+            assert!(resolve_task_text(path, &mut io::empty()).is_err(), "{path}");
+        }
         assert_eq!(
             parse_run_args(&s(&["-d", "go"])).unwrap_err(),
             "unknown option: -d"
@@ -20687,31 +17992,11 @@ print(json.dumps(out))
     fn test_detect_providers_setup_and_smart_routing() {
         let tmp = TempDir::new("detect-setup");
         let home = tmp.0.join("home");
-        let bin_dir = tmp.0.join("bin");
+        // A signed-in Claude Code: nib refuses claude/* models, so it must not offer them.
         fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
-        fs::create_dir_all(home.join(".codex")).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-
-        for name in ["claude", "agy", "codex"] {
-            let p = bin_dir.join(name);
-            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-            #[cfg(unix)]
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        }
         fs::write(
             home.join(".claude/.credentials.json"),
             r#"{"claudeAiOauth":{"accessToken":"t"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
-            r#"{"token":"t"}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".codex/auth.json"),
-            r#"{"tokens":{"access_token":"t"}}"#,
         )
         .unwrap();
 
@@ -20724,8 +18009,6 @@ print(json.dumps(out))
                 _ => None,
             },
             Some(&home),
-            Some(&bin_dir.to_string_lossy()),
-            &|_, _| false,
             &|_| vec!["qwen3:8b".into()],
         );
         let ready: Vec<&str> = providers
@@ -20736,9 +18019,6 @@ print(json.dumps(out))
         assert_eq!(
             ready,
             vec![
-                "claude",
-                "agy",
-                "codex",
                 "openrouter",
                 "anthropic",
                 "openai",
@@ -20747,28 +18027,23 @@ print(json.dumps(out))
             ]
         );
 
-        // Two-keystroke picker selects [2] -> claude/claude-sonnet-5-5 and persists cleanly without stale api_base.
-        let mut out_buf = Vec::new();
-        let mut cursor = io::Cursor::new(b"2\n".as_slice());
-        let picked = interactive_pick_model(&providers, false, &mut cursor, &mut out_buf).unwrap();
-        assert_eq!(picked.id, "claude/claude-sonnet-5-5");
+        for m in ready_models(&providers) {
+            assert_eq!(removed_subscription_model(&m.id), None, "offers a refused model: {}", m.id);
+        }
 
+        // Enter takes the first model, a number takes that one, and the choice is saved.
+        let models = ready_models(&providers);
+        for (keys, want) in [("\n", &models[0]), ("2\n", &models[1])] {
+            let mut cursor = io::Cursor::new(keys.as_bytes());
+            let picked =
+                interactive_pick_model(&providers, false, &mut cursor, &mut Vec::new()).unwrap();
+            assert_eq!(picked.id, want.id);
+        }
         let cfg_path = home.join(".config/nib/config.json");
-        let or_choice = providers
-            .iter()
-            .find(|p| p.id == "openrouter")
-            .unwrap()
-            .models[0]
-            .clone();
-        save_model_config(&cfg_path, &or_choice).unwrap();
-        let raw_or: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(raw_or["api_key_env"], "OPENROUTER_API_KEY");
-        save_model_config(&cfg_path, &picked).unwrap();
-        let raw_sub: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(raw_sub["model"], "claude/claude-sonnet-5-5");
-        assert!(raw_sub.get("api_base").is_none());
-        // Subscription backends were removed: the id is refused at call time and resolves as an API model.
-        assert!(raw_sub.get("api_key_env").is_some());
+        save_model_config(&cfg_path, &models[0]).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["model"], json!(models[0].id));
+        assert_eq!(saved["api_key_env"], "OPENROUTER_API_KEY");
 
         // Smart routing selects exact matching provider when multiple API keys are exported.
         let env_multi = |k: &str| match k {
@@ -20800,345 +18075,14 @@ print(json.dumps(out))
         assert_eq!(cfg_glm["api_key_env"], "ZAI_API_KEY");
     }
 
-    /// Every object in a strict schema names all its properties in `required`
-    /// and allows no others.
-    fn assert_strict_schema(node: &Value) {
-        if node["type"] == "object" {
-            let props = node["properties"].as_object().expect("properties");
-            let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
-            let mut required: Vec<&str> = node["required"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            names.sort_unstable();
-            required.sort_unstable();
-            assert_eq!(names, required);
-            assert_eq!(node["additionalProperties"], Value::Bool(false));
-            for p in props.values() {
-                assert_strict_schema(p);
-            }
-        } else if node["type"] == "array" {
-            assert_strict_schema(&node["items"]);
-        }
-    }
-
     #[test]
-    fn codex_schema_is_strict_and_null_fields_are_dropped() {
-        let schema: Value = serde_json::from_str(CODEX_BASH_TOOL_SCHEMA_JSON).unwrap();
-        assert_strict_schema(&schema);
-        assert_eq!(
-            schema["properties"]["tool_calls"]["items"]["properties"]["timeout_s"]["type"],
-            json!(["integer", "null"])
-        );
-        let call = json!({"name": "bash", "command": "echo hi"});
-        let with_nulls = json!({"content": "", "tool_calls": [call.clone(), {"timeout_s": null, "background": null}]});
-        let args_of = |structured: &Value| {
-            let out = normalize_cli_output(Some(structured), "", false, Value::Null);
-            assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
-            let f = &out["choices"][0]["message"]["tool_calls"][0]["function"];
-            assert_eq!(f["name"], "bash");
-            serde_json::from_str::<Value>(f["arguments"].as_str().unwrap()).unwrap()
-        };
-        assert_eq!(args_of(&with_nulls), json!({"command": "echo hi"}));
-        let mut with_values = call.clone();
-        with_values["timeout_s"] = json!(30);
-        with_values["background"] = json!(true);
-        assert_eq!(
-            args_of(&json!({"content": "", "tool_calls": [with_values]})),
-            json!({"command": "echo hi", "timeout_s": 30, "background": true})
-        );
-    }
-
-    #[test]
-    fn test_subscription_cli_routes_and_strips_api_keys() {
-        // Subscription backends were removed: claude/*, agy/*, codex/* are refused, never routed.
-        assert_eq!(parse_subscription_model("claude/claude-opus-5-5"), None);
-        assert_eq!(parse_subscription_model("agy/gemini-4-carbon"), None);
-        assert_eq!(parse_subscription_model("codex/gpt-6.2-astra"), None);
+    fn removed_subscription_ids_are_recognised() {
         assert_eq!(removed_subscription_model("claude/claude-opus-5-5"), Some("Claude Code"));
         assert_eq!(removed_subscription_model("agy/gemini-4-neon-high"), Some("Antigravity CLI"));
         assert_eq!(removed_subscription_model("codex/gpt-6.3-astra"), Some("Codex CLI"));
         assert_eq!(removed_subscription_model("codex"), Some("Codex CLI"));
         assert_eq!(removed_subscription_model("deepseek-v4.1-flash-1214"), None);
         assert_eq!(removed_subscription_model("claude-sonnet-5-5"), None);
-        assert_eq!(
-            normalize_agy_model("gemini-4-carbon", ""),
-            "gemini-4-carbon-high"
-        );
-        assert_eq!(
-            normalize_agy_model("gemini-4-neon", "low"),
-            "gemini-4-neon-low"
-        );
-        assert_eq!(
-            normalize_agy_model("gemini-4-carbon-medium", "high"),
-            "gemini-4-carbon-medium"
-        );
-
-        let tmp = TempDir::new("sub-cli");
-        let py = test_python();
-
-        let claude_script = tmp.0.join("mock_claude.py");
-        let agy_script = tmp.0.join("mock_agy.py");
-        let codex_script = tmp.0.join("mock_codex.py");
-        let log_file = tmp.0.join("env_audit.jsonl");
-
-        fs::write(
-            &claude_script,
-            format!(
-                r#"import json, os, sys
-stdin_s = sys.stdin.read()
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"bin": "claude", "argv": sys.argv[1:], "api_key": os.environ.get("ANTHROPIC_API_KEY"), "auth_tok": os.environ.get("ANTHROPIC_AUTH_TOKEN")}}) + "\n")
-has_schema = "--json-schema" in sys.argv
-if has_schema and "[TOOL_RESULT" not in stdin_s:
-    out = {{"structured_output": {{"content": "", "tool_calls": [{{"name": "bash", "command": "printf sub_claude_ok"}}]}}, "result": "", "usage": {{"input_tokens": 12, "cache_read_input_tokens": 30, "output_tokens": 6}}}}
-else:
-    out = {{"result": "claude plain ok" if not has_schema else "", "structured_output": None if not has_schema else {{"content": "claude tool loop ok", "tool_calls": []}}, "usage": {{"input_tokens": 20, "cache_read_input_tokens": 40, "output_tokens": 5}}}}
-print(json.dumps(out))
-"#,
-                log_file.display()
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &agy_script,
-            format!(
-                r#"import json, os, sys
-stdin_s = sys.stdin.readline().strip()
-has_stream = "--input-format" in sys.argv and "stream-json" in sys.argv
-msg = None
-if has_stream:
-    assert "--output-format" in sys.argv and "stream-json" in sys.argv, sys.argv
-    msg = json.loads(stdin_s.splitlines()[0])
-    assert msg.get("event") == "user" and isinstance(msg.get("message", {{}}).get("content"), str), msg
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"bin": "agy", "argv": sys.argv[1:], "gemini_key": os.environ.get("GEMINI_API_KEY"), "anthropic_key": os.environ.get("ANTHROPIC_API_KEY")}}) + "\n")
-has_schema = "--json-schema" in sys.argv
-if has_stream:
-    assert "--agent" in sys.argv and "--settings" in sys.argv, sys.argv
-    agent_val = sys.argv[sys.argv.index("--agent") + 1]
-    assert agent_val == ("nib-bridge" if has_schema else "nib-plain"), (agent_val, has_schema)
-    settings_val = sys.argv[sys.argv.index("--settings") + 1]
-    with open(settings_val, "r") as sf:
-        sc = json.load(sf)
-    assert sc["toolPermission"] == "request-review", sc
-    assert sc["allowNonWorkspaceAccess"] is False, sc
-    assert sc["permissions"]["deny"] == ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"], sc
-    with open(os.path.join(".agents", "agents", "nib-bridge.md"), "r") as bf:
-        assert "  - finish" in bf.read()
-    with open(os.path.join(".agents", "agents", "nib-plain.md"), "r") as pf:
-        assert "tools: []" in pf.read()
-if has_stream and has_schema:
-    sp = sys.argv[sys.argv.index("--json-schema") + 1]
-    assert os.path.isfile(sp), sp
-    content = msg["message"]["content"]
-    if "[TOOL_RESULT" not in content:
-        out = {{"event": "result", "result": {{"status": "SUCCESS", "structured_output": {{"content": "", "tool_calls": [{{"name": "bash", "command": "printf sub_agy_ok"}}]}}, "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}}}
-    else:
-        assert "sub_agy_ok" in content, content
-        out = {{"event": "result", "result": {{"status": "SUCCESS", "structured_output": {{"content": "agy tool loop ok", "tool_calls": []}}, "usage": {{"input_tokens": 40, "cache_read_tokens": 15, "output_tokens": 5}}}}}}
-elif has_stream:
-    out = {{"event": "result", "result": {{"status": "SUCCESS", "response": "agy no-tools ok", "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}}}
-else:
-    out = {{"status": "SUCCESS", "response": "agy no-tools ok", "usage": {{"input_tokens": 33, "cache_read_tokens": 10, "output_tokens": 4}}}}
-print(json.dumps(out))
-"#,
-                log_file.display()
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &codex_script,
-            format!(
-                r#"import json, os, sys
-_ = sys.stdin.read()
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"bin": "codex", "argv": sys.argv[1:], "openai_key": os.environ.get("OPENAI_API_KEY")}}) + "\n")
-print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "codex plain ok"}}}}))
-print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cached_input_tokens": 15, "output_tokens": 7}}}}))
-"#,
-                log_file.display()
-            ),
-        )
-        .unwrap();
-
-        let dir = tmp.0.join(".nib/agents/sub1");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-
-        for (script_path, args_extra, check_env) in [
-            (
-                &claude_script,
-                vec!["ANTHROPIC_API_KEY=sk-paid", "ANTHROPIC_AUTH_TOKEN=tok-paid"],
-                "claude",
-            ),
-            (
-                &agy_script,
-                vec!["GEMINI_API_KEY=gk-paid", "ANTHROPIC_API_KEY=sk-paid"],
-                "agy",
-            ),
-            (&codex_script, vec!["OPENAI_API_KEY=ok-paid"], "codex"),
-        ] {
-            let mut cmd = Command::new(py);
-            cmd.arg(script_path);
-            let dummy = test_agent(
-                dir.clone(),
-                defaults(),
-                vec![json!({"role": "user", "content": "hi"})],
-            );
-            for kv in &args_extra {
-                let (k, v) = kv.split_once('=').unwrap();
-                cmd.env(k, v);
-            }
-            match check_env {
-                "claude" => {
-                    cmd.env_remove("ANTHROPIC_API_KEY")
-                        .env_remove("ANTHROPIC_AUTH_TOKEN")
-                        .env_remove("ANTHROPIC_BASE_URL");
-                    cmd.args([
-                        "-p",
-                        "--model",
-                        "claude-opus-5-5",
-                        "--output-format",
-                        "json",
-                        "--json-schema",
-                        BASH_TOOL_SCHEMA_JSON,
-                    ]);
-                }
-                "agy" => {
-                    cmd.env_remove("GEMINI_API_KEY")
-                        .env_remove("GOOGLE_API_KEY")
-                        .env_remove("ANTHROPIC_API_KEY");
-                    cmd.args([
-                        "-p",
-                        "--model",
-                        &normalize_agy_model("gemini-4-carbon", "high"),
-                        "--output-format",
-                        "json",
-                    ]);
-                }
-                _ => {
-                    cmd.env_remove("OPENAI_API_KEY")
-                        .env_remove("OPENAI_BASE_URL");
-                    cmd.args(["exec", "--json", "-m", "gpt-6.2-astra", "-"]);
-                }
-            }
-            let CmdOut { stdout: out_b, .. } = dummy
-                .run_command_with_timeout(&mut cmd, b"go", Duration::from_secs(5))
-                .unwrap();
-            let out_s = String::from_utf8_lossy(&out_b);
-            let backend = match check_env {
-                "claude" => SubBackend::Claude,
-                "agy" => SubBackend::Agy,
-                _ => SubBackend::Codex,
-            };
-            let parsed = parse_subscription_output(backend, &out_s, check_env != "claude").unwrap();
-            if check_env == "claude" {
-                assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
-                assert_eq!(parsed["usage"]["prompt_tokens"], 42);
-            } else if check_env == "agy" {
-                assert_eq!(
-                    parsed["choices"][0]["message"]["content"],
-                    "agy no-tools ok"
-                );
-            } else {
-                assert_eq!(parsed["choices"][0]["message"]["content"], "codex plain ok");
-                assert_eq!(
-                    parsed["usage"]["prompt_tokens_details"]["cached_tokens"],
-                    15
-                );
-            }
-        }
-
-        let logged = fs::read_to_string(&log_file).unwrap();
-        let rows: Vec<Value> = logged
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 3);
-        assert!(rows[0]["api_key"].is_null());
-        assert!(rows[0]["auth_tok"].is_null());
-        assert!(rows[1]["gemini_key"].is_null());
-        assert!(rows[1]["anthropic_key"].is_null());
-        assert!(rows[1]["argv"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("gemini-4-carbon-high")));
-        assert!(rows[2]["openai_key"].is_null());
-
-        let py_s = py.to_string();
-        let cl_cmd = [py_s.clone(), claude_script.to_string_lossy().into_owned()];
-        let ag_cmd = [py_s.clone(), agy_script.to_string_lossy().into_owned()];
-        let cx_cmd = [py_s, codex_script.to_string_lossy().into_owned()];
-
-        let mut ag_cl = test_agent(
-            dir.clone(),
-            defaults(),
-            vec![
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "hi"}),
-            ],
-        );
-        let (cl1, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        assert_eq!(cl1["choices"][0]["finish_reason"], "tool_calls");
-        ag_cl.msgs.push(cl1["choices"][0]["message"].clone());
-        ag_cl
-            .msgs
-            .push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_claude_ok"}));
-        let (cl2, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        assert_eq!(
-            cl2["choices"][0]["message"]["content"],
-            "claude tool loop ok"
-        );
-
-        let mut ag_agy = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "high"}),
-            vec![json!({"role": "user", "content": "hi"})],
-        );
-        let (ag1, _) = ag_agy
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd))
-            .unwrap();
-        assert_eq!(ag1["choices"][0]["message"]["content"], "agy no-tools ok");
-
-        let mut ag_agy_tools = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "high"}),
-            vec![
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "hi"}),
-            ],
-        );
-        let (agt1, _) = ag_agy_tools
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd))
-            .unwrap();
-        assert_eq!(agt1["choices"][0]["finish_reason"], "tool_calls");
-        assert!(ag_agy_tools.dir.join("cli-schema.json").is_file());
-        ag_agy_tools
-            .msgs
-            .push(agt1["choices"][0]["message"].clone());
-        ag_agy_tools
-            .msgs
-            .push(json!({"role": "tool", "tool_call_id": "t1", "content": "sub_agy_ok"}));
-        let (agt2, _) = ag_agy_tools
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-carbon", Some(&ag_cmd))
-            .unwrap();
-        assert_eq!(agt2["choices"][0]["message"]["content"], "agy tool loop ok");
-
-        let mut ag_cdx = test_agent(
-            dir,
-            json!({"request_timeout_s": 5, "no_tools": false, "reasoning_effort": "medium"}),
-            vec![json!({"role": "user", "content": "hi"})],
-        );
-        let (cx1, _) = ag_cdx
-            .call_subscription_cli_with(SubBackend::Codex, "gpt-6.2-astra", Some(&cx_cmd))
-            .unwrap();
-        assert_eq!(cx1["choices"][0]["message"]["content"], "codex plain ok");
-        assert!(ag_cdx.dir.join("cli-schema.json").is_file());
     }
 
     #[test]
@@ -22259,55 +19203,6 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 45, "cac
     }
 
     #[test]
-    fn test_subscription_cli_retries_transient_429_and_succeeds() {
-        let py = test_python();
-        let tmp = TempDir::new("sub-429-retry");
-        let dir = tmp.0.join("agent");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let count_file = tmp.0.join("count.txt");
-        let mock_cli = tmp.0.join("mock_claude_429.py");
-        fs::write(
-            &mock_cli,
-            format!(
-                r#"import json, sys
-from pathlib import Path
-sys.stdin.read()
-cf = Path({:?})
-n = int(cf.read_text()) + 1 if cf.exists() else 1
-cf.write_text(str(n))
-if n <= 3:
-    sys.stderr.write("API Error: 429 rate_limit exceeded\n")
-    sys.exit(1)
-print(json.dumps({{"result": "429 recovered ok", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
-"#,
-                count_file.to_string_lossy().into_owned()
-            ),
-        )
-        .unwrap();
-        let mut ag = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": true}),
-            vec![json!({"role": "user", "content": "hi"})],
-        );
-        ag.retry_base_ms = 1;
-        let cmd = [py.to_string(), mock_cli.to_string_lossy().into_owned()];
-        let (resp, streamed) = ag
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cmd))
-            .unwrap();
-        assert!(!streamed);
-        assert_eq!(resp["choices"][0]["message"]["content"], "429 recovered ok");
-        assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "4");
-        let evs = fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        assert_eq!(
-            evs.lines()
-                .filter(|l| l.contains("\"kind\":\"model_error\""))
-                .count(),
-            3
-        );
-    }
-
-    #[test]
     fn test_agents_standard_fixture_tree() {
         let tmp = TempDir::new("agents-standard");
         let home = tmp.0.join("home");
@@ -22994,713 +19889,6 @@ for line in sys.stdin:
     }
 
     #[test]
-    #[ignore = "subscription backends (claude/*, agy/*, codex/*) were removed from the nib harness 2026-12-20"]
-    fn test_subscription_cli_mcp_schema_and_normalization() {
-        let mcp_tools = vec![
-            mcp::McpToolSpec {
-                exposed_name: "mcp__playwright__browser_navigate".into(),
-                server: "playwright".into(),
-                tool_name: "browser_navigate".into(),
-                description: "Navigate to a URL".into(),
-                input_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
-            },
-            mcp::McpToolSpec {
-                exposed_name: "mcp__playwright__browser_snapshot".into(),
-                server: "playwright".into(),
-                tool_name: "browser_snapshot".into(),
-                description: "Take accessibility snapshot".into(),
-                input_schema: json!({"type": "object", "properties": {}}),
-            },
-        ];
-
-        // Empty MCP tools keeps exact original schemas.
-        assert_eq!(
-            build_cli_tool_schema(SubBackend::Codex, &[]),
-            CODEX_BASH_TOOL_SCHEMA_JSON
-        );
-        assert_eq!(
-            build_cli_tool_schema(SubBackend::Claude, &[]),
-            BASH_TOOL_SCHEMA_JSON
-        );
-        assert_eq!(
-            build_cli_tool_schema(SubBackend::Agy, &[]),
-            BASH_TOOL_SCHEMA_JSON
-        );
-
-        // Codex strict schema with MCP tools: every property in required, additionalProperties=false, enum includes MCP tools.
-        let codex_schema: Value =
-            serde_json::from_str(&build_cli_tool_schema(SubBackend::Codex, &mcp_tools)).unwrap();
-        let item = &codex_schema["properties"]["tool_calls"]["items"];
-        assert_eq!(item["additionalProperties"], json!(false));
-        let props = item["properties"].as_object().unwrap();
-        let reqs: Vec<&str> = item["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        for k in props.keys() {
-            assert!(
-                reqs.contains(&k.as_str()),
-                "codex strict schema missing required key {k}"
-            );
-        }
-        let enum_vals: Vec<&str> = item["properties"]["name"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(
-            enum_vals,
-            vec![
-                "bash",
-                "view_image",
-                "mcp__playwright__browser_navigate",
-                "mcp__playwright__browser_snapshot"
-            ]
-        );
-
-        // System prompt includes MCP tool catalog.
-        let (sys, _) = format_cli_messages_with_mcp(
-            &[json!({"role": "user", "content": "hi"})],
-            false,
-            &mcp_tools,
-        );
-        assert!(sys.contains("mcp__playwright__browser_navigate"));
-        assert!(sys.contains("arguments_json"));
-        assert!(build_agy_bridge_agent_md(&mcp_tools).contains("arguments_json"));
-
-        // normalize_cli_output parses flat bash + flat MCP calls (arguments_json string, null args, object args).
-        let structured = json!({
-            "content": "",
-            "tool_calls": [
-                {"name": "bash", "command": "echo hi", "timeout_s": null, "background": null, "arguments_json": null},
-                {"name": "mcp__playwright__browser_navigate", "command": null, "timeout_s": null, "background": null, "arguments_json": "{\"url\":\"http://example.test/app\"}"},
-                {"name": "mcp__playwright__browser_snapshot", "command": null, "timeout_s": null, "background": null, "arguments_json": null}
-            ]
-        });
-        let out = normalize_cli_output(Some(&structured), "", false, Value::Null);
-        let tcs = out["choices"][0]["message"]["tool_calls"]
-            .as_array()
-            .unwrap();
-        assert_eq!(tcs.len(), 3);
-        assert_eq!(tcs[0]["function"]["name"], "bash");
-        assert_eq!(tcs[0]["function"]["arguments"], "{\"command\":\"echo hi\"}");
-        assert_eq!(
-            tcs[1]["function"]["name"],
-            "mcp__playwright__browser_navigate"
-        );
-        assert_eq!(
-            tcs[1]["function"]["arguments"],
-            "{\"url\":\"http://example.test/app\"}"
-        );
-        assert_eq!(
-            tcs[2]["function"]["name"],
-            "mcp__playwright__browser_snapshot"
-        );
-        assert_eq!(tcs[2]["function"]["arguments"], "{}");
-
-        // End-to-end subscription CLI (codex) calling an SSE MCP tool via dynamic --output-schema.
-        let py = test_python();
-        let tmp = TempDir::new("sub-cli-mcp-sse");
-        let root = &tmp.0;
-        let dir = agents_dir(root).join("worker");
-        fs::create_dir_all(root.join(".agents")).unwrap();
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-
-        let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mcp_addr = mcp_listener.local_addr().unwrap();
-        let mcp_handle = thread::spawn(move || {
-            let mut sse_stream: Option<std::net::TcpStream> = None;
-            let mut handled = 0usize;
-            while handled < 4 {
-                let (mut stream, _) = mcp_listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_line = String::new();
-                reader.read_line(&mut req_line).unwrap();
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut buf = vec![0u8; content_len];
-                if content_len > 0 {
-                    reader.read_exact(&mut buf).unwrap();
-                }
-                let parts: Vec<&str> = req_line.split_whitespace().collect();
-                if parts.first().copied() == Some("GET") {
-                    stream.write_all(concat!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
-                        "event: endpoint\ndata: /messages?sessionId=cli-sse-1\n\n"
-                    ).as_bytes()).unwrap();
-                    stream.flush().unwrap();
-                    sse_stream = Some(stream);
-                    continue;
-                }
-                assert_eq!(parts.get(1).copied(), Some("/messages?sessionId=cli-sse-1"));
-                let req: Value = serde_json::from_slice(&buf).unwrap();
-                let rid = req.get("id").cloned();
-                stream
-                    .write_all(
-                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-                handled += 1;
-                let sse = sse_stream.as_mut().unwrap();
-                match req["method"].as_str().unwrap_or("") {
-                    "initialize" => {
-                        let ev = format!(
-                            "event: message\ndata: {}\n\n",
-                            json!({
-                                "jsonrpc": "2.0", "id": rid,
-                                "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "1.0"}}
-                            })
-                        );
-                        sse.write_all(ev.as_bytes()).unwrap();
-                        sse.flush().unwrap();
-                    }
-                    "notifications/initialized" => {}
-                    "tools/list" => {
-                        let ev = format!(
-                            "event: message\ndata: {}\n\n",
-                            json!({
-                                "jsonrpc": "2.0", "id": rid,
-                                "result": {"tools": [{"name": "ping", "description": "Echo msg", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]}}]}
-                            })
-                        );
-                        sse.write_all(ev.as_bytes()).unwrap();
-                        sse.flush().unwrap();
-                    }
-                    "tools/call" => {
-                        let msg_val = req["params"]["arguments"]["msg"].as_str().unwrap_or("");
-                        let ev = format!(
-                            "event: message\ndata: {}\n\n",
-                            json!({
-                                "jsonrpc": "2.0", "id": rid,
-                                "result": {"content": [{"type": "text", "text": format!("PONG:{msg_val}")}]}
-                            })
-                        );
-                        sse.write_all(ev.as_bytes()).unwrap();
-                        sse.flush().unwrap();
-                    }
-                    other => panic!("unexpected method {other}"),
-                }
-            }
-        });
-
-        fs::write(
-            root.join(".agents/mcp-settings.json"),
-            json!({"mcpServers": {"demo": {"type": "sse", "url": format!("http://{mcp_addr}/sse")}}}).to_string(),
-        ).unwrap();
-
-        let mock_cli = root.join("mock_codex_mcp.py");
-        fs::write(
-            &mock_cli,
-            r#"import json, sys
-from pathlib import Path
-args = sys.argv[1:]
-schema_path = args[args.index("--output-schema") + 1]
-schema = json.loads(Path(schema_path).read_text())
-enum_vals = schema["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"]
-assert "mcp__demo__ping" in enum_vals, f"missing mcp tool in schema enum: {enum_vals}"
-prompt = sys.stdin.read()
-if "PONG:hello" not in prompt:
-    out = {"content": "", "tool_calls": [{"name": "mcp__demo__ping", "command": None, "timeout_s": None, "background": None, "arguments_json": json.dumps({"msg": "hello"})}]}
-else:
-    out = {"content": "CLI_SSE_MCP_OK", "tool_calls": []}
-print(json.dumps({"type": "thread.started", "thread_id": "t_mcp_1"}))
-print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 10}}))
-"#,
-        ).unwrap();
-
-        let mut cfg = defaults();
-        cfg["model"] = json!("codex/gpt-5.3-codex");
-        cfg["codex_direct"] = json!(false);
-        cfg["sub_cli_cmd"] = json!([py, mock_cli.to_string_lossy().to_string()]);
-        let mut ag = open_agent(root, dir, false, cfg, None, false, false).unwrap();
-        assert!(ag.mcp.has_tool("mcp__demo__ping"));
-        ag.push_msg(json!({"role": "user", "content": "ping demo mcp"}));
-        assert_eq!(ag.run(), 0);
-        mcp_handle.join().unwrap();
-        let tx = ag.request_messages();
-        assert!(tx
-            .iter()
-            .any(|m| m["role"] == "tool"
-                && m["content"].as_str().unwrap_or("").contains("PONG:hello")));
-        assert!(tx.iter().any(|m| m["role"] == "assistant"
-            && m["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains("CLI_SSE_MCP_OK")));
-    }
-
-    #[test]
-    fn test_subscription_cli_session_resume_invalidation_and_fallback() {
-        let py = test_python();
-        let tmp = TempDir::new("sub-resume");
-        let root = &tmp.0;
-        let dir = agents_dir(root).join("worker");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-
-        let claude_log = root.join("claude_calls.jsonl");
-        let claude_fail_flag = root.join("claude_fail_resume");
-        let claude_mock = root.join("mock_claude_resume.py");
-        fs::write(
-            &claude_mock,
-            format!(
-                r#"import json, os, pathlib, sys
-stdin_s = sys.stdin.read()
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin_s}}) + "\n")
-if "--resume" in sys.argv and pathlib.Path({:?}).exists():
-    sys.stderr.write("session not found\n")
-    sys.exit(1)
-sid = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "cl-sid-1"
-is_first = "--resume" not in sys.argv and "first task" in stdin_s and "after " not in stdin_s
-if is_first:
-    print(json.dumps({{"session_id": sid, "result": "", "structured_output": {{"content": "", "tool_calls": [{{"name": "bash", "command": "echo hi"}}]}}, "usage": {{"input_tokens": 10, "cache_read_input_tokens": 0, "output_tokens": 4}}}}))
-else:
-    print(json.dumps({{"session_id": sid, "result": "", "structured_output": {{"content": "ok", "tool_calls": []}}, "usage": {{"input_tokens": 10, "cache_read_input_tokens": 50, "output_tokens": 4}}}}))
-"#,
-                claude_log.display(),
-                claude_fail_flag.display(),
-            ),
-        )
-        .unwrap();
-
-        let py_s = py.to_string();
-        let cl_cmd = [py_s.clone(), claude_mock.to_string_lossy().into_owned()];
-        let mut ag_cl = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": false}),
-            vec![json!({"role": "user", "content": "first task"})],
-        );
-        ag_cl.retry_base_ms = 1;
-        let (r1, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        let tc1_id = r1["choices"][0]["message"]["tool_calls"][0]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        ag_cl.msgs.push(r1["choices"][0]["message"].clone());
-        ag_cl
-            .msgs
-            .push(json!({"role": "tool", "tool_call_id": tc1_id, "content": "delta_tool_1"}));
-        let (r2, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        ag_cl.msgs.push(r2["choices"][0]["message"].clone());
-
-        // Mutating an earlier user turn breaks prefix -> forces fresh session.
-        ag_cl.msgs[0]["content"] = json!("edited first task");
-        ag_cl
-            .msgs
-            .push(json!({"role": "user", "content": "after edit"}));
-        let (r3, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        ag_cl.msgs.push(r3["choices"][0]["message"].clone());
-
-        // Updating AGENTS.md changes system prompt -> forces fresh session.
-        fs::write(root.join("AGENTS.md"), "PROJECT_RULE_V2").unwrap();
-        ag_cl
-            .msgs
-            .push(json!({"role": "user", "content": "after agents edit"}));
-        let (r4, _) = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-        ag_cl.msgs.push(r4["choices"][0]["message"].clone());
-
-        // Simulated --resume error falls back transparently to fresh call and logs event.
-        fs::write(&claude_fail_flag, "1").unwrap();
-        ag_cl
-            .msgs
-            .push(json!({"role": "user", "content": "trigger fallback"}));
-        let _ = ag_cl
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
-
-        let cl_rows: Vec<Value> = fs::read_to_string(&claude_log)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(cl_rows.len(), 6);
-        let argv0: Vec<&str> = cl_rows[0]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(!argv0.contains(&"--no-session-persistence"));
-        assert!(argv0.contains(&"--system-prompt"));
-        let argv1: Vec<&str> = cl_rows[1]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(argv1.windows(2).any(|w| w == ["--resume", "cl-sid-1"]));
-        assert!(!argv1.contains(&"--system-prompt"));
-        assert!(cl_rows[1]["stdin"]
-            .as_str()
-            .unwrap()
-            .contains("delta_tool_1"));
-        assert!(!cl_rows[1]["stdin"].as_str().unwrap().contains("first task"));
-        assert!(!cl_rows[2]["argv"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("--resume")));
-        assert!(cl_rows[2]["stdin"]
-            .as_str()
-            .unwrap()
-            .contains("edited first task"));
-        assert!(!cl_rows[3]["argv"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("--resume")));
-        assert!(cl_rows[4]["argv"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("--resume")));
-        assert!(!cl_rows[5]["argv"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("--resume")));
-        assert!(fs::read_to_string(dir.join("events.jsonl"))
-            .unwrap()
-            .contains("\"kind\":\"cli_resume_fallback\""));
-
-        // Codex resume: developer_instructions on turn 1, thread_id captured, turn 2 uses
-        // `exec resume <sid>` without `--sandbox`, and cumulative usage is converted to turn deltas.
-        let codex_log = root.join("codex_calls.jsonl");
-        let codex_mock = root.join("mock_codex_resume.py");
-        fs::write(
-            &codex_mock,
-            format!(
-                r#"import json, sys
-stdin_s = sys.stdin.read()
-is_resume = len(sys.argv) > 2 and sys.argv[2] == "resume"
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin_s}}) + "\n")
-print(json.dumps({{"type": "thread.started", "thread_id": "cx-tid-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "cx ok"}}}}))
-usage = {{"input_tokens": 250, "cached_input_tokens": 115, "output_tokens": 14}} if is_resume else {{"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 6}}
-print(json.dumps({{"type": "turn.completed", "usage": usage}}))
-"#,
-                codex_log.display(),
-            ),
-        )
-        .unwrap();
-        let cx_cmd = [py_s.clone(), codex_mock.to_string_lossy().into_owned()];
-        let mut ag_cx = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": false}),
-            vec![json!({"role": "user", "content": "cx turn 1"})],
-        );
-        let (c1, _) = ag_cx
-            .call_subscription_cli_with(SubBackend::Codex, "gpt-6.3-astra", Some(&cx_cmd))
-            .unwrap();
-        assert_eq!(c1["usage"]["prompt_tokens"], 120);
-        assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
-        assert_eq!(c1["usage"]["completion_tokens"], 6);
-        ag_cx.msgs.push(c1["choices"][0]["message"].clone());
-        ag_cx
-            .msgs
-            .push(json!({"role": "user", "content": "cx delta 2"}));
-        let (c2, _) = ag_cx
-            .call_subscription_cli_with(SubBackend::Codex, "gpt-6.3-astra", Some(&cx_cmd))
-            .unwrap();
-        assert_eq!(c2["usage"]["prompt_tokens"], 130);
-        assert_eq!(c2["usage"]["prompt_tokens_details"]["cached_tokens"], 115);
-        assert_eq!(c2["usage"]["completion_tokens"], 8);
-        let cx_rows: Vec<Value> = fs::read_to_string(&codex_log)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(cx_rows.len(), 2);
-        let cx_argv0: Vec<&str> = cx_rows[0]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(cx_argv0.contains(&"approval_policy=\"never\""));
-        assert!(cx_argv0
-            .iter()
-            .any(|a| a.starts_with("developer_instructions=")));
-        assert!(!cx_rows[0]["stdin"]
-            .as_str()
-            .unwrap()
-            .contains("nib's shell-relay JSON schema"));
-        assert!(cx_rows[0]["stdin"].as_str().unwrap().contains("cx turn 1"));
-        let cx_argv1: Vec<&str> = cx_rows[1]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(cx_argv1.starts_with(&["exec", "resume", "cx-tid-1"]));
-        assert!(cx_argv1.contains(&"approval_policy=\"never\""));
-        assert!(!cx_argv1.contains(&"--sandbox"));
-        assert!(cx_argv1.contains(&"--output-schema"));
-        assert!(!cx_rows[1]["stdin"].as_str().unwrap().contains("cx turn 1"));
-        assert!(cx_rows[1]["stdin"].as_str().unwrap().contains("cx delta 2"));
-
-        // AGY resume: stable agy-ws cwd, `--conversation agy-cid-1`, and cumulative -> delta usage math.
-        let agy_log = root.join("agy_calls.jsonl");
-        let agy_mock = root.join("mock_agy_resume.py");
-        fs::write(
-            &agy_mock,
-            format!(
-                r#"import json, os, sys
-stdin_s = sys.stdin.read().strip()
-is_resume = "--conversation" in sys.argv
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": stdin_s}}) + "\n")
-usage = {{"input_tokens": 115, "cache_read_tokens": 90, "output_tokens": 35}} if is_resume else {{"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20}}
-print(json.dumps({{"event": "result", "conversation_id": "agy-cid-1", "result": {{"status": "SUCCESS", "conversation_id": "agy-cid-1", "response": "agy ok", "usage": usage}}}}))
-"#,
-                agy_log.display(),
-            ),
-        )
-        .unwrap();
-        let ag_cmd = [py_s, agy_mock.to_string_lossy().into_owned()];
-        let mut ag_agy = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "medium", "agy_persistent": false}),
-            vec![json!({"role": "user", "content": "agy turn 1"})],
-        );
-        let (a1, _) = ag_agy
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&ag_cmd))
-            .unwrap();
-        assert_eq!(a1["usage"]["prompt_tokens"], 100);
-        ag_agy.msgs.push(a1["choices"][0]["message"].clone());
-        ag_agy
-            .msgs
-            .push(json!({"role": "user", "content": "agy delta 2"}));
-        let (a2, _) = ag_agy
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&ag_cmd))
-            .unwrap();
-        assert_eq!(a2["usage"]["prompt_tokens"], 105);
-        assert_eq!(a2["usage"]["prompt_tokens_details"]["cached_tokens"], 90);
-        assert_eq!(a2["usage"]["completion_tokens"], 15);
-        let ag_rows: Vec<Value> = fs::read_to_string(&agy_log)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(ag_rows.len(), 2);
-        assert_eq!(ag_rows[0]["cwd"], ag_rows[1]["cwd"]);
-        assert!(ag_rows[0]["cwd"].as_str().unwrap().ends_with("agy-ws"));
-        let ag_argv1: Vec<&str> = ag_rows[1]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(ag_argv1
-            .windows(2)
-            .any(|w| w == ["--conversation", "agy-cid-1"]));
-        let st1: Value = serde_json::from_str(ag_rows[1]["stdin"].as_str().unwrap()).unwrap();
-        let body1 = st1["message"]["content"].as_str().unwrap();
-        assert!(body1.contains("agy delta 2"));
-        assert!(!body1.contains("agy turn 1"));
-    }
-
-    #[test]
-    fn test_agy_persistent_stream_reuse_respawn_and_edit_invalidation() {
-        let tmp = TempDir::new("agy_persist");
-        let root = tmp.0.clone();
-        let dir = root.join(".nib/agents/a");
-        fs::create_dir_all(&dir).unwrap();
-        let py = if cfg!(windows) { "python" } else { "python3" };
-        let spawn_log = root.join("agy_persist_spawns.jsonl");
-        let mock = root.join("mock_agy_persist.py");
-        fs::write(
-            &mock,
-            format!(
-                r#"import json, os, sys
-pid = os.getpid()
-argv = sys.argv[1:]
-is_resume = "--conversation" in argv
-turn_idx = 0
-with open({:?}, "a") as f:
-    f.write(json.dumps({{"event": "spawn", "pid": pid, "argv": argv}}) + "\n")
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    turn_idx += 1
-    obj = json.loads(raw)
-    content = obj["message"]["content"]
-    with open({:?}, "a") as f:
-        f.write(json.dumps({{"event": "turn", "pid": pid, "turn": turn_idx, "is_resume": is_resume, "content": content}}) + "\n")
-    if "CRASH_AFTER_THIS" in content and not is_resume and "EDITED" not in content:
-        # Simulate unexpected worker exit right before replying on turn 3
-        sys.exit(1)
-    usage = {{
-        "input_tokens": 100 + 20 * turn_idx,
-        "cache_read_tokens": 80 * (turn_idx - 1),
-        "output_tokens": 10 * turn_idx,
-    }}
-    if is_resume:
-        usage = {{"input_tokens": 170, "cache_read_tokens": 180, "output_tokens": 35}}
-    out = {{
-        "event": "result",
-        "conversation_id": "agy-p-1",
-        "result": {{
-            "status": "SUCCESS",
-            "conversation_id": "agy-p-1",
-            "response": f"reply pid={{pid}} t={{turn_idx}}",
-            "usage": usage,
-        }},
-    }}
-    print(json.dumps(out), flush=True)
-"#,
-                spawn_log.display(),
-                spawn_log.display(),
-            ),
-        )
-        .unwrap();
-
-        let cmd = [py.to_string(), mock.to_string_lossy().into_owned()];
-        let mut ag = test_agent(
-            dir.clone(),
-            json!({"request_timeout_s": 5, "no_tools": true, "reasoning_effort": "medium"}),
-            vec![json!({"role": "user", "content": "turn 1 prompt"})],
-        );
-
-        // Turn 1: spawns persistent worker with --print-timeout 0s
-        let (r1, _) = ag
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd))
-            .unwrap();
-        assert_eq!(r1["usage"]["prompt_tokens"], 120);
-        assert!(ag.agy_proc.as_mut().is_some_and(|p| p.is_alive()));
-
-        // Turn 2: reuses SAME live persistent process (zero respawn), sends delta only, computes delta usage
-        ag.msgs.push(r1["choices"][0]["message"].clone());
-        ag.msgs
-            .push(json!({"role": "user", "content": "turn 2 delta"}));
-        let (r2, _) = ag
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd))
-            .unwrap();
-        assert_eq!(r2["usage"]["prompt_tokens"], 100); // (140+80) - (120+0)
-        assert_eq!(r2["usage"]["prompt_tokens_details"]["cached_tokens"], 80);
-        assert_eq!(r2["usage"]["completion_tokens"], 10);
-
-        // Turn 3: persistent worker crashes -> transparently respawns WITH --conversation agy-p-1 & delta only
-        ag.msgs.push(r2["choices"][0]["message"].clone());
-        ag.msgs
-            .push(json!({"role": "user", "content": "turn 3 CRASH_AFTER_THIS"}));
-        let (r3, _) = ag
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd))
-            .unwrap();
-        assert_eq!(r3["usage"]["prompt_tokens"], 130); // (170+180) - (140+80)
-        assert_eq!(r3["usage"]["prompt_tokens_details"]["cached_tokens"], 100);
-        assert_eq!(r3["usage"]["completion_tokens"], 15);
-
-        // Turn 4: transcript edited (first message mutated) -> drops persistent worker, spawns fresh WITHOUT --conversation
-        ag.msgs[0] = json!({"role": "user", "content": "EDITED turn 1 prompt"});
-        ag.msgs.push(r3["choices"][0]["message"].clone());
-        ag.msgs
-            .push(json!({"role": "user", "content": "turn 4 after edit"}));
-        let (_r4, _) = ag
-            .call_subscription_cli_with(SubBackend::Agy, "gemini-4-neon", Some(&cmd))
-            .unwrap();
-
-        // Drop agent cleanly (verifies Drop terminates child promptly)
-        drop(ag);
-
-        let rows: Vec<Value> = fs::read_to_string(&spawn_log)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let spawns: Vec<&Value> = rows.iter().filter(|r| r["event"] == "spawn").collect();
-        let turns: Vec<&Value> = rows.iter().filter(|r| r["event"] == "turn").collect();
-
-        // Exactly 3 spawns total:
-        //   spawn 0: Turn 1 + Turn 2 (reused!) + Turn 3 crash attempt
-        //   spawn 1: Turn 3 automatic --conversation agy-p-1 respawn
-        //   spawn 2: Turn 4 fresh spawn after transcript edit (no --conversation)
-        assert_eq!(spawns.len(), 3, "spawns={spawns:?}");
-        let argv0: Vec<&str> = spawns[0]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(
-            argv0.windows(2).any(|w| w == ["--print-timeout", "0s"]),
-            "argv0={argv0:?}"
-        );
-        assert!(!argv0.contains(&"--conversation"));
-        let argv1: Vec<&str> = spawns[1]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(
-            argv1.windows(2).any(|w| w == ["--conversation", "agy-p-1"]),
-            "argv1={argv1:?}"
-        );
-        let argv2: Vec<&str> = spawns[2]["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(!argv2.contains(&"--conversation"), "argv2={argv2:?}");
-
-        // Turn 1 and Turn 2 ran in the EXACT same PID!
-        assert_eq!(turns[0]["pid"], turns[1]["pid"]);
-        assert!(turns[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("turn 2 delta"));
-        assert!(!turns[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("turn 1 prompt"));
-        // Respawned Turn 3 got delta only, not full history
-        let t3_respawn = turns.iter().find(|t| t["is_resume"] == true).unwrap();
-        assert!(t3_respawn["content"]
-            .as_str()
-            .unwrap()
-            .contains("turn 3 CRASH_AFTER_THIS"));
-        assert!(!t3_respawn["content"]
-            .as_str()
-            .unwrap()
-            .contains("turn 1 prompt"));
-        // Post-edit Turn 4 got full edited history
-        let t4 = turns.last().unwrap();
-        assert!(t4["content"]
-            .as_str()
-            .unwrap()
-            .contains("EDITED turn 1 prompt"));
-        assert!(t4["content"]
-            .as_str()
-            .unwrap()
-            .contains("turn 4 after edit"));
-    }
-
-    #[test]
     fn test_observability_meta_meter_status_bar_edit_history_and_resume() {
         // 1. Standard NIST SHA-256 test vectors.
         assert_eq!(
@@ -24041,24 +20229,14 @@ for raw in sys.stdin:
         assert!((api_prov - 4.50).abs() < 1e-9);
         assert_eq!(b_prov, "provider");
 
-        // 4. End-to-end subscription CLI run populates meta.json (cost_usd, api_cost_usd, cost_basis,
+        // 4. Recorded usage populates meta.json (cost_usd, api_cost_usd, cost_basis,
         // tok_cache_write, by_model), meter(), status_bar(), and persists across open_agent resume.
         let tmp = TempDir::new("sub-api-cost");
         let root = &tmp.0;
-        let py = test_python();
-        let claude_mock = root.join("mock_claude_cost.py");
-        fs::write(
-            &claude_mock,
-            r#"import json, sys
-s = sys.stdin.read()
-if "step1_ok" in s:
-    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "all done", "tool_calls": []}, "usage": {"input_tokens": 100000, "cache_read_input_tokens": 900000, "output_tokens": 20000}}))
-else:
-    print(json.dumps({"session_id": "cl-cost-1", "result": "", "structured_output": {"content": "", "tool_calls": [{"name": "bash", "command": "echo step1_ok"}]}, "usage": {"input_tokens": 400000, "cache_creation_input_tokens": 100000, "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100000}, "cache_read_input_tokens": 0, "output_tokens": 10000}}))
-"#,
-        )
-        .unwrap();
-        let cl_cmd = [py.to_string(), claude_mock.to_string_lossy().into_owned()];
+        let usage1 = json!({"prompt_tokens": 500000, "completion_tokens": 10000, "prompt_tokens_details":
+            {"cached_tokens": 0, "cache_write_tokens": 100000, "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 100000}});
+        let usage2 = json!({"prompt_tokens": 1000000, "completion_tokens": 20000, "prompt_tokens_details":
+            {"cached_tokens": 900000, "cache_write_tokens": 0}});
         let dir = agents_dir(root).join("subcost");
         fs::create_dir_all(dir.join("inbox")).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
@@ -24067,21 +20245,14 @@ else:
         let mut ag = open_agent(root, dir.clone(), false, cfg.clone(), None, false, false).unwrap();
         ag.push_msg(json!({"role": "user", "content": "run check"}));
 
-        let (r1, _) = ag
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
         ag.turn += 1;
-        ag.record_usage("claude/claude-opus-5-5", &r1["usage"]);
-        ag.push_msg(r1["choices"][0]["message"].clone());
-        ag.push_msg(json!({"role": "tool", "tool_call_id": r1["choices"][0]["message"]["tool_calls"][0]["id"], "content": "step1_ok"}));
+        ag.record_usage("claude/claude-opus-5-5", &usage1);
+        ag.push_msg(json!({"role": "assistant", "content": "step 1"}));
         assert!(ag.save("running", None));
 
-        let (r2, _) = ag
-            .call_subscription_cli_with(SubBackend::Claude, "claude-opus-5-5", Some(&cl_cmd))
-            .unwrap();
         ag.turn += 1;
-        ag.record_usage("claude/claude-opus-5-5", &r2["usage"]);
-        ag.push_msg(r2["choices"][0]["message"].clone());
+        ag.record_usage("claude/claude-opus-5-5", &usage2);
+        ag.push_msg(json!({"role": "assistant", "content": "all done"}));
         assert!(ag.save("stopped", None));
 
         // Turn 1: 400k uncached * $4 ($1.60) + 100k 1h-write * $8 ($0.80) + 10k out * $20 ($0.20) = $2.60
@@ -24124,242 +20295,6 @@ else:
         assert_eq!(resumed.tok_cache_write, 100_000);
         assert_eq!(resumed.cost_basis, "api_equivalent");
         assert!(resumed.meter().contains("$3.5800 api-eq"));
-    }
-
-    type RawMockResp = (u16, &'static str, Vec<(&'static str, &'static str)>, String);
-
-    fn spawn_mock_raw_http(responses: Vec<RawMockResp>) -> MockServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            for (status, ctype, extra_headers, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_line = String::new();
-                reader.read_line(&mut req_line).unwrap();
-                let mut content_len = 0usize;
-                let mut headers = String::new();
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    headers.push_str(&line);
-                }
-                let mut buf = vec![0u8; content_len];
-                if content_len > 0 {
-                    reader.read_exact(&mut buf).unwrap();
-                }
-                let req_json: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
-                let _ = tx.send((req_line.trim().to_string(), req_json, headers));
-                let reason = match status {
-                    200 => "OK",
-                    401 => "Unauthorized",
-                    429 => "Too Many Requests",
-                    _ => "Error",
-                };
-                let mut extra = String::new();
-                for (k, v) in extra_headers {
-                    extra.push_str(&format!("{k}: {v}\r\n"));
-                }
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
-        });
-        (format!("http://{addr}/codex/responses"), rx, handle)
-    }
-
-    #[test]
-    #[ignore = "subscription backends (claude/*, agy/*, codex/*) were removed from the nib harness 2026-12-20"]
-    fn test_codex_direct_responses_sse_and_fallback() {
-        let tmp = TempDir::new("codex-direct");
-        let root = &tmp.0;
-        let auth_path = root.join("auth.json");
-        fs::write(
-            &auth_path,
-            r#"{"tokens":{"access_token":"tok_abc","account_id":"acct_123"}}"#,
-        )
-        .unwrap();
-
-        let sse_turn1 = [
-            json!({"type": "response.reasoning_summary_text.delta", "delta": "thinking..."}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_srv_1", "encrypted_content": "enc_blob_1", "summary": []}}),
-            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_srv_1", "call_id": "call_1", "name": "bash", "arguments": "{\"command\":\"echo direct_ok\"}"}}),
-            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 2000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40}}}),
-        ]
-        .iter()
-        .map(|v| format!("data: {v}\n\n"))
-        .collect::<String>()
-            + "data: [DONE]\n\n";
-
-        let sse_turn2 = [
-            json!({"type": "response.output_text.delta", "delta": "done direct"}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_srv_2", "role": "assistant", "content": [{"type": "output_text", "text": "done direct"}]}}),
-            json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 2100, "input_tokens_details": {"cached_tokens": 1920}, "output_tokens": 15}}}),
-        ]
-        .iter()
-        .map(|v| format!("data: {v}\n\n"))
-        .collect::<String>()
-            + "data: [DONE]\n\n";
-
-        let (url, rx, handle) = spawn_mock_raw_http(vec![
-            (
-                200,
-                "text/event-stream",
-                vec![
-                    ("x-codex-turn-state", "ts_turn1_opaque"),
-                    ("Set-Cookie", "__oailb=lb_tok_1; Path=/; HttpOnly"),
-                ],
-                sse_turn1,
-            ),
-            (200, "text/event-stream", vec![], sse_turn2),
-        ]);
-
-        let dir = agents_dir(root).join("cdx_direct");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        let mut cfg = defaults();
-        cfg["model"] = json!("codex/gpt-6.3-astra");
-        cfg["context_window"] = json!(inferred_context_window("codex/gpt-6.3-astra"));
-        cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        cfg["codex_responses_url"] = json!(url);
-
-        let mut agent = test_agent(
-            dir.clone(),
-            cfg,
-            vec![json!({"role": "user", "content": "run direct check"})],
-        );
-        assert_eq!(agent.run(), 0);
-        handle.join().unwrap();
-
-        let r1 = rx.recv().unwrap();
-        let r2 = rx.recv().unwrap();
-        assert!(r1.0.starts_with("POST /codex/responses"));
-        let h1 = r1.2.to_ascii_lowercase();
-        let h2 = r2.2.to_ascii_lowercase();
-        assert!(h1.contains("authorization: bearer tok_abc"), "h1={}", r1.2);
-        assert!(h1.contains("chatgpt-account-id: acct_123"), "h1={}", r1.2);
-        assert!(h1.contains("originator: codex_cli_rs"), "h1={}", r1.2);
-        assert!(
-            h1.contains("user-agent: codex_cli_rs/0.177.3"),
-            "h1={}",
-            r1.2
-        );
-        assert!(!h1.contains("x-codex-turn-state:"), "h1={}", r1.2);
-        assert!(
-            h2.contains("x-codex-turn-state: ts_turn1_opaque"),
-            "h2={}",
-            r2.2
-        );
-        assert!(!h1.contains("cookie:"), "h1={}", r1.2);
-        assert!(h2.contains("cookie: __oailb=lb_tok_1"), "h2={}", r2.2);
-
-        let b1 = &r1.1;
-        assert_eq!(b1["model"], "gpt-6.3-astra");
-        assert_eq!(b1["store"], false);
-        assert_eq!(b1["include"], json!(["reasoning.encrypted_content"]));
-        assert_eq!(b1["stream"], true);
-        assert_eq!(b1["parallel_tool_calls"], true);
-        assert!(b1.get("max_output_tokens").is_none());
-        assert_eq!(b1["tools"][0]["type"], "function");
-        assert_eq!(b1["tools"][0]["strict"], false);
-        assert_eq!(b1["instructions"], "");
-        assert_eq!(b1["input"][0]["role"], "developer");
-        assert!(!b1["input"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("You are agent"));
-        assert_eq!(b1["input"][1]["role"], "developer");
-        assert!(b1["input"][1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("You are agent"));
-
-        let b2_input = r2.1["input"].as_array().unwrap();
-        let r_item = b2_input
-            .iter()
-            .find(|it| it["type"] == "reasoning")
-            .expect("encrypted reasoning preserved");
-        assert_eq!(r_item["encrypted_content"], "enc_blob_1");
-        assert!(
-            r_item.get("id").is_none(),
-            "unsent reasoning id must be stripped: {r_item}"
-        );
-        let fc_item = b2_input
-            .iter()
-            .find(|it| it["type"] == "function_call")
-            .expect("function_call preserved");
-        assert!(
-            fc_item.get("id").is_none(),
-            "unsent function_call id must be stripped: {fc_item}"
-        );
-        let fco_item = b2_input
-            .iter()
-            .find(|it| it["type"] == "function_call_output")
-            .expect("tool output included");
-        assert_eq!(fco_item["call_id"], "call_1");
-        assert!(fco_item["output"].as_str().unwrap().contains("direct_ok"));
-
-        let meta = read_meta(&dir);
-        assert_eq!(meta["context_window"], 1_050_000);
-        assert_eq!(meta["tok_cached"], 1920);
-        assert_eq!(meta["cost_basis"], "api_equivalent");
-        assert!(meta["api_cost_usd"].as_f64().unwrap() > 0.0);
-        assert!(meta["codex_session_id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()));
-
-        // Fallback on HTTP 401 -> codex_direct_fallback + codex CLI path.
-        let (fb_url, _fb_rx, fb_handle) = spawn_mock_raw_http(vec![(
-            401,
-            "application/json",
-            vec![],
-            json!({"error": {"message": "expired token"}}).to_string(),
-        )]);
-        let py = test_python();
-        let mock_cli = root.join("mock_codex_fb.py");
-        fs::write(
-            &mock_cli,
-            r#"import json, sys
-_ = sys.stdin.read()
-print(json.dumps({"type": "thread.started", "thread_id": "thr_fb_1"}))
-print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "cli_fb_done"}}))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 20}}))
-"#,
-        )
-        .unwrap();
-        let fb_dir = agents_dir(root).join("cdx_fb");
-        fs::create_dir_all(fb_dir.join("inbox")).unwrap();
-        fs::create_dir_all(fb_dir.join("out")).unwrap();
-        let mut fb_cfg = defaults();
-        fb_cfg["model"] = json!("codex/gpt-6.3-astra");
-        fb_cfg["codex_auth_json_path"] = json!(auth_path.to_string_lossy().into_owned());
-        fb_cfg["codex_responses_url"] = json!(fb_url);
-        fb_cfg["sub_cli_cmd"] = json!([py.to_string(), mock_cli.to_string_lossy().into_owned()]);
-        let mut fb_agent = test_agent(
-            fb_dir.clone(),
-            fb_cfg,
-            vec![json!({"role": "user", "content": "hi"})],
-        );
-        assert_eq!(fb_agent.run(), 0);
-        fb_handle.join().unwrap();
-        let evs = fs::read_to_string(fb_dir.join("events.jsonl")).unwrap();
-        assert!(
-            evs.contains("\"kind\":\"codex_direct_fallback\""),
-            "events={evs}"
-        );
-        assert_eq!(fb_agent.msgs.last().unwrap()["content"], "cli_fb_done");
     }
 
     #[test]
@@ -25082,266 +21017,6 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         .unwrap();
         assert_eq!(av["model"], "anth-sse-1");
 
-        let resp_sse = "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"codex-sse-1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
-        let (rv, _) = parse_responses_sse(
-            io::Cursor::new(resp_sse.as_bytes()),
-            &|| false,
-            |_| {},
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(rv["model"], "codex-sse-1");
-    }
-
-    #[test]
-    fn test_cli_schema_descriptions_and_extract_unstructured() {
-        for raw in [BASH_TOOL_SCHEMA_JSON, CODEX_BASH_TOOL_SCHEMA_JSON] {
-            let s: Value = serde_json::from_str(raw).unwrap();
-            assert!(s["properties"]["content"]["description"]
-                .as_str()
-                .is_some_and(|d| d.contains("Never put a bash")));
-            assert!(s["properties"]["tool_calls"]["description"]
-                .as_str()
-                .is_some_and(|d| d.contains("Shell commands")));
-            assert!(
-                s["properties"]["tool_calls"]["items"]["properties"]["command"]["description"]
-                    .as_str()
-                    .is_some()
-            );
-        }
-        assert!(AGY_BRIDGE_AGENT_MD.contains("tool_calls"));
-
-        // Non-JSON text when !no_tools must NOT silently become finish_reason="stop".
-        let unstr = normalize_cli_output(None, "python3 -c \"print(1)\"", false, Value::Null);
-        assert_eq!(unstr["choices"][0]["finish_reason"], "unstructured");
-        assert_eq!(
-            unstr["choices"][0]["message"]["content"],
-            "python3 -c \"print(1)\""
-        );
-
-        // Non-JSON text when no_tools=true stays finish_reason="stop".
-        let plain = normalize_cli_output(None, "python3 -c \"print(1)\"", true, Value::Null);
-        assert_eq!(plain["choices"][0]["finish_reason"], "stop");
-
-        // Embedded JSON after stray text recovers tool_calls directly.
-        let mixed = "python3 -c \"print(1)\"\n{\"content\":\"\",\"tool_calls\":[{\"name\":\"bash\",\"command\":\"echo recovered\"}]}\n";
-        let rec = normalize_cli_output(None, mixed, false, Value::Null);
-        assert_eq!(rec["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(rec["choices"][0]["message"]["content"], "");
-        assert!(
-            rec["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .unwrap()
-                .contains("echo recovered")
-        );
-    }
-
-    #[test]
-    fn test_subscription_cli_view_image_schema_staging_and_backends() {
-        // 1. Schemas expose both bash and view_image (strict nullable on Codex, optional on Claude/Agy).
-        let codex_s: Value = serde_json::from_str(CODEX_BASH_TOOL_SCHEMA_JSON).unwrap();
-        assert_strict_schema(&codex_s);
-        assert_eq!(
-            codex_s["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"],
-            json!(["bash", "view_image"])
-        );
-        assert_eq!(
-            codex_s["properties"]["tool_calls"]["items"]["properties"]["path"]["type"],
-            json!(["string", "null"])
-        );
-        let std_s: Value = serde_json::from_str(BASH_TOOL_SCHEMA_JSON).unwrap();
-        assert_eq!(
-            std_s["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"],
-            json!(["bash", "view_image"])
-        );
-
-        // 2. normalize_cli_output parses flat view_image calls cleanly (ignoring null bash fields).
-        let structured = json!({
-            "content": "",
-            "tool_calls": [
-                {"name": "view_image", "command": null, "timeout_s": null, "background": null, "path": "/tmp/screen.png"}
-            ]
-        });
-        let norm = normalize_cli_output(Some(&structured), "", false, Value::Null);
-        assert_eq!(norm["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(
-            norm["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
-            "view_image"
-        );
-        assert_eq!(
-            norm["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
-            "{\"path\":\"/tmp/screen.png\"}"
-        );
-
-        // 3. Base64 decode & data URL parsing round-trip.
-        let sample_png = b"\x89PNG\r\n\x1a\nfake";
-        let b64 = "iVBORw0KGgpmYWtl";
-        let data_url = format!("data:image/png;base64,{b64}");
-        let (mime, ext, raw_b64) = parse_image_data_url(&data_url).unwrap();
-        assert_eq!((mime, ext, raw_b64), ("image/png", "png", b64));
-        assert_eq!(decode_base64(b64).unwrap(), sample_png);
-
-        // 4. AGY deny settings keep allowNonWorkspaceAccess=false while permitting workspace-scoped read_file.
-        let agy_cfg: Value = serde_json::from_str(AGY_DENY_SETTINGS_JSON).unwrap();
-        assert_eq!(agy_cfg["toolPermission"], json!("request-review"));
-        assert_eq!(agy_cfg["allowNonWorkspaceAccess"], json!(false));
-        let denies: Vec<&str> = agy_cfg["permissions"]["deny"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(!denies.contains(&"read_file(*)"));
-        assert!(denies.contains(&"command(*)"));
-        assert!(AGY_BRIDGE_AGENT_MD.contains("- read_file"));
-        assert!(AGY_BRIDGE_AGENT_MD.contains("view_image"));
-
-        // 5. End-to-end mock CLI verification across Agy, Codex, and Claude with image_url message.
-        let py = test_python();
-        let tmp = TempDir::new("sub-cli-view-image");
-        let root = &tmp.0;
-        let dir = agents_dir(root).join("worker");
-        fs::create_dir_all(dir.join("inbox")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-
-        let img_msg = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "[nib] image(s) from view_image:"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
-            ]
-        });
-
-        // 5a. Agy: stages PNG inside agy-ws/images/ and injects staged-image path in stream-json prompt.
-        let agy_log = root.join("agy_img.json");
-        let agy_mock = root.join("mock_agy.py");
-        fs::write(
-            &agy_mock,
-            format!(
-                r#"import json, os, sys
-raw = sys.stdin.readline()
-obj = json.loads(raw.strip())
-content = obj["message"]["content"]
-open({:?}, "w").write(json.dumps({{"cwd": os.getcwd(), "content": content}}))
-print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy-img-1", "status": "SUCCESS", "response": json.dumps({{"content": "red", "tool_calls": []}}), "usage": {{"input_tokens": 10, "output_tokens": 2}}}}}}))
-"#,
-                agy_log.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let mut agy_agent = test_agent(dir.clone(), defaults(), vec![img_msg.clone()]);
-        agy_agent.work_dir = Some(root.clone());
-        let (agy_resp, _) = agy_agent
-            .call_subscription_cli_with(
-                SubBackend::Agy,
-                "gemini-4-neon",
-                Some(&[py.to_string(), agy_mock.to_string_lossy().into_owned()]),
-            )
-            .unwrap();
-        assert_eq!(agy_resp["choices"][0]["message"]["content"], "red");
-        let agy_rec: Value = serde_json::from_str(&fs::read_to_string(&agy_log).unwrap()).unwrap();
-        let agy_content = agy_rec["content"].as_str().unwrap();
-        assert!(
-            agy_content.contains("[nib] staged image (call read_file on this path to view it):")
-        );
-        let staged_path_str = agy_content
-            .lines()
-            .find_map(|l| {
-                l.split("[nib] staged image (call read_file on this path to view it): ")
-                    .nth(1)
-            })
-            .unwrap()
-            .trim();
-        let staged_path = PathBuf::from(staged_path_str);
-        assert!(staged_path.starts_with(dir.join("agy-ws").join("images")));
-        assert_eq!(fs::read(&staged_path).unwrap(), sample_png);
-
-        // 5b. Codex: passes -i <staged_png> with decoded bytes, and cleans up temp image dir after exit.
-        let codex_log = root.join("codex_img.json");
-        let codex_mock = root.join("mock_codex.py");
-        fs::write(
-            &codex_mock,
-            format!(
-                r#"import json, pathlib, sys
-argv = sys.argv[1:]
-img_path = argv[argv.index("-i") + 1] if "-i" in argv else ""
-img_bytes = list(pathlib.Path(img_path).read_bytes()) if img_path and pathlib.Path(img_path).exists() else []
-open({:?}, "w").write(json.dumps({{"argv": argv, "img_path": img_path, "img_bytes": img_bytes}}))
-print(json.dumps({{"type": "thread.started", "thread_id": "cx-img-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": json.dumps({{"content": "red", "tool_calls": []}})}}}}))
-print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}}}}))
-"#,
-                codex_log.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let mut codex_agent = test_agent(dir.clone(), defaults(), vec![img_msg.clone()]);
-        codex_agent.work_dir = Some(root.clone());
-        let (codex_resp, _) = codex_agent
-            .call_subscription_cli_with(
-                SubBackend::Codex,
-                "gpt-6.3-astra",
-                Some(&[py.to_string(), codex_mock.to_string_lossy().into_owned()]),
-            )
-            .unwrap();
-        assert_eq!(codex_resp["choices"][0]["message"]["content"], "red");
-        let codex_rec: Value =
-            serde_json::from_str(&fs::read_to_string(&codex_log).unwrap()).unwrap();
-        let codex_img_path = PathBuf::from(codex_rec["img_path"].as_str().unwrap());
-        let got_bytes: Vec<u8> = codex_rec["img_bytes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as u8)
-            .collect();
-        assert_eq!(got_bytes, sample_png);
-        assert!(
-            !codex_img_path.exists(),
-            "codex temp staged image should be cleaned up"
-        );
-
-        // 5c. Claude: switches to stream-json multimodal user block and parses NDJSON result line.
-        let claude_log = root.join("claude_img.json");
-        let claude_mock = root.join("mock_claude.py");
-        fs::write(
-            &claude_mock,
-            format!(
-                r#"import json, sys
-raw = sys.stdin.read()
-open({:?}, "w").write(json.dumps({{"argv": sys.argv[1:], "stdin": raw}}))
-print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-img-1"}}))
-print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "cl-img-1", "structured_output": {{"content": "red", "tool_calls": []}}, "result": "", "usage": {{"input_tokens": 12, "output_tokens": 3}}}}))
-"#,
-                claude_log.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let mut claude_agent = test_agent(dir.clone(), defaults(), vec![img_msg]);
-        claude_agent.work_dir = Some(root.clone());
-        let (claude_resp, _) = claude_agent
-            .call_subscription_cli_with(
-                SubBackend::Claude,
-                "claude-sonnet-5-5",
-                Some(&[py.to_string(), claude_mock.to_string_lossy().into_owned()]),
-            )
-            .unwrap();
-        assert_eq!(claude_resp["choices"][0]["message"]["content"], "red");
-        let claude_rec: Value =
-            serde_json::from_str(&fs::read_to_string(&claude_log).unwrap()).unwrap();
-        let claude_argv: Vec<&str> = claude_rec["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(claude_argv.contains(&"--input-format"));
-        assert!(claude_argv.contains(&"stream-json"));
-        let claude_in: Value =
-            serde_json::from_str(claude_rec["stdin"].as_str().unwrap().trim()).unwrap();
-        let blocks = claude_in["message"]["content"].as_array().unwrap();
-        assert_eq!(blocks[1]["type"], "image");
-        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], b64);
     }
 
     #[test]
@@ -27506,7 +23181,7 @@ Keep builds green.
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let cap_srv = Arc::clone(&captured);
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -28654,6 +24329,68 @@ Keep builds green.
         let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("still in_progress after 0s"), "events: {ev}");
         assert!(ev.contains("\"model_error\""), "events: {ev}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_left_over_child_of_the_model_program_does_not_hold_nib() {
+        let tmp = TempDir::new("cmd-left-over");
+        let dir = tmp.0.join("agent");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let ag = test_agent(dir.clone(), defaults(), vec![]);
+        let big = vec![b'x'; 300_000]; // more than a pipe holds: nobody reads it
+        for (script, limit, want) in [
+            ("printf '{\"a\":1}'; sleep 30 & exit 0", 20, Ok("{\"a\":1}")),
+            ("sleep 1; printf half; (sleep 3; printf -- -late) & exit 0", 20, Ok("half-late")),
+            ("setsid sleep 30 & sleep 30", 1, Err("timed out after 1s")),
+        ] {
+            let t = Instant::now();
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            let got = ag.run_command_with_timeout(&mut c, &big, Duration::from_secs(limit));
+            assert!(t.elapsed() < Duration::from_secs(15), "{script}: held for {:?}", t.elapsed());
+            match want {
+                Ok(text) => assert_eq!(String::from_utf8_lossy(&got.ok().unwrap().stdout), text, "{script}"),
+                Err(e) => assert_eq!(got.err().unwrap(), e),
+            }
+        }
+        assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("model_cmd_left_over"));
+    }
+
+    #[test]
+    fn sail_reply_that_never_ends_is_resubmitted_once_only() {
+        let stuck = |id: &str| {
+            [
+                (202, vec![], json!({"id": id, "status": "queued", "service_tier": "flex"})),
+                (200, vec![], json!({"id": id, "status": "in_progress"})),
+            ]
+        };
+        let (base, rx, handle) =
+            spawn_mock_http_with_headers([stuck("resp_a"), stuck("resp_b")].concat());
+        let (_tmp, dir, mut agent) = sail_test_agent("sail-stuck", &base, "hi");
+        agent.cfg["sail_in_progress_timeout_s"] = json!(0);
+        let err = agent.call_model().unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("resp_b") && err.contains("resp_a") && err.contains("given up"), "{err}");
+        assert_eq!(rx.try_iter().filter(|r| r.0.starts_with("POST")).count(), 2);
+        // Both may still be billed: their ids are in the events.
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        let ids: Vec<String> = ev
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|e| e["kind"] == "sail_abandoned")
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["resp_a", "resp_b"]);
+    }
+
+    #[test]
+    fn sail_patience_grows_with_the_reply_limit() {
+        let t = |c: Value| sail_in_progress_timeout_s(&c);
+        assert_eq!(t(json!({})), 607);
+        assert_eq!(t(json!({"max_output_tokens": 4096})), 600);
+        assert_eq!(t(json!({"max_output_tokens": 65536})), 2428);
+        assert_eq!(t(json!({"max_output_tokens": 65536, "sail_in_progress_timeout_s": 30})), 30);
     }
 
     #[test]
@@ -29834,6 +25571,27 @@ Keep builds green.
         assert_eq!(fs::read_to_string(&path).unwrap(), typed);
         fs::write(&path, "\n").unwrap();
         assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
+    }
+
+    #[test]
+    fn a_wake_or_goal_that_could_not_be_written_is_not_reported_as_set() {
+        let (_tmp, root, _reg, dir) = reaper_fixture("said-set", "worker", 1, "stopped", None, None);
+        let state_dir = root.join(".nib");
+        let soon = now_ms() as u64 + 600_000;
+        let set = |ms: u64| set_wake_state_in(&root, &state_dir, "worker", ms, Some("build"), false, "test");
+        let goal = |g: &str| update_goal_state_in(&root, &state_dir, "worker", Some(Some(g)), None, None, false);
+        set(soon).unwrap();
+        goal("old goal").unwrap();
+        // write_atomic writes these first: a folder in their place fails like a full disk.
+        for f in ["wake", "goal"] {
+            fs::create_dir_all(dir.join(format!("{f}.tmp{}", process::id()))).unwrap();
+        }
+        assert!(set(soon + 1).is_err());
+        assert!(goal("new goal").is_err());
+        assert_eq!(read_wake_state(&dir).unwrap().wake_at_ms, soon, "the earlier wake stands");
+        assert_eq!(read_goal_text(&dir).as_deref(), Some("old goal"));
+        assert_eq!(read_meta(&dir)["next_wake_at_ms"], soon, "the meter does not claim the new one");
+        assert_eq!(read_meta(&dir)["goal"], "old goal");
     }
 
     #[test]

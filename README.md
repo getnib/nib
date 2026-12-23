@@ -141,7 +141,7 @@ Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations
 | # | Primitive | What it does |
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
-| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
+| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn, and finishes it even if the sending command is ended. |
 | 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
 | 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, `goal_status`, `next_wake_*`, the owning `box`, and Sail flex queue waits (`queue_wait_s` most recent >60s wait, `queued_s` total). Anyone can read it. |
 | 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
@@ -383,12 +383,8 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |
 | `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | After turn `N`, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
-| `codex_direct` | on (`"off"`/`false` disables) | For `codex/*`, call the Codex Responses API directly with the signed-in Codex credentials instead of the `codex` CLI; falls back to the CLI on auth/transport errors (`codex_direct_fallback`); also `NIB_CODEX_DIRECT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_responses_url` | `https://chatgpt.com/backend-api/codex/responses` | Endpoint for direct `codex/*` calls (default, or `NIB_CODEX_RESPONSES_URL` when set) (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_auth_json_path` | `$CODEX_AUTH_JSON_PATH`, `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` | Where the Codex CLI stores its sign-in, read for direct `codex/*` calls (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `agy_persistent` | on (`"off"`/`false` disables) | Keep one persistent `agy` process per agent across turns instead of starting a new process each turn; also `NIB_AGY_PERSISTENT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
+| `sail_in_progress_timeout_s` | grows with `max_output_tokens` | Seconds a Sail reply may be `in_progress` before it counts as stuck and is sent again, once. Default: `max_output_tokens` / 27, at least `600` |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
-| `sub_cli_cmd` | `null` | Override the argv used to run subscription CLI backends (`claude/*`, `agy/*`, `codex/*`) — for wrappers and tests (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 
 If `.nib/prompt.md` exists, it replaces the built-in system prompt.

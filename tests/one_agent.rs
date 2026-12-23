@@ -91,6 +91,13 @@ impl Box_ {
     fn start(&self, args: &[&str]) -> Child {
         self.nib(&self.home(), Some("good"), args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
     }
+    /// End the agent's own nib, not the sender: ending that one does not end the turn.
+    fn end_nib(&self, name: &str, signal: &str) {
+        let meter: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(self.agent(name).join("meta.json")).unwrap()).unwrap();
+        let pid = meter["pid"].as_u64().filter(|p| *p > 1).unwrap();
+        assert!(Command::new("kill").args([signal, "--", &pid.to_string()]).status().unwrap().success());
+    }
     fn transcript(&self, name: &str) -> String {
         fs::read_to_string(self.agent(name).join("transcript.jsonl")).unwrap_or_default()
     }
@@ -334,7 +341,7 @@ fn killed_sender(tag: &str, signal: &str) {
     b.model("good", "sleep 60");
     let mut first = b.start(&["-n", "w", "first"]);
     b.wait("the first model call", || b.lines("pids").len() == 1);
-    Command::new("kill").args([signal, &first.id().to_string()]).status().unwrap();
+    b.end_nib("w", signal);
     first.wait().unwrap();
     b.model("good", "");
     b.run(&b.home(), Some("good"), &["-n", "w", "SECOND"]);
@@ -787,15 +794,15 @@ fn y2_a_bad_byte_in_the_transcript_does_not_make_an_older_agent_new() {
 }
 
 #[test]
-fn y3_dash_m_that_never_answered_is_not_kept_when_the_sender_is_killed() {
+fn y3_dash_m_that_never_answered_is_not_kept_when_nib_is_killed() {
     let b = Box_::new("y3");
     b.config(&b.home(), "good");
     b.run(&b.home(), None, &["-n", "w", "first"]);
     b.model("good", "sleep 30");
-    // `timeout 2 nib -m TYPO -n w ...`: no answer yet when nib is killed.
+    // `nib -m TYPO -n w ...`: no answer yet when the agent's nib is killed.
     let mut c = b.nib(&b.home(), None, &["-m", "typo", "-n", "w", "change"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     b.wait("the call", || b.lines("pids").len() == 2);
-    c.kill().unwrap();
+    b.end_nib("w", "-KILL");
     c.wait().unwrap();
     b.model("good", "");
     b.run(&b.home(), None, &["-n", "w", "third"]);
