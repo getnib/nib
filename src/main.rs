@@ -23938,6 +23938,8 @@ Keep builds green.
         let addr = lis.local_addr().unwrap();
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let seen2 = seen.clone();
+        let keys: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let keys2 = keys.clone();
         let srv = std::thread::spawn(move || {
             for i in 0..8 {
                 let (mut c, _) = match lis.accept() { Ok(x) => x, Err(_) => break };
@@ -23961,6 +23963,9 @@ Keep builds green.
                     }
                 }
                 if data.is_empty() { continue; }
+                if let Some(key) = head.lines().find(|l| l.to_ascii_lowercase().starts_with("idempotency-key:")) {
+                    keys2.lock().unwrap().push(key.to_string());
+                }
                 if i < 3 {
                     // break the connection before any reply (transport error, no response id yet)
                     drop(c);
@@ -23977,7 +23982,7 @@ Keep builds green.
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
-        let base = format!("http://{}", addr);
+        let base = format!("http://{addr}/v1");
         let (_tmp, _dir, mut agent) = sail_test_agent("sail-free-retry", &base, "hi");
         agent.retry_base_ms = 1;
         let (v, _) = agent.call_model().expect("3 broken connections then an answer should arrive");
@@ -23987,6 +23992,9 @@ Keep builds green.
         assert_eq!(v["usage"]["sail"]["attempts"], 4, "1 + 3 transport retries");
         let got = seen.lock().unwrap().clone();
         assert_eq!(got.iter().filter(|l| l.starts_with("POST /v1/responses")).count(), 1);
+        let keys = keys.lock().unwrap();
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        assert!(keys.iter().all(|k| *k == keys[0]), "the same key every time: {keys:?}");
     }
 
     #[test]
