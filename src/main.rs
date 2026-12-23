@@ -13475,32 +13475,6 @@ struct DetectedProvider {
     models: Vec<DetectedModel>,
 }
 
-fn find_bin_in_path(bin: &str, path_env: Option<&str>) -> Option<String> {
-    let p = Path::new(bin);
-    if bin.contains('/') || bin.contains('\\') {
-        return p.is_file().then(|| bin.to_string());
-    }
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    for dir in path_env.unwrap_or("").split(sep).filter(|s| !s.is_empty()) {
-        let cand = Path::new(dir).join(bin);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
-        #[cfg(windows)]
-        for ext in ["exe", "cmd", "bat"] {
-            let cw = Path::new(dir).join(format!("{bin}.{ext}"));
-            if cw.is_file() {
-                return Some(cw.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-fn file_non_empty(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 2)
-}
-
 fn normalize_ollama_base(raw: Option<String>) -> String {
     let host = raw.unwrap_or_default();
     let t = host.trim().trim_end_matches('/');
@@ -13511,38 +13485,6 @@ fn normalize_ollama_base(raw: Option<String>) -> String {
         t.to_string()
     } else {
         format!("http://{t}")
-    }
-}
-
-fn real_check_cli_auth(kind: &str, bin: &str) -> bool {
-    match kind {
-        "claude" => {
-            let mut c = Command::new(bin);
-            c.args(["auth", "status"]);
-            for k in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-            ] {
-                c.env_remove(k);
-            }
-            c.output().is_ok_and(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.contains("\"loggedIn\":true") || s.contains("\"loggedIn\": true")
-            })
-        }
-        "codex" => {
-            let mut c = Command::new(bin);
-            c.args(["login", "status"]);
-            for k in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
-                c.env_remove(k);
-            }
-            c.stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        }
-        _ => false,
     }
 }
 
@@ -13568,171 +13510,12 @@ fn real_probe_ollama(host: &str) -> Vec<String> {
 fn detect_providers_with(
     get_env: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
-    path_env: Option<&str>,
-    check_cli_auth: &dyn Fn(&str, &str) -> bool,
     probe_ollama: &dyn Fn(&str) -> Vec<String>,
 ) -> Vec<DetectedProvider> {
     let mut out = Vec::new();
     let has_env = |k: &str| get_env(k).is_some_and(|v| !v.is_empty());
 
-    // 1. Claude Code CLI subscription
-    let claude_bin = get_env("NIB_CLAUDE_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("claude", path_env));
-    let claude_file_auth = home.is_some_and(|h| {
-        file_non_empty(&h.join(".claude/.credentials.json"))
-            || fs::read_to_string(h.join(".claude.json"))
-                .is_ok_and(|s| s.contains("oauthAccount") || s.contains("claudeAiOauth"))
-    });
-    let claude_ready = claude_bin
-        .as_ref()
-        .is_some_and(|b| claude_file_auth || check_cli_auth("claude", b));
-    let claude_detail = if claude_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if claude_bin.is_some() {
-        "CLI installed; run `claude login`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "claude".into(),
-        name: "Claude Code (Pro / Max)".into(),
-        ready: claude_ready,
-        detail: claude_detail,
-        models: if claude_ready {
-            vec![
-                DetectedModel {
-                    id: "claude/claude-opus-5-5".into(),
-                    provider: "claude".into(),
-                    label: "Claude Opus 5.5 via Claude subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "claude/claude-sonnet-5-5".into(),
-                    provider: "claude".into(),
-                    label: "Claude Sonnet 5.5 via Claude subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 2. Antigravity CLI subscription
-    let agy_bin = get_env("NIB_AGY_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("agy", path_env));
-    let agy_file_auth = home.is_some_and(|h| {
-        file_non_empty(&h.join(".gemini/antigravity-cli/antigravity-oauth-token"))
-            || h.join(".gemini/antigravity-cli/jetski_state.pbtxt")
-                .is_file()
-    });
-    let agy_ready = agy_bin.is_some() && agy_file_auth;
-    let agy_detail = if agy_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if agy_bin.is_some() {
-        "CLI installed; sign in via `agy`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "agy".into(),
-        name: "Antigravity CLI".into(),
-        ready: agy_ready,
-        detail: agy_detail,
-        models: if agy_ready {
-            vec![
-                DetectedModel {
-                    id: "agy/gemini-4-carbon".into(),
-                    provider: "agy".into(),
-                    label: "Gemini 4 Carbon via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/gemini-4-neon".into(),
-                    provider: "agy".into(),
-                    label: "Gemini 4 Neon via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/claude-opus-5-5".into(),
-                    provider: "agy".into(),
-                    label: "Claude Opus 5.5 via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "agy/claude-sonnet-5-5".into(),
-                    provider: "agy".into(),
-                    label: "Claude Sonnet 5.5 via Antigravity".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 3. Codex CLI subscription
-    let codex_bin = get_env("NIB_CODEX_BIN")
-        .filter(|s| !s.is_empty())
-        .and_then(|b| find_bin_in_path(&b, path_env))
-        .or_else(|| find_bin_in_path("codex", path_env));
-    let codex_file_auth = home.is_some_and(|h| file_non_empty(&h.join(".codex/auth.json")));
-    let codex_ready = codex_bin
-        .as_ref()
-        .is_some_and(|b| codex_file_auth || check_cli_auth("codex", b));
-    let codex_detail = if codex_ready {
-        "signed in (subscription CLI, API keys stripped)".into()
-    } else if codex_bin.is_some() {
-        "CLI installed; run `codex login`".into()
-    } else {
-        "not installed".into()
-    };
-    out.push(DetectedProvider {
-        id: "codex".into(),
-        name: "OpenAI Codex (ChatGPT)".into(),
-        ready: codex_ready,
-        detail: codex_detail,
-        models: if codex_ready {
-            vec![
-                DetectedModel {
-                    id: "codex/gpt-6.2-astra".into(),
-                    provider: "codex".into(),
-                    label: "GPT-6.2-astra via Codex subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-                DetectedModel {
-                    id: "codex/gpt-6.2-sol".into(),
-                    provider: "codex".into(),
-                    label: "GPT-6.2-sol via Codex subscription".into(),
-                    api_base: None,
-                    api_key_env: None,
-                    api_format: None,
-                },
-            ]
-        } else {
-            vec![]
-        },
-    });
-
-    // 4. OpenCode Go subscription
+    // 1. OpenCode Go subscription
     let opencode_go_target = resolve_opencode_go_target_with(get_env, now_ms() as i64);
     let opencode_go_ready = opencode_go_target.is_ok();
     let opencode_go_detail = match &opencode_go_target {
@@ -13894,7 +13677,7 @@ fn detect_providers_with(
         });
     }
 
-    // 10. Custom entries from ~/.agents/providers.txt
+    // 7. Custom entries from ~/.agents/providers.txt
     for cp in load_providers_txt(home) {
         if out.iter().any(|p| p.id.eq_ignore_ascii_case(&cp.name)) {
             continue;
@@ -13916,7 +13699,7 @@ fn detect_providers_with(
         });
     }
 
-    // 11. Local Ollama
+    // 8. Local Ollama
     let ollama_host = normalize_ollama_base(get_env("OLLAMA_HOST"));
     let ollama_models = if get_env("NIB_SKIP_OLLAMA").as_deref() == Some("1") {
         vec![]
@@ -13951,12 +13734,9 @@ fn detect_providers_with(
 
 fn detect_providers() -> Vec<DetectedProvider> {
     let home = home_dir();
-    let path_env = env::var("PATH").ok();
     detect_providers_with(
         &|k| env::var(k).ok(),
         home.as_deref(),
-        path_env.as_deref(),
-        &real_check_cli_auth,
         &real_probe_ollama,
     )
 }
@@ -19310,31 +19090,11 @@ print(json.dumps(out))
     fn test_detect_providers_setup_and_smart_routing() {
         let tmp = TempDir::new("detect-setup");
         let home = tmp.0.join("home");
-        let bin_dir = tmp.0.join("bin");
+        // A signed-in Claude Code: nib refuses claude/* models, so it must not offer them.
         fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
-        fs::create_dir_all(home.join(".codex")).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-
-        for name in ["claude", "agy", "codex"] {
-            let p = bin_dir.join(name);
-            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-            #[cfg(unix)]
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        }
         fs::write(
             home.join(".claude/.credentials.json"),
             r#"{"claudeAiOauth":{"accessToken":"t"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
-            r#"{"token":"t"}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".codex/auth.json"),
-            r#"{"tokens":{"access_token":"t"}}"#,
         )
         .unwrap();
 
@@ -19347,8 +19107,6 @@ print(json.dumps(out))
                 _ => None,
             },
             Some(&home),
-            Some(&bin_dir.to_string_lossy()),
-            &|_, _| false,
             &|_| vec!["qwen3:8b".into()],
         );
         let ready: Vec<&str> = providers
@@ -19359,9 +19117,6 @@ print(json.dumps(out))
         assert_eq!(
             ready,
             vec![
-                "claude",
-                "agy",
-                "codex",
                 "openrouter",
                 "anthropic",
                 "openai",
@@ -19370,28 +19125,23 @@ print(json.dumps(out))
             ]
         );
 
-        // Two-keystroke picker selects [2] -> claude/claude-sonnet-5-5 and persists cleanly without stale api_base.
-        let mut out_buf = Vec::new();
-        let mut cursor = io::Cursor::new(b"2\n".as_slice());
-        let picked = interactive_pick_model(&providers, false, &mut cursor, &mut out_buf).unwrap();
-        assert_eq!(picked.id, "claude/claude-sonnet-5-5");
+        for m in ready_models(&providers) {
+            assert_eq!(removed_subscription_model(&m.id), None, "offers a refused model: {}", m.id);
+        }
 
+        // Enter takes the first model, a number takes that one, and the choice is saved.
+        let models = ready_models(&providers);
+        for (keys, want) in [("\n", &models[0]), ("2\n", &models[1])] {
+            let mut cursor = io::Cursor::new(keys.as_bytes());
+            let picked =
+                interactive_pick_model(&providers, false, &mut cursor, &mut Vec::new()).unwrap();
+            assert_eq!(picked.id, want.id);
+        }
         let cfg_path = home.join(".config/nib/config.json");
-        let or_choice = providers
-            .iter()
-            .find(|p| p.id == "openrouter")
-            .unwrap()
-            .models[0]
-            .clone();
-        save_model_config(&cfg_path, &or_choice).unwrap();
-        let raw_or: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(raw_or["api_key_env"], "OPENROUTER_API_KEY");
-        save_model_config(&cfg_path, &picked).unwrap();
-        let raw_sub: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(raw_sub["model"], "claude/claude-sonnet-5-5");
-        assert!(raw_sub.get("api_base").is_none());
-        // Subscription backends were removed: the id is refused at call time and resolves as an API model.
-        assert!(raw_sub.get("api_key_env").is_some());
+        save_model_config(&cfg_path, &models[0]).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["model"], json!(models[0].id));
+        assert_eq!(saved["api_key_env"], "OPENROUTER_API_KEY");
 
         // Smart routing selects exact matching provider when multiple API keys are exported.
         let env_multi = |k: &str| match k {
