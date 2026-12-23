@@ -1498,6 +1498,7 @@ fn update_goal_state_in(
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .map_err(|e| format!("cannot create agent dir: {e}"))?;
+    write_gitignore_in(state_dir);
 
     let (prev_goal, prev_status, _) = read_goal_state(&dir, name);
     let next_goal: Option<String> = match new_text {
@@ -2378,6 +2379,7 @@ fn set_wake_state_in(
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .map_err(|e| format!("cannot create agent dir: {e}"))?;
+    write_gitignore_in(state_dir);
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
@@ -2501,6 +2503,36 @@ fn clear_wake_state_in(
 }
 
 /// True if an explicit wake action (`nib wake`, `--clear`, ACP, or REPL) ran after `offset_bytes`.
+/// Limits given on the command line hold until the next message: a run that nib starts by itself (a
+/// wake, the resume after a crash) has no command line, it takes them from the meter.
+fn keep_limits(cfg: &mut Value, over: &[(String, String)], dir: &Path, is_self_wake: bool) {
+    let old = if is_self_wake { read_meta(dir)["limits"].clone() } else { Value::Null };
+    let mut limits = serde_json::Map::new();
+    for k in ["max_turns", "max_cost_usd", "max_minutes"] {
+        if over.iter().any(|(o, _)| o == k) {
+            limits.insert(k.into(), cfg[k].clone());
+        } else if !old[k].is_null() {
+            cfg[k] = old[k].clone();
+            limits.insert(k.into(), old[k].clone());
+        }
+    }
+    cfg["_limits"] = Value::Object(limits);
+}
+
+fn events_len(dir: &Path) -> u64 {
+    fs::metadata(dir.join("events.jsonl")).map_or(0, |m| m.len())
+}
+
+/// Was an event of this kind added to events.jsonl after its first `from` bytes?
+fn has_event_since(dir: &Path, kind: &str, from: u64) -> bool {
+    let raw = fs::read(dir.join("events.jsonl")).unwrap_or_default();
+    let new = raw.get(usize::try_from(from).unwrap_or(0)..).unwrap_or_default();
+    String::from_utf8_lossy(new)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|e| e["kind"] == kind)
+}
+
 fn wake_touched_explicitly_since(dir: &Path, offset_bytes: u64) -> bool {
     let Ok(mut f) = fs::File::open(dir.join("events.jsonl")) else {
         return false;
@@ -4438,6 +4470,9 @@ fn failure_reason(err: &str) -> &'static str {
     ];
     if is_control_token_error(err) {
         return "invalid_control_token";
+    }
+    if err.contains("max_minutes budget exhausted") {
+        return "max_minutes";
     }
     let e = err.to_ascii_lowercase();
     if MARKERS.iter().any(|m| e.contains(m)) {
@@ -6749,6 +6784,9 @@ impl Agent {
             "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
             "by_model": Value::Object(by_model_json)
         });
+        if self.cfg["_limits"].is_object() {
+            meta["limits"] = self.cfg["_limits"].clone();
+        }
         meta["queue_wait_s"] = json!(self.last_queue_wait_s);
         meta["queued_s"] = json!((self.run_queued_ms + 500) / 1000);
         // Stamp the box that owns this agent dir so a copied/forked dir can be refused
@@ -7156,8 +7194,30 @@ impl Agent {
         !self.ephemeral && (!self.single_shot || self.acp_sink.is_some())
     }
 
-    /// Audit RP-09: a run that stops abnormally (max_turns, max_cost_usd, max_minutes,
-    /// context_overflow, model_error) must not leave the agent with no wake armed. When no
+    /// A message arrived after events.jsonl had `asked_at` bytes, so the last request may not have it:
+    /// the limits count from there.
+    fn limit_starts_anew(&mut self, why: &str, asked_at: u64) -> bool {
+        if !has_event_since(&self.dir, "ping", asked_at) {
+            return false;
+        }
+        self.event("limit_starts_anew", json!({"reason": why}));
+        self.timing.active_prev_ms += self.start.elapsed().as_millis() as u64;
+        self.start = Instant::now();
+        true
+    }
+
+    /// `max_turns`, `max_cost_usd` or `max_minutes` is reached: the agent ends here until a message
+    /// starts it. It is not started again by itself, so a wake it has set in this run goes too.
+    fn end_at_limit(&mut self, why: &str) -> i32 {
+        self.save("stopped", Some(why));
+        let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "limit");
+        eprintln!("nib: stopped at {why} {}; a message starts it again", self.meter());
+        self.print_turn_cost();
+        2
+    }
+
+    /// Audit RP-09: a run that stops abnormally (context_overflow, model_error) must not leave the
+    /// agent with no wake armed. A limit is no failure, see `end_at_limit`. When no
     /// future wake is set, arm one `auto_rearm_delay_s` from now (`auto_rearm_overflow_s` for
     /// context_overflow). `auto_rearm=false` / NIB_AUTO_REARM=0 turns it off.
     fn auto_rearm_wake(&mut self, why: &str) {
@@ -9092,6 +9152,8 @@ impl Agent {
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
         let mut start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
+        // Length of events.jsonl before the transcript was read for the last request.
+        let mut asked_at = events_len(&self.dir);
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let wake_enabled = self.self_wake_enabled();
         let run_start_wake = if !wake_enabled {
@@ -9118,6 +9180,7 @@ impl Agent {
             if self.handle_interrupt() {
                 return 130;
             }
+            let looked_at = events_len(&self.dir);
             // The file is read again before every step, so an edit or a ping takes effect now.
             if !self.save("running", None) {
                 return self.stop_bad_transcript();
@@ -9148,7 +9211,7 @@ impl Agent {
                     }
                 }
             }
-            let over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
+            let mut over = if step_turns.is_some_and(|st| self.turn.saturating_sub(start_turn) >= st) {
                 Some("step_turns")
             } else if max_turns > 0 && self.turn.saturating_sub(start_turn) >= max_turns {
                 Some("max_turns")
@@ -9159,6 +9222,14 @@ impl Agent {
             } else {
                 None
             };
+            // The limits count from the last message. One that arrived since the last request is a new
+            // start; without this it would wait for good, because nothing starts the agent again.
+            if over.is_some_and(|why| why != "step_turns" && self.limit_starts_anew(why, asked_at)) {
+                over = None;
+                start_turn = self.turn;
+                run_budget_spend = 0.0;
+            }
+            asked_at = looked_at;
             if let Some(why) = over {
                 self.event("stop", json!({"reason": why}));
                 if why == "step_turns" {
@@ -9167,11 +9238,7 @@ impl Agent {
                     self.print_turn_cost();
                     return 0;
                 }
-                self.save("stopped", Some(why));
-                self.auto_rearm_wake(why);
-                eprintln!("nib: stopped at {why} {}", self.meter());
-                self.print_turn_cost();
-                return 2;
+                return self.end_at_limit(why);
             }
             self.turn += 1;
             self.task_heartbeat_turn();
@@ -9218,6 +9285,14 @@ impl Agent {
                     }
                     self.last_error = truncate(&e, 500).to_string();
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
+                    if reason == "max_minutes" {
+                        if self.limit_starts_anew(reason, asked_at) {
+                            start_turn = self.turn;
+                            run_budget_spend = 0.0;
+                            continue;
+                        }
+                        return self.end_at_limit(reason);
+                    }
                     // An overflow stops the agent in both modes. Any other failure leaves an
                     // open session as `stopped`, so the next message can simply continue it.
                     let status = if self.interactive && reason != "context_overflow" {
@@ -10927,8 +11002,30 @@ fn skills_block(skills: &[(String, String, PathBuf)]) -> String {
     s
 }
 
+/// What of `.nib` stays out of git: everything with conversations, settings and keys in it.
+const NIB_GITIGNORE: &str = "# nib runtime state is not versioned; the generated AGENTS.md is.
+agents/
+agents.jsonl
+config.json
+prompt.md
+ops/
+*.log
+*.lock
+*.tmp*
+";
+
+/// Write `.nib/.gitignore` on first use. A file that exists is never touched, and neither is a state
+/// folder with another name.
+fn write_gitignore_in(state_dir: &Path) {
+    let p = state_dir.join(".gitignore");
+    if state_dir.file_name().is_some_and(|n| n == ".nib") && !p.exists() {
+        let _ = fs::write(p, NIB_GITIGNORE);
+    }
+}
+
 /// Write `.nib/AGENTS.md` inside `state_dir` on first use. A file that exists is never touched.
 fn write_nib_agents_md_in(state_dir: &Path) {
+    write_gitignore_in(state_dir);
     let p = state_dir.join("AGENTS.md");
     if p.exists() {
         return; // never clobber a project's edits
@@ -13444,6 +13541,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
     let mut cfg = load_config_in(root, &state_dir, &parsed.over);
+    keep_limits(&mut cfg, &parsed.over, &dir, false);
     let stdin = io::stdin();
     let mut locked = stdin.lock();
     if cfg["model"].as_str().unwrap_or("").is_empty()
@@ -14103,6 +14201,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
     };
     let mut cfg = load_config_in(root, &state_dir, &parsed.over);
+    keep_limits(&mut cfg, &parsed.over, &dir, is_self_wake);
     check_model_configured(&cfg);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
@@ -16450,14 +16549,14 @@ print(json.dumps(out))
 
     #[test]
     fn auto_rearm_arms_wake_when_none_armed() {
-        // Audit RP-09: an abnormal stop (max_turns / budget / model_error) must leave a wake armed.
+        // Audit RP-09: an abnormal stop (model_error) must leave a wake armed.
         let tmp = TempDir::new("auto-rearm");
         let mut a = auto_rearm_agent(&tmp, defaults());
         let before = now_ms() as u64;
-        a.auto_rearm_wake("max_turns");
+        a.auto_rearm_wake("model_error");
         let w = read_wake_state(&a.dir).expect("wake.json armed");
         assert!((before + 119_000..=before + 125_000).contains(&w.wake_at_ms), "{}", w.wake_at_ms);
-        assert_eq!(w.reason.as_deref(), Some("auto-rearm after max_turns stop"));
+        assert_eq!(w.reason.as_deref(), Some("auto-rearm after model_error stop"));
         let ev = fs::read_to_string(a.dir.join("events.jsonl")).unwrap_or_default();
         assert!(ev.contains("\"kind\":\"auto_rearm\""), "{ev}");
         let meta = read_meta(&a.dir);
@@ -16482,7 +16581,7 @@ print(json.dumps(out))
         let mut cfg = defaults();
         cfg["auto_rearm"] = json!(false);
         let mut a = auto_rearm_agent(&tmp, cfg);
-        a.auto_rearm_wake("max_turns");
+        a.auto_rearm_wake("model_error");
         assert!(read_wake_state(&a.dir).is_none());
 
         let tmp2 = TempDir::new("auto-rearm-overflow");
