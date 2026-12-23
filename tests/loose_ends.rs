@@ -1,8 +1,13 @@
 //! Four small faults that nobody owned after 0.3.22.
 use std::fs;
+#[cfg(any(unix, windows))]
 use std::process::{Command, Output};
 #[cfg(unix)]
-use std::{path::PathBuf, process::Stdio, time::{Duration, Instant}};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -136,13 +141,14 @@ fn install_ps1_keeps_the_old_nib_when_the_new_one_cannot_run() {
             .env("NIB_INSTALL_DIR", &dest)
             .env("PROCESSOR_ARCHITECTURE", "AMD64")
             .env_remove("NIB_VERSION")
-            // Set by PowerShell 7 on CI: Windows PowerShell then does not find its own modules.
+            // Set by a newer PowerShell around this test, it hides the older one's own cmdlets.
             .env_remove("PSModulePath")
             .output()
             .unwrap()
     };
     let bad = install(b"not a program");
-    assert!(!bad.status.success(), "{}", String::from_utf8_lossy(&bad.stdout));
+    let said = String::from_utf8_lossy(&bad.stderr).replace(['\r', '\n'], "");
+    assert!(!bad.status.success() && said.contains("does not run on this system"), "{said}");
     assert!(fs::read(dest.join("nib.exe")).unwrap() == old, "the old nib was replaced");
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "nothing left behind");
     let good = install(&old);
@@ -162,11 +168,7 @@ fn an_agent_stopped_as_documented_stays_stopped() {
     let h = Home::new("stop");
     let mut run = h.command("finished", &["-n", "a", "long work"]).env("SLOW", "30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     h.wait("the model call", 20, || h.calls() == 1);
-    // The pid from the registry, as documented: `run` only waits for the agent.
-    let rows = fs::read_to_string(h.0.join(".nib/agents.jsonl")).unwrap();
-    let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
-    let pid = row["pid"].as_u64().filter(|p| *p > 1).unwrap();
-    assert!(Command::new("sh").args(["-c", &how.replace("<pid>", &pid.to_string())]).status().unwrap().success());
+    assert!(Command::new("sh").args(["-c", &how.replace("<pid>", &run.id().to_string())]).status().unwrap().success());
     let t = Instant::now();
     while run.try_wait().unwrap().is_none() {
         assert!(t.elapsed() < Duration::from_secs(10), "still running after `{how}`");
