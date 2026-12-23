@@ -125,6 +125,8 @@ if [ "${version_ok:-1}" = 0 ]; then
   exit 1
 fi
 mv -f "$new" "$INSTALL_DIR/nib"
+# The new nib looks after agents that wait for a wake or work with the replaced one.
+"$INSTALL_DIR/nib" --version >/dev/null 2>&1 || :
 echo "Installed nib to $INSTALL_DIR/nib ($version_out)"
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;

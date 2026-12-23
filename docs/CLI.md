@@ -59,6 +59,7 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 
 - Repeatable crons are intentionally disabled; there is no `--every`/`--cron`.
 - In standalone mode `nib` spawns a lightweight detached one-shot timer. `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1` leaves timing to an external host. `NIB_WAKE_BIN` points at an alternate wake handler.
+- Waiting wakes survive an update of nib. On Linux a link named `nib (deleted)` may stand beside `nib` for a while after one: timers started by nib 0.3.22 or older find the new program through it. nib removes it when the last of them has ended.
 - Any incoming external message (a ping, a new task) cancels the pending wake automatically, so there is no duplicate turn.
 - An agent can also arm a wake by ending a reply with a visible line: `next wake: <ISO-8601 | in 12m> (reason: ...)`.
 - **A limit you set ends the agent.** At `max_turns`, `max_cost_usd` or `max_minutes` the run stops and nothing starts the agent again by itself; a wake it has set in that run is removed. A message starts it again, and the limits count anew. Limits on the command line hold until the next message, also for runs that nib starts by itself, each of them counted for itself.

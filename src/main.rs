@@ -2476,13 +2476,74 @@ fn own_exe() -> Option<PathBuf> {
     }
 }
 
+/// After an update, programs of a nib up to 0.3.22 (a waiting wake timer, a turn that ends with a
+/// wake) still start nib as "/path/nib (deleted)", which does not exist, and the wake is lost. While
+/// such a program runs, a link with that name leads them to this nib. It goes when they have ended.
+#[cfg(target_os = "linux")]
+fn serve_replaced_nib() {
+    let Some(exe) = own_exe() else {
+        return;
+    };
+    let mut gone = exe.clone().into_os_string();
+    if !gone.to_string_lossy().ends_with(" (deleted)") {
+        gone.push(" (deleted)");
+    }
+    let gone = PathBuf::from(gone);
+    let runs = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|p| fs::read_link(p.path().join("exe")).is_ok_and(|e| e == gone));
+    let link = fs::symlink_metadata(&gone).is_ok_and(|m| m.file_type().is_symlink());
+    if runs && !link {
+        if let Some(name) = exe.file_name() {
+            let _ = std::os::unix::fs::symlink(name, &gone);
+        }
+    } else if link && !runs {
+        let _ = fs::remove_file(&gone);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serve_replaced_nib() {}
+
+/// The reason of a wake that a timer of a nib up to 0.3.22 used up after this nib had replaced it:
+/// such a timer removes the wake first and then cannot start nib. It fired after the update, nothing
+/// happened since, and the program it should have started never said a word.
+#[cfg(target_os = "linux")]
+fn wake_lost_to_update(dir: &Path, now: u64) -> Option<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let events = dir.join("events.jsonl");
+    let end = tail_from(&events, fs::metadata(&events).ok()?.len().saturating_sub(4096));
+    let last: Value = serde_json::from_str(end.lines().last()?).ok()?;
+    let fired = last["t"].as_u64()?;
+    // Since 0.3.23 a fired wake stays in wake.json, and its event counts the tries.
+    if last["kind"] != "wake_fire" || !last["try"].is_null() || now < fired + 30_000 {
+        return None;
+    }
+    let ms = |s: i64, ns: i64| (s * 1000 + ns / 1_000_000) as u64;
+    let nib = fs::metadata(own_exe()?).ok()?;
+    if ms(nib.ctime(), nib.ctime_nsec()) > fired {
+        return None;
+    }
+    let said = fs::metadata(dir.join("out/nib.log")).is_ok_and(|m| m.len() > 0 && ms(m.mtime(), m.mtime_nsec()) >= fired);
+    (!said).then(|| last["reason"].as_str().map(String::from))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wake_lost_to_update(_: &Path, _: u64) -> Option<Option<String>> {
+    None
+}
+
 /// How a timer or a wake starts nib. A box may have a start script under the name nib that calls this
 /// program with its own full path as the name (`exec -a`): it gives an agent its tokens and chooses
 /// the version, so the next start goes through it again.
 #[cfg(not(test))] // the unit tests must not start themselves
 fn called_as() -> Option<PathBuf> {
     let name = env::args_os().next().map(PathBuf::from);
-    name.filter(|p| p.is_absolute() && p.is_file()).or_else(own_exe)
+    // The link of serve_replaced_nib is no name to go on with: it soon disappears.
+    let link = |p: &Path| p.to_string_lossy().ends_with(" (deleted)");
+    name.filter(|p| p.is_absolute() && p.is_file() && !link(p)).or_else(own_exe)
 }
 
 fn spawn_wake_timer(
@@ -11734,6 +11795,21 @@ fn reap_stale_agents_with(
         }
         let dir = agents_dir_in(state_dir).join(name);
         let Some(wake) = read_wake_state(&dir) else {
+            // A launcher may wait without a word, for a free seat: its old timer lives as long as it does.
+            if entry["status"] != "running" && wake_lost_to_update(&dir, now).is_some() && !wake_wait(state_dir, name) {
+                // Two calls of nib at once: the event makes sure that only one of them takes it.
+                let lost = Flock::acquire(&dir.join(WAKE_LOCK)).ok().and_then(|_lock| {
+                    let reason = wake_lost_to_update(&dir, now)?;
+                    append_event(&dir, &json!({"t": now, "kind": "wake_lost_to_update", "reason": reason}));
+                    Some(reason)
+                });
+                if let Some(reason) = lost {
+                    match set_wake_state_in(root, state_dir, name, now, reason.as_deref(), true, "update") {
+                        Ok(_) => report.rearmed.push(name.to_string()),
+                        Err(e) => eprintln!("nib: could not arm the lost wake of {name}: {e}"),
+                    }
+                }
+            }
             continue;
         };
         if wake_wait(state_dir, name) {
@@ -11770,6 +11846,7 @@ fn reap_stale_agents(
     now: u64,
     skip_deliver: Option<&str>,
 ) -> ReapReport {
+    serve_replaced_nib();
     let cache: std::cell::RefCell<Option<Vec<Vec<String>>>> = std::cell::RefCell::new(None);
     let wake_wait = |sd: &Path, n: &str| {
         if cfg!(target_os = "linux") {
@@ -16336,6 +16413,7 @@ fn main() {
         Some("__advisor-relay") => cmd_advisor_relay(&args[1..]),
         Some("--acp") => cmd_acp(&root, parent),
         Some("-V") | Some("--version") => {
+            serve_replaced_nib(); // install.sh asks for the version right after an update
             stdout_line(&format!("nib {}", env!("CARGO_PKG_VERSION")));
             0
         }
