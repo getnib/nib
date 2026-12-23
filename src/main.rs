@@ -1787,7 +1787,9 @@ fn update_goal_state_in(
     };
 
     if let Some(ref g) = next_goal {
-        write_atomic(&dir.join(GOAL_FILE), &format!("{g}\n"));
+        if !write_atomic(&dir.join(GOAL_FILE), &format!("{g}\n")) {
+            return Err(format!("goal not saved: cannot write {} (disk full?)", dir.join(GOAL_FILE).display()));
+        }
     } else if let Err(e) = fs::remove_file(dir.join(GOAL_FILE)) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(format!("cannot remove {GOAL_FILE}: {e}"));
@@ -2640,11 +2642,7 @@ fn set_wake_state_in(
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    if let Some(prev) = read_wake_state(&dir) {
-        if let Some(pid) = prev.timer_pid {
-            kill_pid(pid);
-        }
-    }
+    let prev = read_wake_state(&dir);
     let now = now_ms() as u64;
     let wake_at = format_iso_utc(wake_at_ms, true);
     let clean_reason = reason
@@ -2660,7 +2658,13 @@ fn set_wake_state_in(
         token: token.clone(),
         timer_pid: None,
     };
-    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
+    if !write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string()) {
+        return Err(format!("no wake set: cannot write {} (disk full?)", dir.join(WAKE_FILE).display()));
+    }
+    // Only now: a wake that could not be replaced keeps its timer.
+    if let Some(pid) = prev.and_then(|w| w.timer_pid) {
+        kill_pid(pid);
+    }
 
     if allow_timer && !external_wake_scheduler_enabled() {
         match spawn_wake_timer(root, state_dir, name, wake_at_ms, &token) {
@@ -12112,7 +12116,7 @@ impl Agent {
                         }) => {
                             if *wake_at_ms > now_u64 {
                                 if !explicit_wake {
-                                    let _ = set_wake_state_in(
+                                    if let Err(e) = set_wake_state_in(
                                         &self.root,
                                         &self.state_dir,
                                         &self.name,
@@ -12120,7 +12124,10 @@ impl Agent {
                                         reason.as_deref(),
                                         true,
                                         "footer",
-                                    );
+                                    ) {
+                                        eprintln!("nib: {e}");
+                                        self.event("wake_not_set", json!({"error": e}));
+                                    }
                                 }
                                 let include_secs = wake_at_ms.saturating_sub(now_u64) < 120_000;
                                 let wake_iso = format_iso_utc(*wake_at_ms, include_secs);
@@ -29314,6 +29321,27 @@ Keep builds green.
         assert_eq!(fs::read_to_string(&path).unwrap(), typed);
         fs::write(&path, "\n").unwrap();
         assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
+    }
+
+    #[test]
+    fn a_wake_or_goal_that_could_not_be_written_is_not_reported_as_set() {
+        let (_tmp, root, _reg, dir) = reaper_fixture("said-set", "worker", 1, "stopped", None, None);
+        let state_dir = root.join(".nib");
+        let soon = now_ms() as u64 + 600_000;
+        let set = |ms: u64| set_wake_state_in(&root, &state_dir, "worker", ms, Some("build"), false, "test");
+        let goal = |g: &str| update_goal_state_in(&root, &state_dir, "worker", Some(Some(g)), None, None, false);
+        set(soon).unwrap();
+        goal("old goal").unwrap();
+        // write_atomic writes these first: a folder in their place fails like a full disk.
+        for f in ["wake", "goal"] {
+            fs::create_dir_all(dir.join(format!("{f}.tmp{}", process::id()))).unwrap();
+        }
+        assert!(set(soon + 1).is_err());
+        assert!(goal("new goal").is_err());
+        assert_eq!(read_wake_state(&dir).unwrap().wake_at_ms, soon, "the earlier wake stands");
+        assert_eq!(read_goal_text(&dir).as_deref(), Some("old goal"));
+        assert_eq!(read_meta(&dir)["next_wake_at_ms"], soon, "the meter does not claim the new one");
+        assert_eq!(read_meta(&dir)["goal"], "old goal");
     }
 
     #[test]
