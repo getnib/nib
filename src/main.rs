@@ -1636,6 +1636,15 @@ impl Drop for Flock {
     }
 }
 
+/// A state file as text. A bad byte becomes U+FFFD, so one of them does not make the whole file
+/// look empty; any other read error stays an error. What is written back must come from here.
+fn read_state_text(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|raw| match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
 const TRANSCRIPT: &str = "transcript.jsonl";
 const LAST_GOOD_TRANSCRIPT: &str = "transcript.last_good.jsonl";
 const GOAL_FILE: &str = "goal.md";
@@ -1656,7 +1665,7 @@ fn normalize_goal_status(raw: &str) -> Result<&'static str, String> {
 }
 
 fn read_goal_text(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join(GOAL_FILE))
+    read_state_text(&dir.join(GOAL_FILE))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2419,9 +2428,28 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
+const DAMAGED_WAKE: &str = "damaged";
+
 fn read_wake_state(dir: &Path) -> Option<WakeState> {
-    let raw = fs::read_to_string(dir.join(WAKE_FILE)).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let raw = match read_state_text(&dir.join(WAKE_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        raw => raw.unwrap_or_default(),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        // Damaged, but there is a wake: an agent that is never woken is worse than one woken early.
+        // The meter has a copy of the time and the reason; without it the wake is due now.
+        let meta = read_meta(dir);
+        let at_ms = meta["next_wake_at_ms"].as_u64().unwrap_or(1);
+        return Some(WakeState {
+            wake_at: format_iso_utc(at_ms, true),
+            wake_at_ms: at_ms,
+            reason: meta["next_wake_reason"].as_str().map(String::from),
+            set_at_ms: 0,
+            token: DAMAGED_WAKE.into(),
+            timer_pid: None,
+        });
+    };
     let wake_at = v["wake_at"].as_str()?.trim().to_string();
     let wake_at_ms = v["wake_at_ms"].as_u64()?;
     if wake_at.is_empty() || wake_at_ms == 0 {
@@ -12495,10 +12523,46 @@ fn record_alive(rec: &Value) -> bool {
 }
 
 fn read_meta(dir: &Path) -> Value {
-    fs::read_to_string(dir.join("meta.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null)
+    let path = dir.join("meta.json");
+    let read = || match read_state_text(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e.to_string()),
+        Ok(s) => serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()),
+    };
+    read().unwrap_or_else(|_| {
+        // Another program (an ETA, a parent edited by hand) may be in the middle of writing it.
+        thread::sleep(Duration::from_millis(50));
+        read().unwrap_or_else(|why| salvage_meta(dir, &why))
+    })
+}
+
+/// A damaged meter is about to be rewritten by whoever reads it: keep it as `meta.corrupt-<ms>.json`
+/// (its totals can be looked up there) and go on with what the registry knows about the agent, so
+/// it keeps its parent, goal status and wake.
+fn salvage_meta(dir: &Path, why: &str) -> Value {
+    let known = dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|state| read_state_text(&state.join("agents.jsonl")).ok())
+        .and_then(|t| {
+            let name = dir.file_name()?.to_str()?;
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["name"] == name)
+        })
+        .unwrap_or(Value::Null);
+    let kept = format!("meta.corrupt-{}.json", now_ms());
+    if fs::rename(dir.join("meta.json"), dir.join(&kept)).is_err() {
+        return known; // another process was faster
+    }
+    eprintln!("nib: {} was damaged ({why}); kept as {kept}, going on with the registry line", dir.join("meta.json").display());
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "meta_recovered", "error": why, "corrupt": kept}));
+    }
+    if known.is_object() {
+        write_atomic(&dir.join("meta.json"), &known.to_string());
+    }
+    known
 }
 
 /// The reader's rule for one registry line: `running` with a dead pid is `crashed`
@@ -12530,7 +12594,7 @@ fn crash_not_handled(entry: &Value, now: u64) -> bool {
 /// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
 /// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
 fn registry_repair(registry: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let has_dead = text.lines().any(|l| {
@@ -12542,7 +12606,7 @@ fn registry_repair(registry: &Path) -> bool {
         return false;
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let mut out: Vec<String> = Vec::new();
@@ -12601,7 +12665,7 @@ fn registry_repair(registry: &Path) -> bool {
 /// The registry line for `name`, or none when the agent is not registered.
 fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
     registry_repair(registry);
-    let text = fs::read_to_string(registry).ok()?;
+    let text = read_state_text(registry).ok()?;
     text.lines().find_map(|l| {
         let mut v = serde_json::from_str::<Value>(l).ok()?;
         (v["name"].as_str() == Some(name)).then(|| {
@@ -12616,14 +12680,20 @@ fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
 /// `running` line whose process is gone as `errored`. A line nib cannot parse is kept.
 fn registry_set(registry: &Path, entry: &Value) {
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let lines: Vec<String> = fs::read_to_string(registry)
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let text = match read_state_text(registry) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            // Writing now would leave only this agent in the registry.
+            eprintln!("nib: cannot read {}: {e}; not changed", registry.display());
+            return;
+        }
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
     let name = entry["name"].as_str().unwrap_or("");
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
     let mut replaced = false;
@@ -12664,7 +12734,7 @@ fn registry_apply_updates(registry: &Path, updates: &[(String, Value, Value)]) -
         return Vec::new();
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let text = fs::read_to_string(registry).unwrap_or_default();
+    let text = read_state_text(registry).unwrap_or_default();
     let mut done = vec![false; updates.len()];
     let mut applied: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
@@ -12900,7 +12970,7 @@ fn reap_stale_agents_with(
 ) -> ReapReport {
     let mut report = ReapReport::default();
     let registry = state_dir.join("agents.jsonl");
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     // Pass 1: reap stale `running` entries. Updates are applied under `agents.lock`
@@ -12984,7 +13054,7 @@ fn reap_stale_agents_with(
     if external_wake_scheduler_enabled() {
         return report;
     }
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     for line in text.lines() {
@@ -14436,12 +14506,15 @@ fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> 
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let mut doc = match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
+        Ok(s) if s.trim().is_empty() => json!({}),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        // Starting from {} here would delete every other setting because of one typing error.
+        read => read
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+            .and_then(|d| if d.is_object() { Ok(d) } else { Err("not a JSON object".into()) })
+            .map_err(|e| format!("model not saved, {} is damaged: {e}", path.display()))?,
     };
-    if !doc.is_object() {
-        doc = json!({});
-    }
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("model".into(), json!(choice.id));
         if parse_subscription_model(&choice.id).is_some() {
@@ -16092,7 +16165,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         {
             apply_model_choice(&mut cfg, &choice);
             let target = setup_target_path(root, false);
-            let _ = save_model_config(&target, &choice);
+            if let Err(e) = save_model_config(&target, &choice) {
+                eprintln!("nib: {e}");
+            }
         } else {
             check_model_configured(&cfg);
         }
@@ -17133,7 +17208,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         }
         // Periodically verify our token is still active so cancelled timers exit promptly.
         match read_wake_state(&dir) {
-            Some(w) if w.token == token => {}
+            Some(w) if w.token == token || w.token == DAMAGED_WAKE => {}
             _ => return 0,
         }
         let rem = at_ms.saturating_sub(now);
@@ -17147,7 +17222,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         let Some(cur) = read_wake_state(&dir) else {
             return 0;
         };
-        if cur.token != token {
+        if cur.token != token && cur.token != DAMAGED_WAKE {
             return 0;
         }
         let saved_model = read_meta(&dir)["model"]
@@ -29087,6 +29162,108 @@ Keep builds green.
             registry_set(&reg, &json!({"name": "old", "pid": 99999979, "status": "crashed", "reason": "died", "crashed_ms": crashed_ms}));
             assert!(reap(now).reaped.is_empty());
         }
+    }
+
+    #[test]
+    fn damaged_registry_keeps_every_other_agent() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-byte", "worker", 1, "stopped", None, None);
+        for i in 0..5 {
+            registry_set(&reg, &json!({"name": format!("a{i}"), "status": "stopped", "task": format!("job {i}")}));
+        }
+        let mut raw = fs::read(&reg).unwrap();
+        let at = raw.windows(5).position(|w| w == b"job 3").unwrap();
+        raw[at] = 0xff;
+        fs::write(&reg, &raw).unwrap();
+        // The next save of any agent.
+        registry_set(&reg, &json!({"name": "worker", "pid": process::id(), "status": "running"}));
+        let names: Vec<String> = String::from_utf8_lossy(&fs::read(&reg).unwrap())
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["worker", "a0", "a1", "a2", "a3", "a4"]);
+        fs::write(&reg, &raw).unwrap();
+        assert!(registry_entry(&reg, "a3").is_some(), "readers find it too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_registry_that_cannot_be_read_is_not_overwritten() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-loop", "worker", 1, "stopped", None, None);
+        fs::remove_file(&reg).unwrap();
+        std::os::unix::fs::symlink("agents.jsonl", &reg).unwrap(); // every read fails, also for root
+        registry_set(&reg, &json!({"name": "worker", "status": "running"}));
+        assert!(fs::symlink_metadata(&reg).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn damaged_meter_is_kept_and_the_agent_keeps_its_parent_and_goal_status() {
+        let (_tmp, root, reg, dir) = reaper_fixture("meta-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), "ship it\n").unwrap();
+        registry_set(&reg, &json!({"name": "worker", "status": "stopped", "parent": "boss", "goal": "ship it", "goal_status": "paused"}));
+        let half = br#"{"status":"stopped","parent":"boss","goal_status":"paused","turn":812,"cost_usd":31.5,"tas"#;
+        fs::write(dir.join("meta.json"), half).unwrap();
+        // Setting a wake rewrites the meter.
+        set_wake_state_in(&root, &root.join(".nib"), "worker", now_ms() as u64 + 600_000, None, false, "test").unwrap();
+        let meta = read_meta(&dir);
+        assert_eq!((&meta["parent"], &meta["goal_status"]), (&json!("boss"), &json!("paused")), "{meta}");
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("meta.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(kept, [half.to_vec()], "the totals can still be looked up");
+    }
+
+    #[test]
+    fn damaged_goal_is_still_a_goal() {
+        let (_tmp, _root, _reg, dir) = reaper_fixture("goal-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), b"ship it \xff\n<!-- nib:ongoing -->\n").unwrap();
+        fs::write(dir.join("meta.json"), r#"{"status":"stopped","goal_status":"paused"}"#).unwrap();
+        let (goal, status, _) = read_goal_state(&dir, "worker");
+        assert!(goal.is_some_and(|g| g.starts_with("ship it")));
+        assert_eq!(status.as_deref(), Some("paused"));
+    }
+
+    #[test]
+    fn damaged_wake_still_wakes_the_agent() {
+        let now = now_ms() as u64;
+        let (_tmp, root, _reg, dir) =
+            reaper_fixture("wake-byte", "worker", 1, "stopped", Some(now as i64 - 1000), Some("check build"));
+        let half = fs::read(dir.join(WAKE_FILE)).unwrap()[..20].to_vec();
+        fs::write(dir.join(WAKE_FILE), &half).unwrap();
+        fs::write(
+            dir.join("meta.json"),
+            json!({"status": "stopped", "next_wake_at": "2026-12-23T01:00Z", "next_wake_at_ms": now - 1000, "next_wake_reason": "check build"}).to_string(),
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        reap_stale_agents_with(&root, &root.join(".nib"), now, None, &|_, _| false, &mut |n: &str, m: &str| {
+            sent.push((n.to_string(), m.to_string()))
+        });
+        assert_eq!(sent, [("worker".to_string(), "[self-wake] check build".to_string())]);
+        assert!(!dir.join(WAKE_FILE).exists(), "once");
+    }
+
+    #[test]
+    fn damaged_config_is_not_replaced_when_a_model_is_picked() {
+        let tmp = TempDir::new("cfg-typo");
+        let path = tmp.0.join("config.json");
+        let choice = DetectedModel {
+            id: "m".into(),
+            provider: "p".into(),
+            label: "M".into(),
+            api_base: None,
+            api_key_env: None,
+            api_format: None,
+        };
+        // A comma too many, as after an edit by hand.
+        let typed = "{\"max_turns\": 50, \"skills\": \"off\",}\n";
+        fs::write(&path, typed).unwrap();
+        assert!(save_model_config(&path, &choice).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), typed);
+        fs::write(&path, "\n").unwrap();
+        assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
     }
 
     #[test]
