@@ -11314,6 +11314,23 @@ impl Agent {
                         {
                             if let Ok(good_msgs) = parse_transcript(&good_raw) {
                                 reverted_edit = true;
+                                // The last good file is the last request the API took: neither the
+                                // reply to it nor what was sent since is in there, and that is no
+                                // edit. Tool results and images are left out, they may be the cause.
+                                let last = self.msgs.iter().rposition(|m| m["role"] == "assistant");
+                                let newer = last.is_some_and(|i| !good_msgs.contains(&self.msgs[i]));
+                                let from = match last {
+                                    Some(i) if newer && self.msgs[i]["tool_calls"].is_null() => i,
+                                    Some(i) => i + 1,
+                                    None => 0,
+                                };
+                                let since: Vec<Value> = self.msgs[from..]
+                                    .iter()
+                                    .filter(|m| m["role"] == "user" || m["role"] == "assistant")
+                                    .filter(|m| m["content"].is_string())
+                                    .filter(|m| newer || !good_msgs.contains(m))
+                                    .cloned()
+                                    .collect();
                                 {
                                     let _lock =
                                         Flock::acquire(&self.dir.join("transcript.lock")).ok();
@@ -11335,6 +11352,9 @@ impl Agent {
                                     "role": "user",
                                     "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(&e, 400))
                                 }));
+                                for m in since {
+                                    self.push_msg(m);
+                                }
                                 continue;
                             }
                         }
@@ -23124,6 +23144,38 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             evs.contains("\"kind\":\"transcript_edit_reverted\""),
             "evs={evs}"
         );
+    }
+
+    #[test]
+    fn a_new_message_survives_a_rejected_request() {
+        for question in ["NEW QUESTION", "continue"] {
+            let tmp = TempDir::new("reject-keeps-message");
+            let dir = agents_dir(&tmp.0).join("rej");
+            fs::create_dir_all(dir.join("inbox")).unwrap();
+            fs::create_dir_all(dir.join("out")).unwrap();
+            let reply = |t: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": t}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
+            let (base, rx, handle) = spawn_mock_http(vec![
+                reply("first answer"),
+                (400, json!({"error": {"message": "bad request"}})),
+                reply("second answer"),
+            ]);
+            let mut cfg = defaults();
+            cfg["model"] = json!("test-model");
+            cfg["api_base"] = json!(base);
+            cfg["api_format"] = json!("openai");
+            // "continue" was already said once: the same words again are a new message.
+            let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "continue"})]);
+            assert_eq!(ag.run(), 0);
+            ag.push_msg(json!({"role": "user", "content": question}));
+            assert_eq!(ag.run(), 0);
+            handle.join().unwrap();
+            let third = rx.try_iter().nth(2).unwrap().1["messages"].as_array().unwrap().clone();
+            let texts: Vec<&str> = third[1..].iter().filter_map(|m| m["content"].as_str()).collect();
+            assert_eq!(texts.last(), Some(&question), "the question is what gets answered: {texts:?}");
+            assert_eq!(texts.iter().filter(|t| **t == "first answer").count(), 1, "{texts:?}");
+            let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+            assert_eq!(disk, transcript_to_jsonl(&ag.msgs), "file and memory agree");
+        }
     }
 
     #[test]
