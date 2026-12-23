@@ -18834,10 +18834,19 @@ users = [str(m.get("content")) for m in msgs if m.get("role") == "user"]
 tools = sum(1 for m in msgs if m.get("role") == "tool")
 ask = [u for u in users if u.startswith("[nib] First step, before you build anything")]
 last = any(u.startswith("[nib] Before this run ends") or u.startswith("[nib] Final check before") for u in users)
+path = re.search(r"Save them to (\S+)", ask[0]).group(1) if ask else None
+# The file is written here and not by the shell, which differs between systems.
+def put(mode, text):
+    with open(path, mode, newline="") as f:
+        f.write(text)
 plan = []
 if ask and writes:
-    plan.append("printf 'has 7 lines\\nends with a newline\\n' > '%s'" % re.search(r"Save them to (\S+)", ask[0]).group(1))
-plan.append(edit.replace("CHECKS", re.search(r"Save them to (\S+)", ask[0]).group(1) if ask else "/dev/null"))
+    if tools == 0:
+        put("w", "has 7 lines\nends with a newline\n")
+    plan.append("echo wrote the checks")
+if edit == "more" and tools == len(plan):
+    put("a", "more\n")
+plan.append("echo build")
 if last:
     plan.append("echo checked")
 if tools < len(plan):
@@ -18897,7 +18906,7 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
         assert_eq!(ev("finish_check")[0]["checks_first"], json!({"lines": 2, "changed": false}));
 
         // A list that was changed on the way is run as it stands; the first version is kept.
-        let (msgs, events, dir, _tmp) = checks_first_run("cf-changed", true, "echo more >> 'CHECKS'", on);
+        let (msgs, events, dir, _tmp) = checks_first_run("cf-changed", true, "more", on);
         assert!(starts(&msgs, "[nib] Before this run ends")[0].ends_with("newline\nmore\n"));
         let fc = events.iter().find(|e| e["kind"] == "finish_check").unwrap();
         assert_eq!(fc["checks_first"], json!({"lines": 3, "changed": true}));
