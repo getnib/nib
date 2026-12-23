@@ -64,9 +64,8 @@ environment. It does not write model API keys into the `.nib/` state files.
   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`,
   `ZAI_API_KEY`, `SAIL_API_KEY`, or `api_key_env` in settings). `api_key_env`
   stores the *name* of the variable, not the key itself.
-- Prefer a secret manager or your shell's private environment over putting a key
-  directly in `.nib/config.json`. If you must use config, keep it mode `600`,
-  never commit it, and rotate after sharing a machine.
+- `nib` does not read keys from `.nib/config.json`. Use a secret manager or your
+  shell's private environment, and rotate after sharing a machine.
 - A custom `model_cmd` / `NIB_MODEL_CMD` receives the request on stdin; it is a
   local bridge, not a place to pass keys on the command line.
 

@@ -94,7 +94,7 @@ nix run github:getnib/nib -- --version
 # OpenCode Go — signed-in `opencode` or OPENCODE_API_KEY
 nib -m opencode-go/deepseek-v4.1-flash "find why the tests fail and fix them"
 
-# Sail flex — SAIL_API_KEY (or NIB_SAIL_TIER)
+# Sail flex — SAIL_API_KEY
 export SAIL_API_KEY=...
 nib -m deepseek-ai/DeepSeek-V4.1-Flash-1214 "find why the tests fail and fix them"
 
@@ -141,11 +141,11 @@ Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations
 | # | Primitive | What it does |
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
-| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
-| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
+| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn, and finishes it even if the sending command is ended. |
+| 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped`, `errored` or `crashed` with a reason. `cat` and `jq` are the listing tool. |
 | 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, `goal_status`, `next_wake_*`, the owning `box`, and Sail flex queue waits (`queue_wait_s` most recent >60s wait, `queued_s` total). Anyone can read it. |
-| 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
-| 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first, and reload every step so edits take effect. Includes nib's built-in intro ([`docs/default-agents.md`](docs/default-agents.md)). Follows [agentsstandard.com](https://agentsstandard.com). |
+| 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every compaction, and every external edit made while the agent runs, to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |
+| 6 | **AGENTS.md** | Rules load into the system message from a hierarchy, most general first. An edit reaches the agent at its next step, as a message. Includes nib's built-in intro ([`docs/default-agents.md`](docs/default-agents.md)). Follows [agentsstandard.com](https://agentsstandard.com). |
 | 7 | **Skills** | Every `SKILL.md` under the skill folders adds its name and description to the system message. The agent reads the body when a task needs it. [agentskills.io](https://agentskills.io) format. |
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
 | 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the main built-in tool (with `view_image(path)` to look at an image file). Every call has a timeout, and `background=true` returns a PID and log file. A foreground call that blocks the turn for 45s or more appends a `[hint]` line suggesting `background=true` or a shorter timeout plus a self-wake (advisory only). `-m` and the provider settings choose the model. |
@@ -179,13 +179,13 @@ Concepts are files and conventions. None of them is a command.
 - **Spawn.** `nib -n <name> "task" &` from bash. The registry records the new agent and who started it.
 - **Inbox.** `.nib/agents/<name>/inbox/` is a plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.
 - **Idle is stopped.** An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.
-- **Stop.** Kill the pid from the registry.
-- **Compaction & Context-Limit Warning (67%) + auto-handoff.** When `ctx_pct >= context_warn_pct` (default `67%`, `0` to disable), `nib` automatically appends a `[nib WARNING]` (and `[nib CRITICAL]` at `>=92%`) with exact `transcript.lock` / `transcript.jsonl` paths to tool outputs and wake prompts, and sets `context_warning: true` in `meta.json` and `.nib/agents.jsonl`. The agent takes the lock and edits its own transcript to summarise or drop old turns; shrinking the transcript immediately clears the warning until the next usage report. When the estimated context reaches `context_window` (auto-inferred from the model name), `nib` first hands off automatically instead of sending a giant prompt: it keeps the system messages plus the newest turns that fit in half the window, writes `.nib/agents/<name>/handoff.md` (goal, next-wake reason, tail of the last assistant message), logs an `auto_handoff` event in `events.jsonl`, and inserts a `[nib] context auto-handoff` note into the transcript. If a call still overflows the context (e.g. with `context_window: 0`), `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. If `transcript.jsonl` does not parse (a bad hand-edit or a torn write), `nib` keeps the broken file as `transcript.corrupt-<ms>.jsonl` and restores `transcript.last_good.jsonl` (snapshotted after every successful model call) instead of stopping the agent with `invalid_transcript`, logging `transcript_autorecovered` in `events.jsonl`. See [Context Editing & Swarms](docs/context-and-swarms.md).
+- **Stop.** `kill -INT` the pid from the registry; a model call in flight may end first.
+- **Compaction & Context-Limit Warning (67%) + auto-handoff.** When `ctx_pct >= context_warn_pct` (default `67%`, `0` to disable), `nib` automatically appends a `[nib WARNING]` (and `[nib CRITICAL]` at `>=92%`) with exact `transcript.lock` / `transcript.jsonl` paths to tool outputs and wake prompts, and sets `context_warning: true` in `meta.json` and `.nib/agents.jsonl`. The agent takes the lock and edits its own transcript to summarise or drop old turns; shrinking the transcript immediately clears the warning until the next usage report. When the estimated context reaches `context_window` (auto-inferred from the model name), `nib` first hands off automatically instead of sending a giant prompt: it keeps the system messages plus the newest turns that fit in half the window, writes `.nib/agents/<name>/handoff.md` (goal, next-wake reason, tail of the last assistant message), logs an `auto_handoff` event in `events.jsonl`, and inserts a `[nib] context auto-handoff` note into the transcript. If a call still overflows the context (e.g. with `context_window: 0`), `nib` marks the agent `errored` with reason `context_overflow` and stops it; another agent or a person then edits the transcript and pings it awake. If `transcript.jsonl` does not parse (a bad hand-edit or a torn write), `nib` keeps the broken file as `transcript.corrupt-<ms>.jsonl` and goes on with the lines it can still read, or with `transcript.last_good.jsonl` (snapshotted after every successful model call) when that has more messages, instead of stopping the agent with `invalid_transcript`, logging `transcript_autorecovered` in `events.jsonl`. See [Context Editing & Swarms](docs/context-and-swarms.md).
 - **Fork and rewind.** Copy files: `cp transcript.jsonl` to a dated copy, or `cp -r` the agent folder to a new name. Run git yourself if you want history.
 - **Roles.** `.nib/agents/<name>/AGENTS.md` holds one agent's rules, and the spawner can write it before spawning. Rules for the whole team go in the project `AGENTS.md`.
 - **Swarms.** An agent starts other agents with bash, reads their meters and pings them.
-- **No repeatable crons (one-shot wake only).** Repeatable crons cause runaway loops and stale ticks, so `nib` intentionally disables them. An agent wakes only when it scheduled a one-shot Self-Wake (Primitive #12) upon stopping, or when another agent or user pings it (`nib -n <name> "msg"`), and any incoming ping cancels a pending self-wake automatically.
-- **Budgets & Prompt Caching.** An agent that runs a swarm reads the meters (`meta.json`: `api_cost_usd`, `cache_hit_pct`, `ctx_pct`) of the agents it started and stops them by pid. Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge within weekly/5h caps while tracking public API list rates (`claude-fable-5-2` `$8/$0.20/$40`, `claude-opus-5-5` `$4/$0.20/$20`, `claude-sonnet-5-5` `$2/$0.20/$10`; `gpt-6.3-astra` `$8/$0.40/$40`, `gpt-6-astra` `$10/$1.00/$50`; `gemini-4-neon` `$3/$0.15/$15`, `gemini-4-carbon` `$2/$0.10/$10`; `glm-5.4` `$0.50/$0.05/$2.00`; `deepseek` `$0.28/$0.028/$0.42` per 1M input/cached/output) and a 1-hour prompt cache (memory read again within an hour is free; every cut makes the rest be read as new once). You decide when to shorten your memory: do not cut in the middle of work; cut once, down to notes and what is still needed, when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. Each turn's cost line shows the memory size and the late wake-up cost: `memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)`. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
+- **No repeatable crons (one-shot wake only).** Repeatable crons cause runaway loops and stale ticks, so `nib` intentionally disables them. An agent wakes only when it scheduled a one-shot Self-Wake (Primitive #12) upon stopping, or when another agent or user pings it (`nib -n <name> "msg"`), or when `nib` restarts it after an abnormal stop (`auto_rearm`) or a crash, and any incoming ping cancels a pending self-wake automatically.
+- **Budgets & Prompt Caching.** An agent that runs a swarm reads the meters (`meta.json`: `api_cost_usd`, `cache_hit_pct`, `ctx_pct`) of the agents it started and stops them by pid. The meter uses public API list rates (`claude-fable-5-2` `$8/$0.20/$40`, `claude-opus-5-5` `$4/$0.20/$20`, `claude-sonnet-5-5` `$2/$0.20/$10`; `gpt-6.3-astra` `$8/$0.40/$40`, `gpt-6-astra` `$10/$1.00/$50`; `gemini-4-neon` `$3/$0.15/$15`, `gemini-4-carbon` `$2/$0.10/$10`; `glm-5.4` `$0.50/$0.05/$2.00`; `deepseek` `$0.28/$0.028/$0.42` per 1M input/cached/output); the prompt cache lasts 1 hour (memory read again within an hour costs at most 10% of the input price; every cut makes the rest be read as new once). You decide when to shorten your memory: do not cut in the middle of work; cut once, down to notes and what is still needed, when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. Each turn's cost line shows the memory size and the late wake-up cost: `memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)`. See [Pricing & Prompt Caching](docs/pricing-and-caching.md).
 - **Plugins.** A folder of skills, an `AGENTS.md` and an `mcp.json`. See [getnib/plugins](https://github.com/getnib/plugins).
 
 Each one uses these primitives and files:
@@ -252,13 +252,13 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 | --- | --- | --- |
 | **Session status & age** | Ephemeral UI widgets or opaque internal state | Plain `.nib/agents/<name>/meta.json` updated every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
 | **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
-| **Cost meter & cache savings** | Opaque totals or cache savings assumed | Per-step `tok_in` / `tok_cached` / `tok_out` / `cost_usd` recomputed from live `/v1/models` prices; `examples/usage-meter/verify.py` rechecks any `meta.json` (diff `$0.0`); receipts in [docs/usage-meter.md](docs/usage-meter.md) |
+| **Cost meter & cache savings** | Opaque totals or cache savings assumed | Per-step `tok_in` / `tok_cached` / `tok_out` / `cost_usd` recomputed from live `/v1/models` prices; `examples/usage-meter/verify.py` rechecks the DeepSeek rows of a `meta.json` (diff `$0.0`); receipts in [docs/usage-meter.md](docs/usage-meter.md) |
 | **Transcript edit history** | Auto-compaction usually mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
 | **Benchmarks** | Unaudited summaries | Fixed-task-list paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
 
 ## Agents Standard
 
-`nib` reads the files other agents already use, following the [Agents Standard](https://agentsstandard.com). The root is `$AGENTS_ROOT`, or the directory where you launched `nib`. Project files are read only under that root; the user-level paths listed below (`~/.agents/`, `~/.nib/`, `~/.config/nib/`) are the exceptions.
+`nib` reads the files other agents already use, following the [Agents Standard](https://agentsstandard.com). The root is `$NIB_ROOT`, else `$AGENTS_ROOT`, else the nearest folder with a `.nib`, from the directory where you launched `nib` upwards, else that directory. `bash` commands run in the root. Project files are read only under that root; the user-level paths listed below (`~/.agents/`, `~/.nib/`, `~/.config/nib/`) are the exceptions.
 
 **Rules** load into the system message in this order, most general first:
 
@@ -267,10 +267,10 @@ Most other coding CLIs keep session telemetry, compaction history, and prompt-ca
 3. `{root}/.agents/AGENTS.md`
 4. `{root}/AGENTS.md`
 5. `{cwd}/AGENTS.md`
-6. `.nib/AGENTS.md`, the short built-in intro to `nib` that it writes on first use ([`docs/default-agents.md`](docs/default-agents.md))
+6. `.nib/AGENTS.md`, the short built-in intro to `nib` that it writes on first use and renews while you have not edited it ([`docs/default-agents.md`](docs/default-agents.md))
 7. `.nib/agents/<name>/AGENTS.md`, this agent's rules
 
-All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.md`. `AGENTS_DEPTH` (default `3`) limits how many tiers load. The hierarchy reloads every step, so an edit takes effect at the next one.
+All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.md`. `AGENTS_DEPTH` (default `3`) limits how many tiers load. The hierarchy is read again every step: an edit arrives as a message at the next one, and enters the system message at the next compaction.
 
 **Skills** are folders with a `SKILL.md` that has `name` and `description` in its front matter. `nib` looks in `~/.agents/skills/` and `{root}/.agents/skills/`, and also in `.nib/skills` (or `$NIB_STATE_DIR/skills`), `.claude/skills`, `~/.nib/skills` and `~/.config/nib/skills/`.
 
@@ -289,14 +289,14 @@ All of them are plain markdown. `CLAUDE.md` stands in where there is no `AGENTS.
 | Mode | Model Prefix / Config | Auth Source | Notes |
 | --- | --- | --- | --- |
 | **OpenCode Go** | `opencode-go/*` | Signed-in `opencode` (`~/.local/share/opencode/opencode.db` / `auth.json`) or `OPENCODE_API_KEY` | Native HTTPS to `https://opencode.ai/inference/go/openai/v1` with `x-opencode-session`, OAuth refresh, and `billing_source: "go"` (`opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`, `opencode-go/glm-5.4`) |
-| **Sail Research (flex)** | `deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `sail/<model>` | `SAIL_API_KEY` | Native background `POST /v1/responses` with `service_tier: "flex"`, polled to completion with backoff; stable-prefix input plus a per-chat `prompt_cache_key`; exact cost from `/v1/models` flex prices (cached 1h) metered as `cost_basis: "sail_flex"`; retries on 408/409/429/5xx and failed generations with an `Idempotency-Key`, with no fallback to another provider. With no `SAIL_API_KEY` nib sends no `Authorization` header, so a credential-injecting proxy or egress policy can supply it. Tunables: `sail_service_tier`, `sail_max_attempts`, `sail_poll_initial_ms`, `sail_poll_max_ms`, `sail_queue_timeout_s`, `sail_in_progress_timeout_s` (default 600s: an `in_progress` job silent that long is treated as a stuck generation and resubmitted, instead of blocking until `sail_queue_timeout_s`=4200s). An explicit `NIB_API_BASE` still wins for the bare model id. |
+| **Sail Research (flex)** | `deepseek-ai/DeepSeek-V4.1-Flash-1214`, or `sail/<model>` | `SAIL_API_KEY` | Native background `POST /v1/responses` with `service_tier: "flex"`, polled to completion with backoff; stable-prefix input plus a per-chat `prompt_cache_key`; exact cost from `/v1/models` flex prices (cached 1h) metered as `cost_basis: "sail_flex"`; retries on 408/409/429/5xx and failed generations with an `Idempotency-Key`, with no fallback to another provider. With no `SAIL_API_KEY` nib sends no `Authorization` header, so a credential-injecting proxy or egress policy can supply it. Tunables: `sail_service_tier`, `sail_max_attempts`, `sail_poll_initial_ms`, `sail_poll_max_ms`, `sail_queue_timeout_s`, `sail_in_progress_timeout_s` (see [Settings](#settings)). An explicit `NIB_API_BASE` still wins for the bare model id. |
 | **Advisor tool** | `advisor` in config or `NIB_ADVISOR_BRIDGE` + `NIB_ADVISOR_MODEL` | Seat bridge (OpenAI-compatible, one sleeping box per seat) | Adds an `advisor(question, context, decision_type, proposal)` tool. The driver writes its own `proposal` first. With `NIB_ADVISOR_LEARN` (path to `advisor_learn.py`), each call goes through `advisor_learn.py ask`, which logs the pair and applies adaptive sampling: once a decision type has 90% agreement over 30 calls, only 10% are audited. The call is metered at the API-equivalent price under `by_model["advisor:<model>"]` and capped by `NIB_ADVISOR_BUDGET_USD` per chat. `NIB_ADVISOR_SEAT` and `NIB_ORG` label it. Model editions: `editions.advisors` in config (`[{model, seat, subscription}]`, written by nib-orchestration `model_editions.nib_config`) lists the advisor models this agent may pick; any other `NIB_ADVISOR_MODEL` is refused, and the edition's seat labels the usage so it counts against that subscription. The driver stays `editions.driver` (DeepSeek V4.1 Flash 1214 on Sail flex). |
-| **OpenRouter** | `OPENROUTER_API_KEY` | Env or `.nib/config.json` | OpenAI-compatible routing (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `google/gemini-4-carbon`) |
-| **Anthropic API** | `ANTHROPIC_API_KEY` | Env or `.nib/config.json` | Native `/v1/messages` SSE streaming + prompt caching (`claude-opus-5-5`, `claude-sonnet-5-5`) |
-| **OpenAI API** | `OPENAI_API_KEY` | Env or `.nib/config.json` | Chat Completions SSE streaming + `reasoning_effort` (`gpt-6.2-astra`, `gpt-6.2-sol`) |
-| **Google Gemini API** | `GEMINI_API_KEY` | Env or `.nib/config.json` | Gemini OpenAI-compatible endpoint (`gemini-4-carbon`, `gemini-4-neon`) |
-| **DeepSeek API** | `DEEPSEEK_API_KEY` | Env or `.nib/config.json` | `deepseek-reasoner`, `deepseek-chat` |
-| **Z.ai / GLM** | `ZAI_API_KEY` | Env or `.nib/config.json` | `glm-5.4` (`https://api.z.ai/api/coding/paas/v4`) |
+| **OpenRouter** | `OPENROUTER_API_KEY` | Env | OpenAI-compatible routing (`anthropic/claude-opus-5-5`, `openai/gpt-6.2-astra`, `google/gemini-4-carbon`) |
+| **Anthropic API** | `ANTHROPIC_API_KEY` | Env | Native `/v1/messages` SSE streaming + prompt caching (`claude-opus-5-5`, `claude-sonnet-5-5`) |
+| **OpenAI API** | `OPENAI_API_KEY` | Env | Chat Completions SSE streaming + `reasoning_effort` (`gpt-6.2-astra`, `gpt-6.2-sol`) |
+| **Google Gemini API** | `GEMINI_API_KEY` | Env | Gemini OpenAI-compatible endpoint (`gemini-4-carbon`, `gemini-4-neon`) |
+| **DeepSeek API** | `DEEPSEEK_API_KEY` | Env | `deepseek-reasoner`, `deepseek-chat` |
+| **Z.ai / GLM** | `ZAI_API_KEY` | Env | `glm-5.4` (`https://api.z.ai/api/coding/paas/v4`) |
 | **Local Ollama / vLLM** | `NIB_API_BASE=http://localhost:11434/v1` | None | OpenAI-compatible local weights (`qwen3:8b`, `llama.cpp`, `vLLM`) |
 
 ## Editor and ACP
@@ -344,7 +344,7 @@ How to book: [email us](mailto:0xcindersec@gmail.com?subject=nib%20enterprise%20
 
 - Run untrusted repositories or unreviewed prompts inside a container or VM, or wrap commands with the `shell` setting (for example `["docker", "exec", "-i", "sandbox", ...]`).
 - Keep model credentials in environment variables or your signed-in provider CLI, never in prompts, `AGENTS.md` or `.nib/config.json` committed to git. `.nib/.gitignore` ignores `agents/`, `agents.jsonl` and `config.json` by default.
-- Set `max_turns`, `max_cost_usd` and `max_minutes` for unattended runs, and treat `.nib/agents/*/transcript.jsonl` and `out/` as sensitive as anything you pasted into the session.
+- Set `max_turns`, `max_cost_usd` and `max_minutes` in `.nib/config.json` for unattended runs (each counts per run; a message or a wake starts a new run), and treat `.nib/agents/*/transcript.jsonl` and `out/` as sensitive as anything you pasted into the session.
 - For least-privilege per-agent credentials, see the age-based per-lane key quickstart in [docs/SECRETS.md](docs/SECRETS.md).
 
 Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
@@ -360,13 +360,13 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
 | `api_format` | `$NIB_API_FORMAT` or auto | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |
 | `no_tools` | `false` (`--no-tools`) | Omit `bash` tool schema for single-turn plain-text replies |
-| `reasoning_effort` | `$NIB_REASONING_EFFORT` | Reasoning effort (`low`, `medium`, `high`) sent on OpenAI payloads and `claude`/`agy`/`codex` CLIs |
+| `reasoning_effort` | `$NIB_REASONING_EFFORT` | Reasoning effort (`low`, `medium`, `high`) sent on OpenAI payloads |
 | `model_cmd` | `$NIB_MODEL_CMD` (`null`) | Command argv (or string) receiving OpenAI request JSON on `stdin` and writing response JSON on `stdout` |
 | `prompt_cache` | `true` | Attach Anthropic `cache_control` breakpoints to system prompt, tool schema, and latest user turn |
 | `context_window` | auto, inferred from the model name (200k unknown/local, 1M Claude 5 / DeepSeek V4 / GLM-5, 1.05M GPT-5/6 & Codex, 1,048,576 Gemini); an explicit value in config or `key=value` wins | Context limit in tokens. The meter shows tokens used against it; at the cap `nib` auto-hands off (compacts to half the window and writes `handoff.md`), and a call that still overflows it stops the agent with `context_overflow` (`0` disables auto-handoff) |
 | `context_warn_pct` | `67` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
 | `max_output_tokens` | `16384` | Max output tokens per completion |
-| `max_turns` | `200` | Stop after N turns (`0` off) |
+| `max_turns` | `200` | Stop after N turns (`0` off). At a value you set, here or in the next two lines, the agent ends until a message starts it; at the built-in 200 it pauses for `auto_rearm_delay_s` and goes on |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
 | `max_minutes` | `0.0` | Wall-clock limit (`0` off) |
 | `timeout_s`, `max_timeout_s` | `120`, `3600` | Default and max `bash` timeout |
@@ -375,20 +375,17 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `price_in_per_m`, `price_out_per_m` | `0.0` | Dollars per million tokens for the meter |
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
 | `skills` | `""` (`"off"` disables) | Extra skill folders, in addition to the ones listed under [Agents Standard](#agents-standard) |
-| `require_wake_decision` | `true` (`NIB_REQUIRE_WAKE_DECISION=0` disables) | Block stopping until the final reply decides to keep working or arms a one-shot wake (`next wake: ...` line, `nib wake`, or `--clear`) |
-| `auto_rearm` | `true` (`NIB_AUTO_REARM=0` disables) | After an abnormal stop (`max_turns`, `max_cost_usd`, `max_minutes`, `model_error`, `context_overflow`) with no wake armed, arm one automatically so the agent does not go silent |
-| `auto_rearm_delay_s`, `auto_rearm_overflow_s` | `120`, `1800` | Delay before the auto-rearmed wake (seconds); the second value is used after `context_overflow` |
+| `require_wake_decision` | `false` (`NIB_REQUIRE_WAKE_DECISION=1` enables) | For agents that run unattended. A final reply without a valid `next wake: ...` line gets one reminder; if the line is still missing, nib wakes the agent after 45 minutes and says so on the screen. It does not repeat this after such a wake that led to no work |
+| `auto_rearm` | `true` (`NIB_AUTO_REARM=0` disables) | After an abnormal stop (`model_error`, `context_overflow`, the built-in 200 turns) with no wake armed, arm one automatically so the agent does not go silent |
+| `auto_rearm_delay_s`, `auto_rearm_overflow_s` | `120`, `1800` | Delay before the auto-rearmed wake (seconds); the second value is used after `context_overflow`. After repeated model errors the first one doubles each time, up to 30 minutes |
 | `mcp` | on (`"off"` disables) | Set `"off"` to skip MCP server discovery entirely (also skipped with `--no-tools`) |
 | `stream` | off (`true` in the interactive session) | Stream the reply as it arrives instead of waiting for the full response |
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |
-| `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | After turn `N`, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
+| `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | From turn `N` on, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
-| `codex_direct` | on (`"off"`/`false` disables) | For `codex/*`, call the Codex Responses API directly with the signed-in Codex credentials instead of the `codex` CLI; falls back to the CLI on auth/transport errors (`codex_direct_fallback`); also `NIB_CODEX_DIRECT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_responses_url` | `https://chatgpt.com/backend-api/codex/responses` | Endpoint for direct `codex/*` calls (default, or `NIB_CODEX_RESPONSES_URL` when set) (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_auth_json_path` | `$CODEX_AUTH_JSON_PATH`, `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` | Where the Codex CLI stores its sign-in, read for direct `codex/*` calls (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `agy_persistent` | on (`"off"`/`false` disables) | Keep one persistent `agy` process per agent across turns instead of starting a new process each turn; also `NIB_AGY_PERSISTENT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
+| `sail_in_progress_timeout_s` | grows with `max_output_tokens` | Seconds a Sail reply may be `in_progress` before it counts as stuck and is sent again, once. Default: `max_output_tokens` / 27, at least `600` |
+| `agent_code` | `false` | On Sail, put a fixed code of the agent's own (`agent_code` in its folder) into the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server. For comparisons; not faster on average. Also `NIB_AGENT_CODE=1` |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
-| `sub_cli_cmd` | `null` | Override the argv used to run subscription CLI backends (`claude/*`, `agy/*`, `codex/*`) — for wrappers and tests (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 
 If `.nib/prompt.md` exists, it replaces the built-in system prompt.
@@ -407,7 +404,7 @@ flock .nib/agents/<name>/transcript.lock <command>
 `nib` takes the lock only to append a finished reply and never holds it while the model is working. If you edit during a model call, your edit lands first and the reply in flight is appended after it. Write atomically (a temp file, then a rename) so a half-written file is never read. To interrupt an agent now, ping it.
 
 **What happens when an agent has nothing to do?**
-It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A status of `running` with a dead pid means the agent died; treat it as `errored`.
+It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A status of `running` with a dead pid means the agent died; `nib __reap` marks it `crashed`.
 
 **How does `nib goal` work?**
 `Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages and never polls for completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`. There is no completion check by the harness: when the agent itself finishes an active goal it puts `<!-- GOAL_COMPLETE -->` on its own line in that final reply (or `<!-- GOAL_CANCELLED -->` to clear the goal; cancel wins if both appear) and nib records the status change as a `goal_marker` event. A goal file with the line `<!-- nib:ongoing -->` (an ongoing north star) is never closed by a marker.

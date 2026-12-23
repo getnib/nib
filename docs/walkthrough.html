@@ -221,7 +221,7 @@
         </p>
         <div class="callout">
           <strong>Local verification ($0 mock server, not a live LLM run):</strong>
-          <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> triggers
+          <code>NIB_BIN=./target/release/nib python3 examples/recorded-trace/reproduce.py</code> (in the <code>v0.2.8</code> tree) triggers
           <code>transcript_edited</code> (<code>7 -&gt; 3</code> messages) on Turn 3, cutting Turn 4 HTTP request bytes by
           <strong>90.0%</strong> (<code>25,509 -&gt; 2,556 B</code> on <code>v0.2.8</code>) before all 5 SemVer unit tests
           pass. Inspect the recorded <code>v0.2.1</code> capture (<code>-91.0%</code>, <code>25,230 -&gt; 2,277 B</code>)
@@ -298,6 +298,7 @@ Some(c @ ("run" | "ls" | "msg" | "tail" | "stop")) =&gt; {
       <section>
         <h2>Reproduce locally ($0, zero API keys)</h2>
         <pre class="mono">git clone https://github.com/getnib/nib &amp;&amp; cd nib
+git checkout v0.2.8
 cargo build --release --locked &amp;&amp; cargo test --locked
 ./bench/footprint.sh
 ./bench/compare.sh

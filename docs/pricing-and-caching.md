@@ -6,7 +6,7 @@
 
 > **Note (v0.3.6):** the `claude/*`, `agy/*` and `codex/*` subscription backends were removed from the harness. The rows below remain as pricing bookkeeping for historical transcripts metered under those ids. `glm/*` still routes through the Z.ai API key.
 
-Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge on an active subscription (bounded by weekly/5h caps), while `nib` records exact equivalent API spend (`api_cost_usd`) alongside `cost_usd` in `meta.json` using public list rates (or your `.nib/config.json` overrides):
+`nib` records API spend (`api_cost_usd`) alongside `cost_usd` in `meta.json` using public list rates (or your `.nib/config.json` overrides):
 
 | Model family | Subscription / Backend | Input | Cached Read | Cache Write (5m / 1h) | Output | >272K Input Tier |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -43,7 +43,7 @@ For Sail Research (`sail_flex`), prices are read live from `GET /v1/models` ever
 ## Compaction & Self-Wake Cache Tradeoff
 
 - **Never mutate static prefix turns unnecessarily:** Editing turn `k` in `transcript.jsonl` invalidates only suffix `>= k`, leaving earlier cached blocks intact.
-- **The prompt cache lasts 1 hour.** Memory read again within an hour is free, however long it is: a one-shot self-wake or peer ping that lands within the hour reuses the warm prefix cache.
+- **The prompt cache lasts 1 hour.** Memory read again within an hour costs at most 10% of the input price: a one-shot self-wake or peer ping that lands within the hour reuses the warm prefix cache.
 - **Every cut makes the rest be read as new once.** A wake after more than an hour re-reads the remaining memory as new input tokens once. You decide when to shorten your memory: do not cut in the middle of work; cut once, down to notes and what is still needed, when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The per-turn cost line prints `memory N tokens; wake within 1h ~ free; after 1h ~ $X (N x input price)`.
 
 ## Reading the Meter

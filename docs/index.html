@@ -452,10 +452,10 @@ jq -c . .nib/agents.jsonl
         <tbody>
           <tr><td>1</td><td><strong>nib</strong></td><td>The agent itself. <code>nib -n &lt;name&gt; "task" &amp;</code> starts an agent in the background from bash.</td></tr>
           <tr><td>2</td><td><strong>Ping</strong></td><td><code>nib -n &lt;existing-name&gt; "msg"</code>. A running agent gets the message before its next model step. A stopped agent resumes its transcript with the message as the new user turn.</td></tr>
-          <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time, meter path, <code>goal</code>, and <code>goal_status</code>. Status is <code>running</code>, <code>stopped</code> or <code>errored</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
+          <tr><td>3</td><td><strong>Registry</strong></td><td><code>.nib/agents.jsonl</code>, one JSON line per agent: name, pid, parent, task, status, start time, meter path, <code>goal</code>, and <code>goal_status</code>. Status is <code>running</code>, <code>stopped</code>, <code>errored</code> or <code>crashed</code> with a reason. <code>cat</code> and <code>jq</code> are the listing tool.</td></tr>
           <tr><td>4</td><td><strong>Meter &amp; status</strong></td><td><code>.nib/agents/&lt;name&gt;/meta.json</code>, rewritten after every step: age since start (<code>age_s</code>), turn, status, tokens, <code>cache_hit_pct</code>, <code>ctx_pct</code> vs limit, cost, transcript <code>edit_count</code> / <code>edit_history</code>, <code>goal</code>, and <code>goal_status</code>.</td></tr>
           <tr><td>5</td><td><strong>Editable transcript</strong></td><td><code>.nib/agents/&lt;name&gt;/transcript.jsonl</code>, one OpenAI chat-completions message per line. <code>nib</code> reads it again before every model step and logs edits to <code>events.jsonl</code> and <code>meta.json</code>.</td></tr>
-          <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first, and reload every step. Includes nib's built-in intro (<a href="https://github.com/getnib/nib/blob/main/docs/default-agents.md"><code>docs/default-agents.md</code></a>). Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
+          <tr><td>6</td><td><strong>AGENTS.md</strong></td><td>Rules load into the system message from a hierarchy, most general first. An edit reaches the agent at its next step, as a message. Includes nib's built-in intro (<a href="https://github.com/getnib/nib/blob/main/docs/default-agents.md"><code>docs/default-agents.md</code></a>). Follows <a href="https://agentsstandard.com">agentsstandard.com</a>.</td></tr>
           <tr><td>7</td><td><strong>Skills</strong></td><td>Every <code>SKILL.md</code> adds its name and description to the system message. The agent reads the body when a task needs it. <a href="https://agentskills.io">agentskills.io</a> format.</td></tr>
           <tr><td>8</td><td><strong>MCP</strong></td><td><code>nib</code> connects to the servers in your MCP settings and offers their tools next to <code>bash</code>. <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>.</td></tr>
           <tr><td>9</td><td><strong>Bash tool and model config</strong></td><td><code>bash(command, timeout_s?, background?)</code> is the main built-in tool, with <code>view_image(path)</code> to look at an image file. <code>-m</code> and the provider settings choose the model.</td></tr>
@@ -495,12 +495,12 @@ jq -c . .nib/agents.jsonl
           <tr><td><strong>Spawn</strong></td><td><code>nib -n &lt;name&gt; "task" &amp;</code> from bash. The registry records the new agent and who started it.</td><td>nib, registry</td></tr>
           <tr><td><strong>Inbox</strong></td><td>A plain folder that every agent can read and write. Nothing in it is injected automatically. To reach an agent now, ping it.</td><td><code>inbox/</code>, ping</td></tr>
           <tr><td><strong>Idle is stopped</strong></td><td>An agent exits when its turn is done and costs nothing while it waits. A ping wakes it.</td><td>ping</td></tr>
-          <tr><td><strong>Stop</strong></td><td>Kill the pid from the registry.</td><td>registry</td></tr>
+          <tr><td><strong>Stop</strong></td><td><code>kill -INT</code> the pid from the registry; a model call in flight may end first.</td><td>registry</td></tr>
           <tr><td><strong>Compaction</strong></td><td>The agent takes the lock and edits its own transcript to summarise or drop old turns. The next step reads the edited file.</td><td>editable transcript, meter</td></tr>
           <tr><td><strong>Fork and rewind</strong></td><td>Copy files: <code>cp transcript.jsonl</code> to a dated copy, or <code>cp -r</code> the agent folder. Run git yourself if you want history.</td><td><code>agents/&lt;name&gt;/</code></td></tr>
           <tr><td><strong>Roles</strong></td><td>One agent's rules live in its own <code>AGENTS.md</code>. Rules for the whole team go in the project <code>AGENTS.md</code>.</td><td>AGENTS.md</td></tr>
           <tr><td><strong>Swarms</strong></td><td>An agent starts other agents with bash, reads their meters and pings them.</td><td>nib, ping, registry, meter</td></tr>
-          <tr><td><strong>No repeatable crons (one-shot wake only)</strong></td><td>Repeatable crons cause runaway loops and stale ticks, so <code>nib</code> disables them. An agent wakes only via a one-shot Self-Wake (Primitive #12) or an external ping (<code>nib -n &lt;name&gt; "msg"</code>), and any incoming ping auto-cancels a pending wake.</td><td>self-wake, ping</td></tr>
+          <tr><td><strong>No repeatable crons (one-shot wake only)</strong></td><td>Repeatable crons cause runaway loops and stale ticks, so <code>nib</code> disables them. An agent wakes only via a one-shot Self-Wake (Primitive #12), an external ping (<code>nib -n &lt;name&gt; "msg"</code>), or a restart by <code>nib</code> after an abnormal stop or a crash, and any incoming ping auto-cancels a pending wake.</td><td>self-wake, ping</td></tr>
           <tr><td><strong>Budgets &amp; Prompt Caching</strong></td><td>Read <code>meta.json</code> (<code>api_cost_usd</code>, <code>cache_hit_pct</code>) across all models — <code>claude/*</code> (<code>$2&ndash;$8</code> in / <code>$0.20</code> cached, <code>1 hour</code> prompt cache), <code>codex/*</code> (<code>$8&ndash;$10</code> in / <code>$0.40&ndash;$1</code> cached, <code>1 hour</code> prompt cache), <code>agy/*</code> (<code>$2&ndash;$3</code> in / <code>$0.10&ndash;$0.15</code> cached, <code>1 hour</code> prompt cache), <code>glm/*</code> (<code>$0.50</code>/<code>$0.05</code>, <code>1 hour</code> prompt cache), <code>deepseek</code> (<code>$0.28</code>/<code>$0.028</code>, <code>1 hour</code> prompt cache), <code>sail</code> DeepSeek V4.1 Flash 1214 flex (<code>$0.05</code>/<code>$0.00</code>/<code>$0.15</code>, live from <code>/v1/models</code>). See <a href="https://github.com/getnib/nib/blob/main/docs/pricing-and-caching.md">Pricing &amp; Prompt Caching</a> and <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">The Usage Meter</a>.</td><td>meter</td></tr>
           <tr><td><strong>Plugins</strong></td><td>A folder of skills, an <code>AGENTS.md</code> and an <code>mcp.json</code>.</td><td>skills, AGENTS.md, MCP</td></tr>
         </tbody>
@@ -551,7 +551,7 @@ jq -c . .nib/agents.jsonl
         <tbody>
           <tr><td><strong>Session status &amp; age</strong></td><td>Ephemeral UI widgets or hidden memory</td><td>Atomic <code>meta.json</code> per step (<code>age_s</code>, <code>turn</code>, <code>status</code>, <code>pid</code>, per-model breakdown)</td></tr>
           <tr><td><strong>Context &amp; cache</strong></td><td>Summary at exit only</td><td>Per-step <code>ctx</code>, <code>ctx_pct</code>, <code>tok_cached</code>, <code>cache_hit_pct</code> in <code>meta.json</code> and status bar</td></tr>
-          <tr><td><strong>Cost meter &amp; cache savings</strong></td><td>Opaque totals or cache savings assumed</td><td>Per-step <code>tok_in</code>/<code>tok_cached</code>/<code>tok_out</code>/<code>cost_usd</code> recomputed from live <code>/v1/models</code> prices; <a href="https://github.com/getnib/nib/blob/main/examples/usage-meter/verify.py"><code>verify.py</code></a> rechecks any <code>meta.json</code> (diff <code>$0.0</code>); <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">receipts</a></td></tr>
+          <tr><td><strong>Cost meter &amp; cache savings</strong></td><td>Opaque totals or cache savings assumed</td><td>Per-step <code>tok_in</code>/<code>tok_cached</code>/<code>tok_out</code>/<code>cost_usd</code> recomputed from live <code>/v1/models</code> prices; <a href="https://github.com/getnib/nib/blob/main/examples/usage-meter/verify.py"><code>verify.py</code></a> rechecks the DeepSeek rows of a <code>meta.json</code> (diff <code>$0.0</code>); <a href="https://github.com/getnib/nib/blob/main/docs/usage-meter.md">receipts</a></td></tr>
           <tr><td><strong>Editing history</strong></td><td>Silent auto-compaction</td><td><code>events.jsonl</code> + <code>meta.json</code> <code>edit_count</code> / <code>edit_history</code> (counts, bytes, hashes) under <code>transcript.lock</code></td></tr>
         </tbody>
       </table>
@@ -560,7 +560,7 @@ jq -c . .nib/agents.jsonl
     <h2 id="agents-standard">Agents Standard</h2>
     <p class="sublead">
       <code>nib</code> reads the files other agents already use, following the <a href="https://agentsstandard.com">Agents Standard</a>.
-      The root is <code>$AGENTS_ROOT</code>, or the directory where you launched <code>nib</code>. Project files are read only under that root; the user-level paths below (<code>~/.agents/</code>, <code>~/.nib/</code>, <code>~/.config/nib/</code>) are the exceptions.
+      The root is <code>$NIB_ROOT</code>, else <code>$AGENTS_ROOT</code>, else the nearest folder with a <code>.nib</code>, from the directory where you launched <code>nib</code> upwards, else that directory. <code>bash</code> commands run in the root. Project files are read only under that root; the user-level paths below (<code>~/.agents/</code>, <code>~/.nib/</code>, <code>~/.config/nib/</code>) are the exceptions.
     </p>
     <div class="glass-card" style="padding:18px 44px; margin:16px 0 26px;">
       <p style="margin:0 0 10px; font-size:15px; color:var(--nib-text-pri);">Rules load into the system message in this order, most general first. All of them are plain markdown.</p>
@@ -573,7 +573,7 @@ jq -c . .nib/agents.jsonl
         <li><code>.nib/AGENTS.md</code>, the short built-in intro to <code>nib</code> (<a href="https://github.com/getnib/nib/blob/main/docs/default-agents.md"><code>docs/default-agents.md</code></a>)</li>
         <li><code>.nib/agents/&lt;name&gt;/AGENTS.md</code>, this agent's rules</li>
       </ol>
-      <p style="margin:12px 0 0; font-size:14px; color:var(--nib-text-sec);">The hierarchy reloads every step, so an edit takes effect at the next one. <code>CLAUDE.md</code> stands in where there is no <code>AGENTS.md</code>.</p>
+      <p style="margin:12px 0 0; font-size:14px; color:var(--nib-text-sec);">The hierarchy is read again every step: an edit arrives as a message at the next one, and enters the system message at the next compaction. <code>CLAUDE.md</code> stands in where there is no <code>AGENTS.md</code>.</p>
     </div>
     <div class="grid">
       <div class="card glass-card">
@@ -614,12 +614,12 @@ jq -c . .nib/agents.jsonl
           <tr><th>Mode</th><th>Models</th><th>Auth</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Direct API keys</strong></td><td class="mono">ANTHROPIC / OPENAI / GEMINI / OPENROUTER / DEEPSEEK / ZAI</td><td>Exported keys or <code>.nib/config.json</code>. Model-aware routing across native Anthropic and OpenAI endpoints.</td></tr>
+          <tr><td><strong>Direct API keys</strong></td><td class="mono">ANTHROPIC / OPENAI / GEMINI / OPENROUTER / DEEPSEEK / ZAI</td><td>Exported keys. Model-aware routing across native Anthropic and OpenAI endpoints.</td></tr>
           <tr><td><strong>Local models</strong></td><td class="mono">NIB_API_BASE=http://localhost:11434/v1</td><td>None. Any OpenAI-compatible local server, such as Ollama, llama.cpp or vLLM.</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="sublead">The full provider table and the settings are in the <a href="https://github.com/getnib/nib#subscriptions-and-providers">README</a>.</p>
+    <p class="sublead">The full provider table and the settings are in the <a href="https://github.com/getnib/nib#providers">README</a>.</p>
 
     <h2 id="frameworks">Editor and ACP</h2>
     <p class="sublead"><code>nib --acp</code> speaks the Agent Client Protocol (JSON-RPC 2.0 over stdio), so an editor or orchestrator can run <code>nib</code>.</p>
@@ -706,7 +706,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>How does transcript editing work, and what about races?</strong></p>
       <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">The transcript is a text file with one message per line, and <code>nib</code> reads it again before every model step. One editor holds the lock at a time (<code>flock .nib/agents/&lt;name&gt;/transcript.lock &lt;command&gt;</code>). <code>nib</code> takes the lock only to append a finished reply, never while the model is working, and writes atomically with a temp file and a rename. To interrupt an agent now, ping it.</p>
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>What happens when an agent has nothing to do?</strong></p>
-      <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A <code>running</code> line with a dead pid means the agent died; treat it as <code>errored</code>.</p>
+      <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A <code>running</code> line with a dead pid means the agent died; <code>nib __reap</code> marks it <code>crashed</code>.</p>
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Why so few primitives?</strong></p>
       <p style="margin:0 0 18px; font-size:15px; color:var(--nib-text-sec);">Because <code>bash</code> and files cover everything else, and whatever the harness hardcodes it also fixes. A primitive earns its place only where bash cannot do it cheaply.</p>
       <p style="margin:0 0 6px; font-size:16px; color:var(--nib-text-pri);"><strong>Can I use my subscriptions?</strong></p>
@@ -771,7 +771,7 @@ subprocess.run(["bb","plugin","config","provider-acp","set","customAgents",json.
         "",
         "- **nib**: `nib -n <name> \"task\" &` starts an agent in the background from bash.",
         "- **Ping**: `nib -n <existing-name> \"msg\"`. A stopped agent wakes and continues from its transcript.",
-        "- **Registry**: `.nib/agents.jsonl` (incl. `goal`, `goal_status`). Status is `running`, `stopped` or `errored`.",
+        "- **Registry**: `.nib/agents.jsonl` (incl. `goal`, `goal_status`). Status is `running`, `stopped`, `errored` or `crashed`.",
         "- **Editable transcript**: `.nib/agents/<name>/transcript.jsonl`, one message per line.",
         "- **Goal**: `.nib/agents/<name>/goal.md`, `nib goal`, and ACP (`session/get_goal`, `session/set_goal`); never sends reminders. `<!-- GOAL_COMPLETE -->` on its own line marks an active goal done.",
         "- **Self-Wake**: one-shot only (no repeatable crons). `.nib/agents/<name>/wake.json`, `nib wake` (or `next wake:` footer), and ACP (`nib/wake_get`, `nib/wake_set`); external messages auto-cancel.",
