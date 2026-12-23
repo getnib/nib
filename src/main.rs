@@ -13923,55 +13923,100 @@ fn local_meta_box_guard(name: &str, dir: &Path) {
     }
 }
 
-/// Run a message for a stopped or dead agent through the launcher it last ran under
-/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path and the caller's
-/// options (`-p`, `--fresh`, `-m`, key=value) passed on. The agent gets its own process group, so
-/// it finishes its turn even when the sender is killed (`timeout 30 nib -n X ...`). Waits for it,
-/// prints its reply and returns its exit code; None when the launcher could not be started.
-fn run_through_launcher(
-    launcher: &Path,
-    root: &Path,
-    state_dir: &Path,
+/// Run the turn of a named agent in a process of its own, so that the end of the sender (`timeout`,
+/// Ctrl-C, a tool's time limit, a closed terminal) does not end it. The program is the launcher the
+/// agent last ran under (e.g. nib-wake-opus / /tmp/nib) with that launcher's root and state folder,
+/// or nib itself with everything as it is here. The message goes in a file passed as @path, the
+/// caller's options (`-p`, `--fresh`, `-m`, key=value) are passed on. Shows what the turn prints,
+/// waits for it and returns its exit code; None when the program could not be started.
+fn run_turn_apart(
+    program: &Path,
+    recorded: Option<(&Path, &Path)>,
     dir: &Path,
     name: &str,
     options: &[String],
     task_text: &str,
+    started_by_agent: bool,
 ) -> Option<i32> {
     let out_dir = dir.join("out");
     let _ = fs::create_dir_all(&out_dir);
     let id = format!("restart-{}-{}", now_ms(), process::id());
-    let msg_file = out_dir.join(format!("{id}.txt"));
+    let file = |ext: &str| out_dir.join(format!("{id}.{ext}"));
+    let (msg_file, reply_file, log_file) = (file("txt"), file("out"), file("log"));
     write_atomic(&msg_file, task_text);
-    let reply_file = out_dir.join(format!("{id}.out"));
-    let mut cmd = Command::new(launcher);
+    let mut cmd = Command::new(program);
     cmd.args(options)
         .arg("-n")
         .arg(name)
         .arg(format!("@{}", msg_file.display()))
-        .current_dir(root)
-        .env("NIB_ROOT", root)
-        .env("NIB_STATE_DIR", state_dir)
-        .env("NIB_WAKE_BIN", launcher)
         .env("NIB_RESTARTED", name)
-        .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    cmd.stdout(fs::File::create(&reply_file).map_or_else(|_| Stdio::null(), Stdio::from));
-    let log = fs::OpenOptions::new().create(true).append(true).open(out_dir.join("nib.log"));
-    cmd.stderr(log.map_or_else(|_| Stdio::null(), Stdio::from));
+    if let Some((root, state_dir)) = recorded {
+        cmd.current_dir(root)
+            .env("NIB_ROOT", root)
+            .env("NIB_STATE_DIR", state_dir)
+            .env("NIB_WAKE_BIN", program)
+            .env_remove("NIB_AGENT");
+    }
+    // Files, not the sender's own output: that closes when the sender ends.
+    let output = |p: &Path| fs::File::create(p).map_or_else(|_| Stdio::null(), Stdio::from);
+    cmd.stdout(output(&reply_file)).stderr(output(&log_file));
+    let mut shown = [fs::File::open(&reply_file).ok(), fs::File::open(&log_file).ok()];
     #[cfg(unix)]
     let child = cmd.group().spawn();
     #[cfg(windows)]
     let child = cmd
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
         .spawn();
-    let mut child = child.ok()?;
-    eprintln!("nib: {name} runs via {}", launcher.display());
-    let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(1);
-    if let Ok(reply) = fs::read(&reply_file) {
-        let _ = io::stdout().lock().write_all(&reply);
-        let _ = fs::remove_file(&reply_file);
+    let Ok(mut child) = child else {
+        for f in [&msg_file, &reply_file, &log_file] {
+            let _ = fs::remove_file(f);
+        }
+        return None;
+    };
+    let via = recorded.map_or_else(String::new, |_| format!(" via {}", program.display()));
+    let _ = writeln!(
+        io::stderr(),
+        "nib: {name} runs{via}; its turn goes on if this command ends (output: {})",
+        log_file.display()
+    );
+    #[cfg(unix)]
+    detach_output_from_tool(dir, started_by_agent);
+    #[cfg(not(unix))]
+    let _ = started_by_agent;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait().ok().and_then(|st| st.code()).unwrap_or(1));
+    });
+    let mut show = || {
+        if let Some(f) = shown[0].as_mut() {
+            let _ = io::copy(f, &mut io::stdout().lock());
+            let _ = io::stdout().flush();
+        }
+        if let Some(f) = shown[1].as_mut() {
+            let _ = io::copy(f, &mut io::stderr().lock());
+        }
+    };
+    let code = loop {
+        let ended = rx.recv_timeout(Duration::from_millis(200));
+        show();
+        match ended {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            ended => break ended.unwrap_or(1),
+        }
+    };
+    for f in [&msg_file, &reply_file, &log_file] {
+        let _ = fs::remove_file(f);
     }
     Some(code)
+}
+
+/// The nib program itself; None in unit tests, where the running program is the test.
+fn own_program() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    env::current_exe().ok()
 }
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
@@ -14010,70 +14055,43 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // Missed-wake reaper on start: mark dead-pid `running` entries `crashed` and deliver
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
-    // A message for a dead process restarts it. If it ran under its own launcher wrapper
-    // (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent), spawn through that wrapper
-    // rather than starting it here as a plain nib. NIB_RESTARTED names the agent this process was
-    // started for, so there is one such hop at most, whatever the launcher does with its env. It
-    // is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+    // The turn of a stopped agent gets a process of its own, see run_turn_apart: through the launcher
+    // wrapper it last ran under (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent) unless this
+    // is that launcher, else as this nib. `-p` belongs to its caller, a self-wake has no sender.
+    // NIB_RESTARTED names the agent this process was started for, so there is one such hop at most,
+    // whatever the launcher does with its env. It is taken out of the env again: the agent's own
+    // `nib -n other` must still use launchers.
+    let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
     let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
-    if !restarted {
-        let reg_path = state_dir.join("agents.jsonl");
-        let entry = registry_entry(&reg_path, &name);
-        let cur_wake_bin = env::var_os("NIB_WAKE_BIN")
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_string_lossy().into_owned());
-        let recorded = entry
-            .as_ref()
-            .and_then(|e| e["launcher"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        if !is_running(&reg_path, &name) {
-            if let Some(launcher) = recorded {
-                if cur_wake_bin.as_deref() != Some(launcher.as_str())
-                    && Path::new(&launcher).is_file()
-                {
-                    let rec_root = entry
-                        .as_ref()
-                        .and_then(|e| e["root"].as_str())
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_dir());
-                    let rec_state = entry
-                        .as_ref()
-                        .and_then(|e| e["state_dir"].as_str())
-                        .map(PathBuf::from);
-                    let mut options: Vec<String> = Vec::new();
-                    if parsed.print_mode {
-                        options.push("-p".into());
-                    }
-                    if parsed.fresh {
-                        options.push("--fresh".into());
-                    }
-                    options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
-                    // This process now waits for the turn: started by an agent's tool (`nib -n t msg &`),
-                    // it must not hold the tool's pipes meanwhile, or the tool call would not return.
-                    #[cfg(unix)]
-                    {
-                        let _ = fs::create_dir_all(dir.join("out"));
-                        detach_output_from_tool(&dir, parent.is_some());
-                    }
-                    if let Some(code) = run_through_launcher(
-                        Path::new(&launcher),
-                        rec_root.as_deref().unwrap_or(root),
-                        rec_state.as_deref().unwrap_or(&state_dir),
-                        &dir,
-                        &name,
-                        &options,
-                        &task_text,
-                    ) {
-                        return code;
-                    }
-                }
+    let reg_path = state_dir.join("agents.jsonl");
+    if !restarted && !is_running(&reg_path, &name) {
+        let entry = registry_entry(&reg_path, &name).unwrap_or(Value::Null);
+        let text = |k: &str| entry[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let here = env::var_os("NIB_WAKE_BIN").map(PathBuf::from);
+        let launcher = text("launcher").filter(|l| here.as_ref() != Some(l) && l.is_file());
+        let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
+        let rec_root = text("root").filter(|p| p.is_dir()).unwrap_or_else(|| root.to_path_buf());
+        let rec_state = text("state_dir").unwrap_or_else(|| state_dir.clone());
+        let recorded = launcher.is_some().then_some((rec_root.as_path(), rec_state.as_path()));
+        if let Some(program) = launcher.as_ref().or(own.as_ref()) {
+            let mut options: Vec<String> = Vec::new();
+            if parsed.print_mode {
+                options.push("-p".into());
+            }
+            if parsed.fresh {
+                options.push("--fresh".into());
+            }
+            options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+            if let Some(code) =
+                run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
+            {
+                return code;
             }
         }
     }
-    let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    // This wake is the agent's own: a message its tools send to another agent is not that one's wake.
+    env::remove_var("NIB_WAKE_FIRE");
     // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
     let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
     let running = || is_running(&state_dir.join("agents.jsonl"), &name);

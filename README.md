@@ -141,7 +141,7 @@ Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations
 | # | Primitive | What it does |
 | --- | --- | --- |
 | 1 | **nib** | The agent itself. `nib -n <name> "task" &` starts an agent in the background from bash. |
-| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn. |
+| 2 | **Ping** | `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step, and the command returns at once. A stopped agent resumes its transcript with the message as the new user turn, and finishes it even if the sending command is ended. |
 | 3 | **Registry** | `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` or `errored` with a reason. `cat` and `jq` are the listing tool. |
 | 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten after every step: age since start (`age_s`), turn, status, tokens, `tok_cached`, `cache_hit_pct`, `ctx` / `ctx_pct` vs limit, `cost_usd`, transcript `edit_count` / `edit_history`, `goal`, `goal_status`, `next_wake_*`, the owning `box`, and Sail flex queue waits (`queue_wait_s` most recent >60s wait, `queued_s` total). Anyone can read it. |
 | 5 | **Editable transcript** | `.nib/agents/<name>/transcript.jsonl`, one OpenAI chat-completions message per line. `nib` reads it again before every model step and logs every external or compaction edit to `events.jsonl` (`transcript_edited` with message/byte counts and hashes) and `meta.json`. One editor at a time, under a lock. |

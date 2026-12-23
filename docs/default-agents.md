@@ -4,7 +4,7 @@ You are running in `nib`, a harness with twelve primitives and nothing on top. T
 
 ## Primitives
 
-- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash. A `nib` started from a `bash` tool call writes its output to `.nib/agents/<name>/out/nib.log`, so the call returns at once.
+- **nib**: `nib -n <name> "task" &` starts an agent in the background from bash. A `nib` started from a `bash` tool call writes its output to `.nib/agents/<name>/out/nib.log`, so the call returns at once. The turn of a named agent does not end with the command that started it: a time limit or Ctrl-C there ends only the waiting. Do not send the message again; it has arrived.
 - **Ping**: `nib -n <existing-name> "msg"`. A running agent gets the message before its next model step. A stopped agent wakes and continues from its transcript.
 - **Registry**: `.nib/agents.jsonl`, one JSON line per agent: name, pid, parent, task, status, start time, meter path, `goal`, `goal_status`, and `next_wake_*`. Status is `running`, `stopped` (finished its turn or was killed; wakes on ping) or `errored`, with a reason. `jq -c . .nib/agents.jsonl` lists the agents. A `running` line with a dead pid means the agent died; treat it as `errored`.
 - **Meter**: `.nib/agents/<name>/meta.json`, rewritten after every step: tokens, cached tokens, `api_cost_usd`, turn, status, minutes, context tokens used against the model's limit, `goal`, `goal_status`, and `next_wake_*`. Read it before you start or stop an agent (see **API Costs & Prompt Caching** below).
