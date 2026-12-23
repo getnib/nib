@@ -6575,11 +6575,27 @@ fn read_chars(m: &Value) -> usize {
     }
 }
 
+/// How the lines begin that nib itself puts into a transcript as user messages.
+const OWN_LINES: [&str; 6] = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
+
+/// A user message from somebody else: a person, another agent.
+fn is_from_others(m: &Value) -> bool {
+    let text = match m["content"].as_array() {
+        Some(parts) => parts.iter().find_map(|p| p["text"].as_str()),
+        None => m["content"].as_str(),
+    };
+    let text = text.unwrap_or("").trim_start();
+    m["role"] == "user"
+        && ![SYSTEM_PROMPT_NOTE, EARLIER_HEAD].iter().chain(&OWN_LINES).any(|p| text.starts_with(p))
+}
+
+/// Said when messages came during a step, see `tell_unanswered`.
+const UNANSWERED_LINE: &str = "[nib] The message(s) just above came while you were working. What you were asked before them in this turn is not answered yet: only your final reply reaches anybody, not your steps or notes. Answer all of it in one final reply, the earlier messages too.";
+
 /// The messages of others among `dropped`, newest first until the room is used, given back oldest
 /// first. An agent can search the saved transcript for a path it misses, but not for an order it no
 /// longer knows it was given. The block of an earlier cut is carried on.
 fn earlier_messages(dropped: &[Value]) -> Option<String> {
-    const OWN: [&str; 6] = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut size = 0usize;
@@ -6591,7 +6607,7 @@ fn earlier_messages(dropped: &[Value]) -> Option<String> {
         };
         let parts: Vec<&str> = match text.strip_prefix(EARLIER_HEAD) {
             Some(rest) => rest.split(EARLIER_SEP).collect(),
-            None if OWN.iter().any(|p| text.trim_start().starts_with(p)) => continue,
+            None if OWN_LINES.iter().any(|p| text.trim_start().starts_with(p)) => continue,
             None => vec![&text],
         };
         for t in parts.into_iter().rev().map(str::trim).filter(|t| !t.is_empty()) {
@@ -7087,6 +7103,26 @@ impl Agent {
         }
     }
 
+    /// Messages that came during a step stand after it. A model then answers only them and takes what it
+    /// was asked before the step as done, so one line says that this is still unanswered.
+    fn tell_unanswered(&mut self) {
+        let Some(step) = self.msgs.iter().rposition(|m| m["role"] == "tool") else {
+            return;
+        };
+        let answer = |m: &Value| m["role"] == "assistant" && m["tool_calls"].is_null();
+        let new = &self.msgs[step + 1..];
+        let Some(last) = new.iter().rposition(is_from_others) else {
+            return;
+        };
+        if new.iter().any(answer) || new[last..].iter().any(|m| m["content"] == UNANSWERED_LINE) {
+            return;
+        }
+        let from = self.msgs[..step].iter().rposition(answer).map_or(0, |i| i + 1);
+        if self.msgs[from..step].iter().any(is_from_others) {
+            self.push_msg(json!({"role": "user", "content": UNANSWERED_LINE}));
+        }
+    }
+
     /// Before closing: if a `before_close` condition is armed and not yet fired, add its one-line
     /// reminder and let the model take one more step. Fires once; never loops.
     fn advise_before_close(&mut self) -> bool {
@@ -7202,48 +7238,22 @@ impl Agent {
             );
             return true;
         }
+        // Messages that came while the model wrote its answer: it did not know them, so they go after
+        // it. Before it they would look dealt with. A line of nib's own, such as a reminder, can stand
+        // before the answer.
+        if self.pending.iter().any(|m| m["role"] == "assistant") {
+            let (known, before) = (self.msgs.len() - self.pending.len(), self.disk.clone());
+            if let Ok(n @ 1..) = self.file_arrived_last() {
+                let now = self.disk.clone();
+                self.note_transcript_edit(known, known + n, &before, &now);
+            }
+        }
         let base = self.msgs.len() - self.pending.len();
         let readable = match read_transcript(&tpath, &self.disk) {
             Ok(None) => true,
             Ok(Some((raw, disk))) => {
-                let after_msgs = disk.len();
-                let before_bytes = self.disk.len();
-                let after_bytes = raw.len();
-                let before_sha = sha256_hex(self.disk.as_bytes());
-                let after_sha = sha256_hex(raw.as_bytes());
-                let t = now_ms() as u64;
-                let rec = json!({
-                    "t": t,
-                    "turn": self.turn,
-                    "before_msgs": base,
-                    "after_msgs": after_msgs,
-                    "before_bytes": before_bytes,
-                    "after_bytes": after_bytes,
-                    "before_sha": before_sha,
-                    "after_sha": after_sha
-                });
-                self.edit_count = self.edit_count.saturating_add(1);
-                self.edit_history.push(rec);
-                if self.edit_history.len() > MAX_EDIT_HISTORY {
-                    let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
-                    self.edit_history.drain(..excess);
-                }
-                self.event(
-                    "transcript_edited",
-                    json!({
-                        "before": base,
-                        "after": after_msgs,
-                        "before_msgs": base,
-                        "after_msgs": after_msgs,
-                        "before_bytes": before_bytes,
-                        "after_bytes": after_bytes,
-                        "before_sha": before_sha,
-                        "after_sha": after_sha
-                    }),
-                );
-                if after_bytes < before_bytes {
-                    self.compacted_since_usage = true;
-                }
+                let before = std::mem::take(&mut self.disk);
+                self.note_transcript_edit(base, disk.len(), &before, &raw);
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
                 self.last_good_len = None;
@@ -7287,6 +7297,30 @@ impl Agent {
         readable
     }
 
+    /// Somebody else wrote to the transcript: count it in the meter and log it.
+    fn note_transcript_edit(&mut self, before_msgs: usize, after_msgs: usize, before: &str, after: &str) {
+        let mut rec = json!({
+            "before_msgs": before_msgs, "after_msgs": after_msgs,
+            "before_bytes": before.len(), "after_bytes": after.len(),
+            "before_sha": sha256_hex(before.as_bytes()), "after_sha": sha256_hex(after.as_bytes())
+        });
+        let mut ev = rec.clone();
+        ev["before"] = json!(before_msgs);
+        ev["after"] = json!(after_msgs);
+        self.event("transcript_edited", ev);
+        rec["t"] = json!(now_ms() as u64);
+        rec["turn"] = json!(self.turn);
+        self.edit_count = self.edit_count.saturating_add(1);
+        self.edit_history.push(rec);
+        if self.edit_history.len() > MAX_EDIT_HISTORY {
+            let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
+            self.edit_history.drain(..excess);
+        }
+        if after.len() < before.len() {
+            self.compacted_since_usage = true;
+        }
+    }
+
     /// Messages sent to this agent since the file was last read. They are filed after the messages
     /// not saved yet (the reply just received), because the model has not seen them. Returns how
     /// many came from outside; an edit of older lines is left to `sync_transcript`.
@@ -7299,14 +7333,32 @@ impl Agent {
     }
 
     fn take_arrived_messages_locked(&mut self) -> usize {
+        match self.file_arrived_last() {
+            Ok(n) => n,
+            Err((n, arrived, raw)) => {
+                // A full disk: the messages stay where the sender put them, before the reply that did
+                // not know them. That reply stays to be saved, and the model is told what is open.
+                let base = self.msgs.len() - self.pending.len();
+                self.msgs.splice(base..base, arrived);
+                self.disk = raw;
+                self.push_msg(json!({"role": "user", "content": format!(
+                    "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+                n
+            }
+        }
+    }
+
+    /// File the messages that arrived since the last look at the file after the ones not saved yet.
+    /// Gives their number, or with a full disk what could not be moved: number, messages, file.
+    fn file_arrived_last(&mut self) -> Result<usize, (usize, Vec<Value>, String)> {
         let tpath = self.dir.join(TRANSCRIPT);
         let raw = fs::read_to_string(&tpath).unwrap_or_default();
         let Some(Ok(arrived)) = raw.strip_prefix(self.disk.as_str()).map(parse_transcript) else {
-            return 0;
+            return Ok(0);
         };
         let n = arrived.iter().filter(|m| m["role"] == "user").count();
         if n == 0 {
-            return 0;
+            return Ok(0);
         }
         let mut all = self.disk.clone();
         if !all.is_empty() && !all.ends_with('\n') {
@@ -7314,20 +7366,48 @@ impl Agent {
         }
         all.push_str(&transcript_to_jsonl(&self.pending));
         all.push_str(&transcript_to_jsonl(&arrived));
-        if write_atomic(&tpath, &all) {
-            self.disk = all;
-            self.pending.clear();
-            self.msgs.extend(arrived);
-        } else {
-            // A full disk: the messages stay where the sender put them, before the reply that did
-            // not know them. That reply stays to be saved, and the model is told what is open.
-            let base = self.msgs.len() - self.pending.len();
-            self.msgs.splice(base..base, arrived);
-            self.disk = raw;
-            self.push_msg(json!({"role": "user", "content": format!(
-                "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+        if !write_atomic(&tpath, &all) {
+            return Err((n, arrived, raw));
         }
-        n
+        self.disk = all;
+        self.pending.clear();
+        self.msgs.extend(arrived);
+        Ok(n)
+    }
+
+    /// Put the results of a tool step directly behind the `call` they belong to. Messages that arrived
+    /// while the tools ran follow them, in their order.
+    fn file_tool_results(&mut self, call: Value, results: Vec<Value>) {
+        let ids = |m: &Value| -> Vec<Value> {
+            m["tool_calls"].as_array().into_iter().flatten().map(|c| c["id"].clone()).collect()
+        };
+        let want = ids(&call);
+        let is_call = |m: &Value| {
+            let have = ids(m);
+            want.iter().all(|id| have.contains(id))
+        };
+        let _lock = (!self.ephemeral).then(|| Flock::acquire(&self.dir.join("transcript.lock")).ok());
+        if !self.ephemeral && self.sync_transcript_locked() && self.pending.is_empty() {
+            let last = self.msgs.iter().rposition(|m| m["role"] != "user" && m["role"] != "system");
+            if let Some(at) = last.filter(|&i| i + 1 < self.msgs.len() && is_call(&self.msgs[i])) {
+                let mut all = self.msgs.clone();
+                all.splice(at + 1..at + 1, results.iter().cloned());
+                let text = transcript_to_jsonl(&all);
+                if write_atomic(&self.dir.join(TRANSCRIPT), &text) {
+                    self.msgs = all;
+                    self.disk = text;
+                    self.last_good_len = None;
+                    return;
+                }
+            }
+        }
+        // The call is the last message, or an edit took it away: then it stands here again.
+        if !self.msgs.last().is_some_and(is_call) {
+            self.push_msg(call);
+        }
+        for m in results {
+            self.push_msg(m);
+        }
     }
 
     /// Register the agent as stopped, unless a message arrived: then it is filed, the agent stays
@@ -10061,6 +10141,7 @@ impl Agent {
             self.sync_system_prompt();
             // Advisor plan conditions: one-line reminder when one is met, no block.
             self.advise_tick();
+            self.tell_unanswered();
             // Soft deadline: once at 75% of deadline_s, tell the model to write deliverables now.
             if !self.deadline_wrap_sent {
                 if let Some(rem) = self.deadline_remaining() {
@@ -10924,21 +11005,10 @@ impl Agent {
                     last_out.push_str(&note);
                 }
             }
-            let inflight = self
-                .msgs
-                .last()
-                .and_then(|m| m["tool_calls"].as_array())
-                .is_some_and(|tcs| {
-                    calls
-                        .iter()
-                        .all(|c| tcs.iter().any(|tc| tc["id"] == c["id"]))
-                });
-            if !inflight {
-                self.push_msg(am_saved);
-            }
-            for (id, out) in results {
-                self.push_msg(json!({"role": "tool", "tool_call_id": id, "content": out}));
-            }
+            let mut filed: Vec<Value> = results
+                .into_iter()
+                .map(|(id, out)| json!({"role": "tool", "tool_call_id": id, "content": out}))
+                .collect();
             let progressed = self.advise_progress_fingerprint() != progress_before;
             self.advise_after_tools(progressed);
             if !pending_images.is_empty() {
@@ -10948,8 +11018,9 @@ impl Agent {
                 for (mime, b64) in pending_images {
                     parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}));
                 }
-                self.push_msg(json!({"role": "user", "content": parts}));
+                filed.push(json!({"role": "user", "content": parts}));
             }
+            self.file_tool_results(am_saved, filed);
             if self.handle_interrupt() {
                 return 130;
             }
@@ -27485,6 +27556,34 @@ Keep builds green.
         assert_ne!(hash, hash2);
         assert_eq!(advise_due_lines(&dir, &doc2, hash2, &sig).len(), 1, "rewritten plan re-arms");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The line comes once for each batch of messages behind a step, and only when somebody still waits.
+    #[test]
+    fn the_unanswered_line_comes_once_and_only_when_somebody_waits() {
+        let tmp = TempDir::new("unanswered");
+        let user = |t: &str| json!({"role": "user", "content": t});
+        let call = || json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]});
+        let result = || json!({"role": "tool", "tool_call_id": "c", "content": "out"});
+        let done = || json!({"role": "assistant", "content": "done"});
+        let picture = json!({"role": "user", "content": [{"type": "text", "text": "[nib] image(s) from view_image:"}]});
+        let lines = |msgs: Vec<Value>| {
+            let mut a = test_agent(agents_dir(&tmp.0).join("t"), json!({}), msgs);
+            let before = a.msgs.len();
+            a.tell_unanswered();
+            a.tell_unanswered(); // the request is repeated after a model error
+            a.msgs.len() - before
+        };
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B")]), 1);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user("[wake] x")]), 1);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_LINE), call(), result(), user("C")]), 1);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_LINE), user("C")]), 1);
+        // No new message, A has its answer, or A is a line of nib's own.
+        assert_eq!(lines(vec![user("A")]), 0);
+        assert_eq!(lines(vec![user("A"), call(), result(), picture]), 0);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("[nib WARNING] x")]), 0);
+        assert_eq!(lines(vec![user("A"), call(), result(), done(), user("B")]), 0);
+        assert_eq!(lines(vec![user("A"), done(), user("[self-wake] x"), call(), result(), user("B")]), 0);
     }
 
     #[test]
