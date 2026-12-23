@@ -4,8 +4,12 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::process::Command;
 use std::time::Duration;
+
+/// One test at a time: a script being written while another test forks is "Text file busy".
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn root(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("nib-launcher-it-{}-{tag}", std::process::id()));
@@ -65,6 +69,7 @@ fn second_message(root: &Path, launcher: &Path) -> (bool, usize) {
 
 #[test]
 fn plain_binary_as_launcher_restarts_once() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = root("plain");
     let launcher = root.join("nib-bin");
     std::fs::copy(env!("CARGO_BIN_EXE_nib"), &launcher).unwrap();
@@ -74,6 +79,7 @@ fn plain_binary_as_launcher_restarts_once() {
 
 #[test]
 fn wrapper_that_sets_another_wake_bin_restarts_once() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = root("wrapper");
     let launcher = root.join("wrapper");
     let bin = env!("CARGO_BIN_EXE_nib");
