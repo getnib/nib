@@ -25,7 +25,7 @@ impl Drop for Home {
 }
 
 impl Home {
-    /// The first answer calls bash with `command`, every later one is "done". An answer takes as many
+    /// The first answer (or as many as `steps` says) calls bash with `command`, every later one is "done". An answer takes as many
     /// seconds as `slow` says. `req-N` is the Nth request.
     fn new(tag: &str, command: &str, slow: &str) -> Self {
         let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -40,7 +40,8 @@ impl Home {
         fs::write(dir.join("call.json"), call.to_string()).unwrap();
         fs::write(dir.join("done.json"), done.to_string()).unwrap();
         fs::write(dir.join("slow"), slow).unwrap();
-        let body = "cd \"$NIB_ROOT\"; echo x >>calls; n=$(wc -l <calls | tr -d ' '); cat >req-$n.new; mv req-$n.new req-$n; sleep $(cat slow); if [ $n = 1 ]; then cat call.json; else cat done.json; fi";
+        fs::write(dir.join("steps"), "1").unwrap();
+        let body = "cd \"$NIB_ROOT\"; echo x >>calls; n=$(wc -l <calls | tr -d ' '); cat >req-$n.new; mv req-$n.new req-$n; sleep $(cat slow); if [ $n -le $(cat steps) ]; then sed s/call-1/call-$n/ call.json; else cat done.json; fi";
         fs::write(dir.join("model"), format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(dir.join("model"), fs::Permissions::from_mode(0o755)).unwrap();
         Home { dir, _one: one }
@@ -167,4 +168,54 @@ fn a_cut_during_the_tool_loses_nothing() {
     assert!(h.nib("B").wait().unwrap().success());
     assert!(run.wait().unwrap().success());
     assert_eq!(h.request(2), ["NOTES", "B", "call", "result out"]);
+}
+
+/// Eight messages, one during each step: each stands behind its step, and each line names the first
+/// message as the one from which on nothing is answered.
+#[test]
+fn eight_messages_one_behind_each_step_are_all_named_as_open() {
+    let wait = "n=$(($(cat n 2>/dev/null || echo 0)+1)); echo $n >n; touch tool-$n; while [ ! -e go-$n ]; do sleep 0.02; done; echo out";
+    let h = Home::new("eight", wait, "0");
+    fs::write(h.dir.join("steps"), "8").unwrap();
+    let mut run = h.nib("A");
+    let mut want = vec!["A".to_string()];
+    for i in 1..=8 {
+        h.wait(&format!("tool-{i}"));
+        assert!(h.nib(&format!("B{i}")).wait().unwrap().success());
+        fs::write(h.dir.join(format!("go-{i}")), "").unwrap();
+        want.extend(["call", "result out", &format!("B{i}"), "UNANSWERED"].map(String::from));
+    }
+    assert!(run.wait().unwrap().success());
+    assert_eq!(h.request(9), want);
+    let raw = fs::read_to_string(h.dir.join("req-9")).unwrap();
+    assert_eq!(raw.matches("from the message that begins with \\\"A\\\" on.").count(), 8);
+}
+
+/// The agent has shortened its own transcript: an old order stands on top, its answer is gone. A new
+/// message during a wake's work does not make the old order open again.
+#[test]
+fn an_old_order_whose_answer_was_cut_out_is_not_called_open() {
+    let h = Home::new("old", "touch tool-runs; sleep 1; echo out", "0");
+    let mut first = h.nib("OLD ORDER");
+    assert!(first.wait().unwrap().success());
+    let t = h.dir.join(".nib/agents/a/transcript.jsonl");
+    let kept: String = fs::read_to_string(&t).unwrap().lines().filter(|l| !l.contains("done")).map(|l| format!("{l}\n")).collect();
+    assert!(kept.contains("OLD ORDER") && kept.contains("call-1"));
+    fs::write(&t, kept).unwrap();
+    for f in ["calls", "tool-runs"] {
+        fs::remove_file(h.dir.join(f)).unwrap();
+    }
+    fs::write(h.dir.join("steps"), "2").unwrap();
+    let mut run = h.nib("[self-wake] read the logs");
+    h.wait("tool-runs");
+    assert!(h.nib("B").wait().unwrap().success());
+    fs::remove_file(h.dir.join("tool-runs")).unwrap();
+    h.wait("tool-runs");
+    assert!(h.nib("C").wait().unwrap().success());
+    assert!(run.wait().unwrap().success());
+    let sent = h.request(3);
+    let b = sent.iter().position(|m| m == "B").unwrap();
+    assert_eq!(sent[b..], ["B", "call", "result out", "C", "UNANSWERED"], "nobody waited when B came");
+    let raw = fs::read_to_string(h.dir.join("req-3")).unwrap();
+    assert!(raw.contains("begins with \\\"B\\\" on.") && !raw.contains("begins with \\\"OLD"), "{raw}");
 }

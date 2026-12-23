@@ -5128,6 +5128,8 @@ fn failure_reason(err: &str) -> &'static str {
 /// Make every tool result follow the assistant call that asked for it, and every call have a result.
 /// An interrupted run can leave either side alone, and providers then reject the whole history.
 /// Drop tool results that have no call and close calls that have no result.
+/// Up to 0.3.23 a message that came while a command ran left its call in the file twice, first without a
+/// result. That one is left out: it was not interrupted, and some providers refuse an id used twice.
 #[cfg(test)]
 fn repair_pairs(msgs: &mut Vec<Value>) {
     repair_pairs_with(msgs, true);
@@ -5141,7 +5143,17 @@ fn repair_pairs_with(msgs: &mut Vec<Value>, close_trailing_open: bool) {
             out.push(json!({"role": "tool", "tool_call_id": id, "content": "[nib] no result was recorded for this call (the run was interrupted)."}));
         }
     };
-    for mut m in msgs.drain(..) {
+    let written_again = |i: usize| {
+        let calls = &msgs[i]["tool_calls"];
+        calls.as_array().is_some_and(|c| !c.is_empty())
+            && msgs.get(i + 1).is_some_and(|m| m["role"] != "tool")
+            && msgs[i + 1..].iter().any(|m| m["tool_calls"] == *calls)
+    };
+    let again: Vec<bool> = (0..msgs.len()).map(written_again).collect();
+    for (mut m, again) in msgs.drain(..).zip(again) {
+        if again {
+            continue;
+        }
         if m["role"] == "tool" {
             let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
             if let Some(i) = open.iter().position(|x| *x == id) {
@@ -27755,6 +27767,24 @@ Keep builds green.
             a.note_open();
             assert_eq!(a.open, ["C"], "the last turn ended with an answer");
         }
+    }
+
+    #[test]
+    fn a_call_written_down_twice_is_sent_once() {
+        let user = |t: &str| json!({"role": "user", "content": t});
+        let mut m = vec![user("A")];
+        m.extend(un_step("c1"));
+        let once = m.clone();
+        m.insert(1, m[1].clone());
+        m.insert(2, user("B"));
+        repair_pairs(&mut m);
+        assert_eq!(m, [once[0].clone(), user("B"), once[1].clone(), once[2].clone()]);
+        // A call that really was interrupted still gets its note, also when another one follows.
+        let mut m = vec![user("A"), un_step("c1").remove(0), user("B")];
+        m.extend(un_step("c2"));
+        repair_pairs(&mut m);
+        assert_eq!(m.len(), 6);
+        assert!(first_text(&m[2]).contains("was interrupted") && m[2]["tool_call_id"] == "c1");
     }
 
     /// The line comes once for each batch of messages behind a step, and only when somebody still waits.
