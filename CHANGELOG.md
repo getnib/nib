@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **First start offers only models that work:** the model picker still listed signed-in Claude Code, Antigravity and Codex models first, although nib refuses them since v0.3.6. Pressing Enter saved such a model and every later run failed. They are no longer offered.
+
 ## v0.3.22 (2026-12-23)
 
 - **Restart loop:** a message to a stopped or crashed agent whose launcher does not name itself in `NIB_WAKE_BIN` started that launcher again and again (hundreds of processes in seconds) and was never delivered. It is now handed over once (#153). The sender gets the reply and the exit code again, and `--fresh`, `-m`, `-p` and `key=value` reach the agent; before, they were dropped (#159). A launcher that still starts nib 0.3.18 to 0.3.21 can loop: replace every nib binary.
