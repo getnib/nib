@@ -13,6 +13,7 @@ if ($version -eq "latest") {
   $baseUrl = "https://github.com/$repo/releases/download/$tag"
 }
 
+$new = $null
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nib-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -48,7 +49,15 @@ try {
 
   New-Item -ItemType Directory -Force -Path $installDir | Out-Null
   $dest = Join-Path $installDir "nib.exe"
-  Copy-Item (Join-Path $extractDir "nib.exe") $dest -Force
+  # Try the new binary beside the old one; the old one is replaced only when the new one runs.
+  $new = Join-Path $installDir "nib-new-$PID.exe"
+  Copy-Item (Join-Path $extractDir "nib.exe") $new -Force
+  $ver = $null
+  try { $ver = & $new --version } catch { Write-Host "  $_" }
+  if (-not $ver -or $LASTEXITCODE -ne 0) {
+    throw "The downloaded nib does not run on this system; nothing was replaced. Build from source instead: cargo install --git https://github.com/$repo --locked"
+  }
+  Move-Item $new $dest -Force
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   $paths = if ($userPath) { $userPath -split ";" } else { @() }
@@ -59,8 +68,8 @@ try {
     Write-Host "Added $installDir to user PATH (open a new terminal if nib is not found)"
   }
 
-  $ver = & $dest --version
   Write-Host "Installed $ver to $dest"
 } finally {
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+  if ($new) { Remove-Item -Force -ErrorAction SilentlyContinue $new }
 }
