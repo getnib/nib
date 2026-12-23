@@ -123,6 +123,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `NIB_AGENT` | The agent name stamped into registry entries and child processes. |
 | `NIB_REQUIRE_WAKE_DECISION` | `1` (default) blocks stopping without a wake decision; `0` disables. |
 | `NIB_FINISH_CHECK` | One-shot runs: how many times nib sends the model back to test the result against the task text before the run ends (`0` = off, default). Same as the `finish_check` setting. |
+| `NIB_CHECKS_FIRST` | One-shot runs: `1` has the checks written to a file before anything is built, and exactly these checks run before the run ends (off by default). Same as the `checks_first` setting. |
 | `NIB_AUTO_REARM` | `1` (default) arms a wake after an abnormal stop when none is set; `0`/`false`/`off` disables. |
 | `NIB_AUTO_REARM_DELAY_S` | Delay in seconds for the auto-rearmed wake (default `120`; `auto_rearm_overflow_s`, default `1800`, after `context_overflow`). |
 | `NIB_EXTERNAL_WAKE_SCHEDULER` | `1` delegates wake timing to an external host (same as `--no-timer`). |

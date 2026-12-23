@@ -2380,6 +2380,7 @@ const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
     "NIB_TAIL_EFFORT_TURN",
     "NIB_REQUIRE_WAKE_DECISION",
     "NIB_FINISH_CHECK",
+    "NIB_CHECKS_FIRST",
     "NIB_WAKE_FIRE",
     "NIB_EXTERNAL_WAKE_SCHEDULER",
     "NIB_QUIET",
@@ -3169,6 +3170,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         // One-shot runs only: when the model wants to end, send it back this many times with the
         // task text and the request to test the result against it (0 = off, `NIB_FINISH_CHECK`).
         "finish_check": 0,
+        // One-shot runs only: have the checks written to a file before anything is built, and have
+        // exactly these checks run when the model wants to end (`NIB_CHECKS_FIRST`).
+        "checks_first": false,
         "timeout_s": 120,
         "max_timeout_s": 3600,
         "output_max_chars": 32000,
@@ -3492,6 +3496,13 @@ fn load_config_env_in(
             }
         }
     }
+    if let Some(raw) = get_env("NIB_CHECKS_FIRST") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => c["checks_first"] = json!(false),
+            "1" | "true" | "yes" | "on" => c["checks_first"] = json!(true),
+            _ => {}
+        }
+    }
     if let Some(raw) = get_env("NIB_AUTO_REARM_DELAY_S") {
         if let Ok(n) = raw.trim().parse::<u64>() {
             c["auto_rearm_delay_s"] = json!(n);
@@ -3574,6 +3585,26 @@ fn deadline_reserve(deadline_s: f64, wrapped: bool) -> f64 {
     } else {
         20.0_f64.max(0.10 * deadline_s)
     }
+}
+
+/// First step of a one-shot run with `checks_first`: the checks come before the solution.
+fn checks_first_message(path: &Path) -> String {
+    format!(
+        "[nib] First step, before you build anything: write down the checks you will run on your result. Work only from the task text and the given input files, not from a solution you have in mind. For each check say what to run or look at, and which outcome is right. Save them to {} (this file is not part of the result). Then do the task.",
+        path.display()
+    )
+}
+
+/// Last step of a one-shot run with `checks_first`: run the checks that were written at the start.
+fn checks_run_message(path: &Path, checks: &str, remaining: Option<f64>) -> String {
+    let left = remaining
+        .map(|r| format!(" ({r:.0} s left)"))
+        .unwrap_or_default();
+    format!(
+        "[nib] Before this run ends{left}: below are the checks you wrote before you built anything ({}). Run every one of them on the finished result now, also those you believe are met. Where a check calls for judgement, write out the concrete rules and check each rule. Do not drop or soften a check; change one only if the task text shows that it is wrong, and say so. Fix what fails and run its check again. Leave alone what is right. Then give your complete final answer.\n\nThe checks:\n{}",
+        path.display(),
+        truncate(checks, FINISH_CHECK_TASK_CHARS)
+    )
 }
 
 /// The message that sends a one-shot run back once before it ends (`finish_check`).
@@ -7266,6 +7297,9 @@ struct Agent {
     /// Finish checks sent in this run, and (turn, start) of the last one.
     finish_checks: u64,
     finish_check_at: Option<(u64, Instant)>,
+    /// `checks_first`: where this run's checks go, and their text when the file was first seen.
+    checks_path: Option<PathBuf>,
+    checks_written: Option<String>,
     /// Cost summary of the last model call in this run (meta.json `last_turn`).
     last_turn: Value,
     bg: u64,
@@ -8179,13 +8213,50 @@ impl Agent {
     /// Send the model back for a final check instead of ending? Only in a one-shot run that did
     /// work with tools, at most `finish_check` times, and only while enough time is left to use it.
     fn finish_check_due(&self, had_tools: bool) -> bool {
-        let max = self.cfg["finish_check"].as_u64().unwrap_or(0);
+        let mut max = self.cfg["finish_check"].as_u64().unwrap_or(0);
+        if self.checks_written.is_some() {
+            max = max.max(1);
+        }
         if self.finish_checks >= max || !had_tools || !self.single_shot || self.acp_sink.is_some() {
             return false;
         }
         let deadline_s = self.cfg["deadline_s"].as_f64().unwrap_or(0.0);
         self.deadline_remaining()
             .is_none_or(|rem| rem >= 60.0_f64.max(0.05 * deadline_s))
+    }
+
+    /// `checks_first`: ask for the checks before the first step of a one-shot run.
+    fn ask_for_checks_first(&mut self) {
+        if self.cfg["checks_first"].as_bool() != Some(true)
+            || self.cfg["no_tools"].as_bool() == Some(true)
+            || !self.single_shot
+            || self.acp_sink.is_some()
+        {
+            return;
+        }
+        let path = self.dir.join(format!("checks_{}.md", self.turn + 1));
+        self.push_msg(json!({"role": "user", "content": checks_first_message(&path)}));
+        self.checks_path = Some(path);
+        self.checks_written = None;
+    }
+
+    /// `checks_first`: note when the file of checks first appears, and keep that first version.
+    fn note_checks_file(&mut self) {
+        let Some(path) = self.checks_path.as_ref().filter(|_| self.checks_written.is_none()) else {
+            return;
+        };
+        let text = fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return;
+        }
+        let _ = fs::write(path.with_extension("first.md"), &text);
+        self.event(
+            "checks_written",
+            json!({"elapsed_s": self.start.elapsed().as_secs(), "lines": text.lines().count(), "bytes": text.len()}),
+        );
+        self.checks_written = Some(text);
     }
 
     fn meter(&self) -> String {
@@ -11609,6 +11680,7 @@ impl Agent {
         let mut closing_answer = String::new();
         // The task of this run, repeated by the finish check.
         let run_task = self.last_user_text();
+        self.ask_for_checks_first();
         let mut cold_checked = false;
         let last_turn_ms = self.last_turn_ms();
         loop {
@@ -11903,12 +11975,25 @@ impl Agent {
                 self.finish_checks += 1;
                 self.finish_check_at = Some((self.turn, Instant::now()));
                 let remaining = self.deadline_remaining();
+                // With `checks_first` the checks are the ones on file, else the model lists them now.
+                let checks = self.checks_written.clone().map(|first| {
+                    let path = self.checks_path.clone().unwrap_or_default();
+                    let now = fs::read(&path)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .ok()
+                        .filter(|t| !t.trim().is_empty());
+                    let changed = now.as_ref().is_some_and(|t| *t != first);
+                    (path, now.unwrap_or(first), changed)
+                });
                 self.event(
                     "finish_check",
-                    json!({"n": self.finish_checks, "remaining_s": remaining.map(|r| r.round() as u64), "elapsed_s": self.start.elapsed().as_secs()}),
+                    json!({"n": self.finish_checks, "remaining_s": remaining.map(|r| r.round() as u64), "elapsed_s": self.start.elapsed().as_secs(),
+                        "checks_first": checks.as_ref().map(|(_, t, changed)| json!({"lines": t.lines().count(), "changed": changed}))}),
                 );
-                let task = run_task.as_deref().unwrap_or(&self.task);
-                let msg = finish_check_message(task, remaining);
+                let msg = match checks {
+                    Some((path, text, _)) => checks_run_message(&path, &text, remaining),
+                    None => finish_check_message(run_task.as_deref().unwrap_or(&self.task), remaining),
+                };
                 self.push_msg(json!({"role": "user", "content": msg}));
                 continue;
             }
@@ -12458,6 +12543,7 @@ impl Agent {
             for (id, out) in results {
                 self.push_msg(json!({"role": "tool", "tool_call_id": id, "content": out}));
             }
+            self.note_checks_file();
             let progressed = self.advise_progress_fingerprint() != progress_before;
             self.advise_after_tools(progressed);
             if !pending_images.is_empty() {
@@ -13825,6 +13911,8 @@ fn open_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         finish_check_at: None,
+        checks_path: None,
+        checks_written: None,
         last_turn: Value::Null,
         bg: 0,
         quiet,
@@ -13946,6 +14034,8 @@ fn open_ephemeral_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         finish_check_at: None,
+        checks_path: None,
+        checks_written: None,
         last_turn: Value::Null,
         bg: 0,
         quiet,
@@ -17735,6 +17825,8 @@ mod tests {
             deadline_wrap_sent: false,
             finish_checks: 0,
             finish_check_at: None,
+            checks_path: None,
+            checks_written: None,
             last_turn: Value::Null,
             bg: 0,
             quiet: true,
@@ -18725,6 +18817,108 @@ print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {
         let msgs = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
         let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
         (msgs, events)
+    }
+
+    /// Runs a scripted model under `checks_first`: it writes the checks (if `writes`), builds, wants to
+    /// end, and after the last step of nib runs one command more. `edit` is run as a build command.
+    fn checks_first_run(name: &str, writes: bool, edit: &str, cfg_over: Value) -> (Vec<Value>, Vec<Value>, PathBuf, TempDir) {
+        let tmp = TempDir::new(name);
+        let py = test_python();
+        let script = tmp.0.join("adapter.py");
+        fs::write(
+            &script,
+            r#"import json, re, sys
+writes, edit = sys.argv[1] == "1", sys.argv[2]
+msgs = json.load(sys.stdin)["messages"]
+users = [str(m.get("content")) for m in msgs if m.get("role") == "user"]
+tools = sum(1 for m in msgs if m.get("role") == "tool")
+ask = [u for u in users if u.startswith("[nib] First step, before you build anything")]
+last = any(u.startswith("[nib] Before this run ends") or u.startswith("[nib] Final check before") for u in users)
+plan = []
+if ask and writes:
+    plan.append("printf 'has 7 lines\\nends with a newline\\n' > '%s'" % re.search(r"Save them to (\S+)", ask[0]).group(1))
+plan.append(edit.replace("CHECKS", re.search(r"Save them to (\S+)", ask[0]).group(1) if ask else "/dev/null"))
+if last:
+    plan.append("echo checked")
+if tools < len(plan):
+    msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c%d" % tools, "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": plan[tools]})}}]}
+    fr = "tool_calls"
+else:
+    msg = {"role": "assistant", "content": "checked answer" if last else "first answer"}
+    fr = "stop"
+print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+"#,
+        )
+        .unwrap();
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        for (k, v) in cfg_over.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        cfg["model_cmd"] = json!([py, script.to_string_lossy(), if writes { "1" } else { "0" }, edit]);
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "write a.txt with 7 lines"})]);
+        agent.single_shot = true;
+        assert_eq!(agent.run(), 0);
+        let msgs = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
+        let events = fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        (msgs, events, dir, tmp)
+    }
+
+    fn starts(msgs: &[Value], head: &str) -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|c| c.starts_with(head))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn checks_first_are_written_before_the_work_and_run_at_the_end() {
+        let on = json!({"checks_first": true});
+        let (msgs, events, dir, _tmp) = checks_first_run("cf-on", true, "echo build", on.clone());
+        // The task stays the first message, the request for the checks is the second.
+        assert_eq!(msgs[0]["content"], "write a.txt with 7 lines");
+        assert_eq!(starts(&msgs, "[nib] First step, before you build anything").len(), 1);
+        assert!(msgs[1]["content"].as_str().unwrap().contains(&dir.join("checks_1.md").display().to_string()));
+        let end = starts(&msgs, "[nib] Before this run ends");
+        assert_eq!(end.len(), 1);
+        assert!(end[0].ends_with("The checks:\nhas 7 lines\nends with a newline\n"));
+        assert_eq!(finish_check_count(&msgs), 0, "not the check of finish_check as well");
+        assert_eq!(msgs.last().unwrap()["content"], "checked answer");
+        let ev = |k: &str| events.iter().filter(|e| e["kind"] == k).cloned().collect::<Vec<_>>();
+        assert_eq!(ev("checks_written").len(), 1);
+        assert_eq!(ev("checks_written")[0]["turn"], 1);
+        assert_eq!(ev("finish_check")[0]["checks_first"], json!({"lines": 2, "changed": false}));
+
+        // A list that was changed on the way is run as it stands; the first version is kept.
+        let (msgs, events, dir, _tmp) = checks_first_run("cf-changed", true, "echo more >> CHECKS", on);
+        assert!(starts(&msgs, "[nib] Before this run ends")[0].ends_with("newline\nmore\n"));
+        let fc = events.iter().find(|e| e["kind"] == "finish_check").unwrap();
+        assert_eq!(fc["checks_first"], json!({"lines": 3, "changed": true}));
+        assert_eq!(fs::read_to_string(dir.join("checks_1.first.md")).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn checks_first_without_a_file_or_switched_off_changes_nothing_at_the_end() {
+        // The model did not write the file: the run ends as before.
+        let (msgs, events, _d, _tmp) = checks_first_run("cf-nofile", false, "echo build", json!({"checks_first": true}));
+        assert!(starts(&msgs, "[nib] Before this run ends").is_empty());
+        assert_eq!(msgs.last().unwrap()["content"], "first answer");
+        assert!(!events.iter().any(|e| e["kind"] == "checks_written" || e["kind"] == "finish_check"));
+        // Off is the default: no message at all.
+        let (msgs, _e, _d, _tmp) = checks_first_run("cf-off", true, "echo build", json!({}));
+        assert_eq!(msgs.iter().filter(|m| m["role"] == "user").count(), 1);
+        // finish_check alone keeps its own text.
+        let (msgs, events, _d, _tmp) = checks_first_run("cf-fc", true, "echo build", json!({"finish_check": 1}));
+        assert_eq!(finish_check_count(&msgs), 1);
+        let fc = events.iter().find(|e| e["kind"] == "finish_check").unwrap();
+        assert!(fc["checks_first"].is_null());
     }
 
     fn finish_check_count(msgs: &[Value]) -> usize {
