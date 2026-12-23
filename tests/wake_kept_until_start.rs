@@ -31,7 +31,8 @@ fn script(path: &Path, body: &str) {
 
 impl Home {
     /// Agent `a` with one finished turn and a launcher that does what the file `mode` says when it
-    /// has to start an agent. Timers always run. The model takes as long as the file `slow` says.
+    /// has to start an agent. Timers always run. The model takes as long as the file `slow` says
+    /// (read before the call is counted: a test changes the file as soon as it sees the call).
     fn new(tag: &str) -> Self {
         let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("nib-kept-{tag}-{}", std::process::id()));
@@ -42,7 +43,7 @@ impl Home {
         script(
             &h.dir.join("model"),
             &format!(
-                "cat >/dev/null\necho call >>{d}/calls\nsleep $(cat {d}/slow)\n\
+                "cat >/dev/null\ns=$(cat {d}/slow)\necho call >>{d}/calls\nsleep $s\n\
                  printf '%s' '{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"done\\n\\nnext wake: none (reason: finished)\"}}}}],\"usage\":{{}}}}'"
             ),
         );
