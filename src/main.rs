@@ -6706,18 +6706,44 @@ fn in_one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `line` from `start`, at most `max` bytes, whole words.
+fn words_from(line: &str, start: usize, max: usize) -> &str {
+    let (rest, cut) = (&line[start..], truncate_head(&line[start..], max));
+    if cut.len() == rest.len() || rest[cut.len()..].starts_with(' ') {
+        return cut;
+    }
+    cut.rfind(' ').map_or(cut, |i| &cut[..i])
+}
+
+fn has_words(line: &str, words: &str) -> bool {
+    format!(" {line} ").contains(&format!(" {words} "))
+}
+
 /// Name the message `text` so that it cannot be taken for one of `all`: how it begins, and when others
-/// begin alike (a watcher, a script), also the words where it differs from the one most like it.
+/// begin alike (a watcher, a script), also words that stand in none of them, or how it ends.
 fn name_of(text: &str, all: &[String]) -> String {
     let (head, line) = (head_of(text), in_one_line(text));
+    let alike: Vec<String> = all.iter().filter(|o| head_of(o) == head).map(|o| in_one_line(o)).filter(|o| *o != line).collect();
+    if alike.is_empty() {
+        return head;
+    }
+    let word_at = |i: usize| line[..i].rfind(' ').map_or(0, |i| i + 1);
     let same = |o: &String| line.char_indices().zip(o.chars()).find(|((_, a), b)| a != b).map_or(line.len().min(o.len()), |((i, _), _)| i);
-    let alike = all.iter().filter(|o| head_of(o) == head).map(|o| in_one_line(o)).filter(|o| *o != line);
-    match alike.map(|o| same(&o)).max() {
-        Some(at) if at < line.len() => {
-            let word = line[..at].rfind(' ').map_or(0, |i| i + 1);
-            format!("{head}{AND_CONTAINS}{}", truncate_head(&line[word..], 100))
+    // The words where it differs from the one most like it, then from the others, then all of these places.
+    let mut starts: Vec<usize> = alike.iter().map(|o| word_at(same(o))).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let tries = starts.iter().rev().map(|&i| (i, 100)).chain([(starts[0], 300)]);
+    let only = tries.map(|(i, max)| words_from(&line, i, max)).find(|w| !alike.iter().any(|o| has_words(o, w)));
+    match only {
+        Some(w) => format!("{head}{AND_CONTAINS}{w}"),
+        None => {
+            let mut i = line.len().saturating_sub(100);
+            while !line.is_char_boundary(i) {
+                i += 1;
+            }
+            format!("{head}{AND_ENDS}{}", &line[word_at(i)..])
         }
-        _ => head,
     }
 }
 
@@ -6740,6 +6766,7 @@ fn behind_last_answer(msgs: &[Value]) -> Option<usize> {
 const UNANSWERED_START: &str = "[nib] The message(s) just above came while you were working.";
 const NAMED_END: &str = " on.";
 const AND_CONTAINS: &str = "\" and contains \"";
+const AND_ENDS: &str = "\" and ends with \"";
 
 fn unanswered_line(first_open: &str) -> String {
     format!("{UNANSWERED_START} What you were asked before them is not answered yet either: answer that too, from the message that begins with \"{first_open}\"{NAMED_END} Everything older was dealt with in earlier turns: leave it. Only your final reply reaches anybody, not your steps or notes, so put all answers into one final reply.")
@@ -6752,8 +6779,13 @@ fn names(line: &Value, m: &Value) -> bool {
         named.rsplit_once(NAMED_END).and_then(|(n, _)| n.strip_suffix('"'))
     };
     let text = first_text(m);
-    let rest = named().and_then(|n| n.strip_prefix(head_of(text).as_str()));
-    rest.is_some_and(|r| r.is_empty() || r.strip_prefix(AND_CONTAINS).is_some_and(|w| in_one_line(text).contains(w)))
+    let Some(rest) = named().and_then(|n| n.strip_prefix(head_of(text).as_str())) else {
+        return false;
+    };
+    let line = in_one_line(text);
+    rest.is_empty()
+        || rest.strip_prefix(AND_CONTAINS).is_some_and(|w| has_words(&line, w))
+        || rest.strip_prefix(AND_ENDS).is_some_and(|w| line.ends_with(w))
 }
 
 /// The messages of others among `dropped`, newest first until the room is used, given back oldest
@@ -28230,8 +28262,36 @@ Keep builds green.
         a.note_open();
         assert_eq!(a.open.len(), 3, "{:?}", a.open);
         // One text is the beginning of the other; letters of more than one byte.
-        assert_eq!(name_of(&format!("{long}\u{e4}\u{f6}"), &[format!("{long}\u{e4}\u{f6} \u{fc}")]), head_of(long));
+        assert!(name_of(&format!("{long}\u{e4}\u{f6}"), &[format!("{long}\u{e4}\u{f6} \u{fc}")]).rsplit_once(AND_ENDS).unwrap().1.ends_with("out: \u{e4}\u{f6}"));
         assert!(name_of(&format!("{long}x\u{e4} y"), &[format!("{long}x\u{f6} y")]).ends_with("contains \"x\u{e4} y"));
+    }
+
+    /// The name of each message has to fit that message and no other.
+    fn names_only_one(tag: &str, texts: &[String]) {
+        let all: Vec<Value> = texts.iter().map(|t| un_user(t)).collect();
+        for (i, t) in texts.iter().enumerate() {
+            let line = un_user(&unanswered_line(&name_of(t, texts)));
+            let fits: Vec<usize> = (0..all.len()).filter(|&k| names(&line, &all[k])).collect();
+            assert_eq!(fits, [i], "{tag}: {}", name_of(t, texts));
+        }
+    }
+    const WATCHER: &str = "From the build watcher, automatic message, please answer in your final reply and do not leave any point out:";
+
+    #[test]
+    fn a_name_fits_one_message_when_two_places_differ() {
+        let texts: Vec<String> = ["A", "B"].iter().flat_map(|b| (1..3).map(move |j| format!("{WATCHER} box {b} says that job {j} is late"))).collect();
+        names_only_one("grid", &texts);
+    }
+
+    #[test]
+    fn a_name_fits_one_message_when_one_is_the_start_of_another() {
+        names_only_one("start", &[format!("{WATCHER} look at build 1"), format!("{WATCHER} look at build 12"), format!("{WATCHER} look at build 1 and 2")]);
+    }
+
+    #[test]
+    fn a_name_fits_one_message_when_the_middle_or_the_end_differs() {
+        names_only_one("middle", &(1..13).map(|i| format!("{WATCHER} is build {i} right? {}", "Thank you. ".repeat(20))).collect::<Vec<_>>());
+        names_only_one("end", &(1..13).map(|i| format!("{WATCHER} {} token N0R0M{i}-e8.", "Thank you. ".repeat(20))).collect::<Vec<_>>());
     }
 
     #[test]

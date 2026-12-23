@@ -42,7 +42,7 @@ impl Home {
         script(
             &h.dir.join("model"),
             &format!(
-                "cat >/dev/null\necho call >>{d}/calls\nsleep $(cat {d}/slow)\n\
+                "cat >/dev/null\ns=$(cat {d}/slow)\necho call >>{d}/calls\nsleep $s\n\
                  printf '%s' '{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"done\\n\\nnext wake: none (reason: finished)\"}}}}],\"usage\":{{}}}}'"
             ),
         );
@@ -318,7 +318,7 @@ impl Home {
         script(
             &self.dir.join("model.new"),
             &format!(
-                "cat >/dev/null\necho call >>{d}/calls\nmkdir -p {d}/busy; touch {d}/busy/$$; ls {d}/busy | wc -l >>{d}/peak\nsleep $(cat {d}/slow)\nrm {d}/busy/$$\n\
+                "cat >/dev/null\ns=$(cat {d}/slow)\necho call >>{d}/calls\nmkdir -p {d}/busy; touch {d}/busy/$$; ls {d}/busy | wc -l >>{d}/peak\nsleep $s\nrm {d}/busy/$$\n\
                  printf '%s' '{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"done\\n\\n{text}\"}}}}],\"usage\":{{}}}}'"
             ),
         );
