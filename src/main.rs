@@ -6578,19 +6578,67 @@ fn read_chars(m: &Value) -> usize {
 /// How the lines begin that nib itself puts into a transcript as user messages.
 const OWN_LINES: [&str; 6] = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
 
-/// A user message from somebody else: a person, another agent.
-fn is_from_others(m: &Value) -> bool {
+/// What nib says when a reply was no finished answer; the model then works on.
+const UNFINISHED_LINES: [&str; 5] = [
+    "[nib] Final check before this run ends",
+    "Your previous reply was cut off at the output token limit",
+    "Your last reply wrote a tool call as text, so nothing ran.",
+    "Your last reply did not follow the required JSON tool-call schema",
+    "Your last reply put a shell command in plain text instead of a bash tool call",
+];
+const DEADLINE_LINE: &str = " s left: write deliverables to the required paths now, then verify";
+
+fn first_text(m: &Value) -> &str {
     let text = match m["content"].as_array() {
         Some(parts) => parts.iter().find_map(|p| p["text"].as_str()),
         None => m["content"].as_str(),
     };
-    let text = text.unwrap_or("").trim_start();
+    text.unwrap_or("").trim_start()
+}
+
+/// A user message from somebody else: a person, another agent.
+fn is_from_others(m: &Value) -> bool {
+    let text = first_text(m);
+    let own = [SYSTEM_PROMPT_NOTE, EARLIER_HEAD];
     m["role"] == "user"
-        && ![SYSTEM_PROMPT_NOTE, EARLIER_HEAD].iter().chain(&OWN_LINES).any(|p| text.starts_with(p))
+        && !own.iter().chain(&OWN_LINES).chain(&UNFINISHED_LINES).any(|p| text.starts_with(p))
+        && !text.ends_with(DEADLINE_LINE)
+}
+
+/// How a message begins, to name it.
+fn head_of(m: &Value) -> String {
+    let line = first_text(m).split_whitespace().take(30).collect::<Vec<_>>().join(" ");
+    truncate_head(&line, 100).to_string()
+}
+
+/// How the messages of others in `msgs` begin, oldest first.
+fn heads_of_others(msgs: &[Value]) -> Vec<String> {
+    msgs.iter().filter(|m| is_from_others(m)).map(head_of).collect()
+}
+
+/// Index behind the last finished answer.
+fn behind_last_answer(msgs: &[Value]) -> Option<usize> {
+    let unfinished = |m: &Value| UNFINISHED_LINES.iter().any(|p| first_text(m).starts_with(p));
+    let answer = |i: &usize| {
+        let calls = msgs[*i]["tool_calls"].as_array().is_some_and(|c| !c.is_empty());
+        msgs[*i]["role"] == "assistant" && !calls && !msgs.get(i + 1).is_some_and(unfinished)
+    };
+    (0..msgs.len()).rev().find(answer).map(|i| i + 1)
 }
 
 /// Said when messages came during a step, see `tell_unanswered`.
-const UNANSWERED_LINE: &str = "[nib] The message(s) just above came while you were working. What you were asked before them in this turn is not answered yet: only your final reply reaches anybody, not your steps or notes. Answer all of it in one final reply, the earlier messages too.";
+const UNANSWERED_START: &str = "[nib] The message(s) just above came while you were working.";
+const NAMED_END: &str = " on.";
+
+fn unanswered_line(first_open: &str) -> String {
+    format!("{UNANSWERED_START} What you were asked before them is not answered yet either: answer that too, from the message that begins with \"{first_open}\"{NAMED_END} Everything older was dealt with in earlier turns: leave it. Only your final reply reaches anybody, not your steps or notes, so put all answers into one final reply.")
+}
+
+/// The message such a line names.
+fn named_first_open(m: &Value) -> Option<&str> {
+    let (_, named) = first_text(m).strip_prefix(UNANSWERED_START)?.split_once('"')?;
+    named.rsplit_once(NAMED_END).and_then(|(h, _)| h.strip_suffix('"'))
+}
 
 /// The messages of others among `dropped`, newest first until the room is used, given back oldest
 /// first. An agent can search the saved transcript for a path it misses, but not for an order it no
@@ -6633,26 +6681,25 @@ fn earlier_messages(dropped: &[Value]) -> Option<String> {
 }
 const COLD_WAKE_NOTES_CHARS: usize = 12_000;
 
-/// Time of the last model reply in events.jsonl (reads the tail only).
-fn last_model_turn_ms(dir: &Path) -> u64 {
+/// The last event in events.jsonl that `is` wanted (reads the tail only).
+fn last_event(dir: &Path, is: impl Fn(&Value) -> bool) -> Option<Value> {
     use std::io::{Seek, SeekFrom};
-    let Ok(mut f) = fs::File::open(dir.join("events.jsonl")) else {
-        return 0;
-    };
+    let mut f = fs::File::open(dir.join("events.jsonl")).ok()?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(4_000_000)));
     let mut raw = Vec::new();
-    if f.read_to_end(&mut raw).is_err() {
-        return 0;
-    }
+    f.read_to_end(&mut raw).ok()?;
     String::from_utf8_lossy(&raw)
         .lines()
         .rev()
         .filter(|l| l.contains("\"assistant\""))
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|e| e["kind"] == "assistant")
-        .and_then(|e| e["t"].as_u64())
-        .unwrap_or(0)
+        .find(is)
+}
+
+/// Time of the last model reply.
+fn last_model_turn_ms(dir: &Path) -> u64 {
+    last_event(dir, |e| e["kind"] == "assistant").and_then(|e| e["t"].as_u64()).unwrap_or(0)
 }
 
 /// Path and text of the agent's most recently changed notes file.
@@ -6773,6 +6820,8 @@ struct Agent {
     deadline_wrap_sent: bool,
     /// The start record with the model of this command line, written when it has answered.
     start_when_answered: Option<(PathBuf, String)>,
+    /// How the messages begin that nobody has answered yet in this run, oldest first.
+    open: Vec<String>,
     /// Finish checks sent in this run, and (turn, start) of the last one.
     finish_checks: u64,
     finish_check_at: Option<(u64, Instant)>,
@@ -7103,23 +7152,59 @@ impl Agent {
         }
     }
 
+    /// At the start of a run, before a memory cut: which messages wait for an answer. Normally those
+    /// behind the last answer. When the answers were cut out of the file, an old message that stands
+    /// there without its answer is not open.
+    fn note_open(&mut self) {
+        let from = behind_last_answer(&self.msgs).unwrap_or_else(|| self.open_without_answers());
+        self.open = heads_of_others(&self.msgs[from..]);
+    }
+
+    /// Where the open messages begin in a file without any answer.
+    fn open_without_answers(&self) -> usize {
+        let last = |calls: bool| {
+            last_event(&self.dir, |e| e["kind"] == "assistant" && (calls || e["calls"] == 0))
+        };
+        if last(false).is_none() {
+            return 0; // a new agent, in its first turn
+        }
+        let newest = self.msgs.iter().rposition(|m| m["role"] != "user").map_or(0, |i| i + 1);
+        if last(true).is_some_and(|e| e["calls"] == 0) {
+            return newest; // the last turn ended with an answer
+        }
+        // It broke off: what it was working on is open, from the message named last.
+        let Some(i) = self.msgs[..newest].iter().rposition(is_from_others) else {
+            return newest;
+        };
+        let named = self.msgs[i..newest].iter().find_map(named_first_open);
+        named
+            .and_then(|h| self.msgs[..i].iter().rposition(|m| is_from_others(m) && head_of(m) == h))
+            .unwrap_or(i)
+    }
+
     /// Messages that came during a step stand after it. A model then answers only them and takes what it
-    /// was asked before the step as done, so one line says that this is still unanswered.
+    /// was asked before the step as done, so one line says from where on this is still unanswered.
     fn tell_unanswered(&mut self) {
-        let Some(step) = self.msgs.iter().rposition(|m| m["role"] == "tool") else {
-            return;
-        };
-        let answer = |m: &Value| m["role"] == "assistant" && m["tool_calls"].is_null();
-        let new = &self.msgs[step + 1..];
-        let Some(last) = new.iter().rposition(is_from_others) else {
-            return;
-        };
-        if new.iter().any(answer) || new[last..].iter().any(|m| m["content"] == UNANSWERED_LINE) {
+        let from = self.msgs.iter().rposition(|m| m["role"] == "tool").map_or(0, |i| i + 1);
+        if let Some(end) = behind_last_answer(&self.msgs).filter(|&end| end > from) {
+            self.open = heads_of_others(&self.msgs[end..]);
             return;
         }
-        let from = self.msgs[..step].iter().rposition(answer).map_or(0, |i| i + 1);
-        if self.msgs[from..step].iter().any(is_from_others) {
-            self.push_msg(json!({"role": "user", "content": UNANSWERED_LINE}));
+        let Some(last) = self.msgs.iter().rposition(is_from_others).filter(|&i| i >= from) else {
+            return;
+        };
+        if self.msgs[last..].iter().any(|m| first_text(m).starts_with(UNANSWERED_START)) {
+            return;
+        }
+        let new = heads_of_others(&self.msgs[from..]);
+        let first_open = self.open.iter().find(|h| !new.contains(h)).cloned();
+        for h in new {
+            if !self.open.contains(&h) {
+                self.open.push(h);
+            }
+        }
+        if let Some(h) = first_open {
+            self.push_msg(json!({"role": "user", "content": unanswered_line(&h)}));
         }
     }
 
@@ -10135,6 +10220,7 @@ impl Agent {
             }
             if !cold_checked {
                 cold_checked = true;
+                self.note_open();
                 self.compact_before_cold_read(last_turn_ms);
             }
             // Frozen system message: freeze on first use; a rule/skill edit is appended once.
@@ -10155,7 +10241,7 @@ impl Agent {
                         );
                         self.push_msg(json!({
                             "role": "user",
-                            "content": format!("{secs} s left: write deliverables to the required paths now, then verify")
+                            "content": format!("{secs}{DEADLINE_LINE}")
                         }));
                     }
                 }
@@ -12367,6 +12453,7 @@ fn open_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         start_when_answered: None,
+        open: Vec::new(),
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -12483,6 +12570,7 @@ fn open_ephemeral_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         start_when_answered: None,
+        open: Vec::new(),
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -16335,6 +16423,7 @@ mod tests {
             deadline_wrap_sent: false,
             finish_checks: 0,
         start_when_answered: None,
+        open: Vec::new(),
             finish_check_at: None,
             last_turn: Value::Null,
             bg: 0,
@@ -27558,6 +27647,116 @@ Keep builds green.
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn un_user(t: &str) -> Value { json!({"role": "user", "content": t}) }
+    fn un_step(id: &str) -> Vec<Value> {
+        vec![json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}), json!({"role": "tool", "tool_call_id": id, "content": "out"})]
+    }
+    fn un_lines(a: &Agent) -> usize { a.msgs.iter().filter(|m| first_text(m).starts_with(UNANSWERED_START)).count() }
+    fn un_agent(tag: &str, msgs: Vec<Value>) -> (std::path::PathBuf, Agent) {
+        let dir = adv_tmp(tag);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("events.jsonl"), transcript_to_jsonl(&[json!({"kind": "assistant", "t": now_ms() as u64 - 61 * 60_000})])).unwrap();
+        let mut a = test_agent(dir.clone(), json!({"context_window": 1_000_000}), msgs);
+        a.name = "t".into();
+        (dir, a)
+    }
+
+    #[test]
+    fn a_task_answered_before_a_memory_cut_does_not_count_as_open() {
+        let mut m = vec![json!({"role": "system", "content": "sys"}), un_user("OLD TASK: send the reminder"), json!({"role": "assistant", "content": "sent"})];
+        m.push(un_user("[self-wake] look at the logs"));
+        for i in 0..400 { let mut s = un_step(&format!("c{i}")); s[1]["content"] = json!("w ".repeat(600)); m.extend(s); }
+        let (_d, mut a) = un_agent("un-u1", m);
+        assert!(a.sync_transcript() || a.save("running", None));
+        let last = a.last_turn_ms();
+        a.note_open();
+        assert!(a.compact_before_cold_read(last));
+        a.push_msg(un_user("B"));
+        a.tell_unanswered();
+        assert_eq!(un_lines(&a), 0, "nobody waits: the old task was answered before the cut");
+    }
+
+    #[test]
+    fn a_line_of_nib_without_its_mark_is_no_message_of_others() {
+        for t in ["120 s left: write deliverables to the required paths now, then verify",
+            "Your previous reply was cut off at the output token limit before you finished. Be concise: make the next bash tool call now, or reply in plain text only if the task is done.",
+            "Your last reply put a shell command in plain text instead of a bash tool call, so nothing ran."] {
+            // answered A, a wake, a step, then only nib's own line: no message came
+            let mut m = vec![un_user("A")]; m.extend(un_step("c")); m.push(un_user(t));
+            let (_d, mut a) = un_agent("un-u3", m);
+            a.note_open();
+            a.tell_unanswered();
+            assert_eq!(un_lines(&a), 0, "no message came, only: {t}");
+        }
+    }
+
+    #[test]
+    fn the_line_names_the_first_open_message_and_not_an_older_one() {
+        // the agent shortened its own file: the old task stands there without its answer
+        let mut m = vec![un_user("OLD TASK: send it")]; m.extend(un_step("c1")); m.push(un_user("A: new question"));
+        let (dir, mut a) = un_agent("un-u8", m);
+        fs::write(dir.join("events.jsonl"), transcript_to_jsonl(&[json!({"kind": "assistant", "calls": 0, "t": 1})])).unwrap();
+        a.note_open();
+        a.tell_unanswered();
+        assert_eq!(un_lines(&a), 0, "only A is new");
+        for m in un_step("c2") { a.push_msg(m); }
+        a.push_msg(un_user("B"));
+        a.tell_unanswered();
+        let line = first_text(a.msgs.last().unwrap()).to_string();
+        assert!(line.contains("\"A: new question\"") && !line.contains("OLD TASK"), "{line}");
+        // a window cut in the middle of the run does not lose what is open
+        let keep = a.msgs.split_off(a.msgs.len() - 1);
+        a.msgs = vec![un_user("OLD TASK: send it"), un_user("[nib] context auto-handoff")];
+        a.msgs.extend(keep);
+        a.msgs.extend(un_step("c3"));
+        a.push_msg(un_user("C"));
+        a.tell_unanswered();
+        assert!(first_text(a.msgs.last().unwrap()).contains("\"A: new question\""));
+        // answered: nothing is open but what comes after
+        a.push_msg(json!({"role": "assistant", "content": "all answered"}));
+        a.push_msg(un_user("D"));
+        a.tell_unanswered();
+        assert_eq!(a.open, ["D"]);
+    }
+
+    #[test]
+    fn a_new_agent_killed_in_its_first_task_and_a_draft_before_the_final_check() {
+        let mut m = vec![un_user("FIRST TASK")]; m.extend(un_step("c1")); m.push(un_user("B"));
+        let (_d, mut a) = un_agent("un-u9", m);
+        a.note_open(); a.tell_unanswered();
+        assert!(first_text(a.msgs.last().unwrap()).contains("\"FIRST TASK\""));
+        let mut m = vec![un_user("A")]; m.extend(un_step("c1")); m.push(json!({"role": "assistant", "content": "draft"})); m.push(un_user("[nib] Final check before this run ends. The task is repeated below.")); m.extend(un_step("c2")); m.push(un_user("B"));
+        let (_d, mut a) = un_agent("un-u9b", m);
+        a.note_open(); a.tell_unanswered();
+        assert_eq!(un_lines(&a), 1, "the draft reached nobody");
+    }
+
+    #[test]
+    fn a_turn_that_broke_off_keeps_its_messages_open_also_without_answers_in_the_file() {
+        let events = |calls: u64| transcript_to_jsonl(&[json!({"kind": "assistant", "calls": 0, "t": 1}), json!({"kind": "assistant", "calls": calls, "t": 2})]);
+        let mut m = vec![un_user("OLD TASK")];
+        m.extend(un_step("c1"));
+        m.push(un_user("A \"quoted\" on. it"));
+        m.extend(un_step("c2"));
+        let mut one = m.clone();
+        m.push(un_user("B"));
+        m.push(un_user(&unanswered_line(&head_of(&one[3]))));
+        m.extend(un_step("c3"));
+        for (msgs, want) in [(&mut m, vec!["A \"quoted\" on. it", "B", "C"]), (&mut one, vec!["A \"quoted\" on. it", "C"])] {
+            msgs.push(un_user("[self-wake] auto-rearm after model_error stop"));
+            msgs.push(un_user("C"));
+            let (dir, mut a) = un_agent("un-broke", msgs.clone());
+            fs::write(dir.join("events.jsonl"), events(1)).unwrap();
+            a.note_open();
+            assert_eq!(a.open, want);
+            a.tell_unanswered();
+            assert_eq!(named_first_open(a.msgs.last().unwrap()), Some("A \"quoted\" on. it"));
+            fs::write(dir.join("events.jsonl"), events(0)).unwrap();
+            a.note_open();
+            assert_eq!(a.open, ["C"], "the last turn ended with an answer");
+        }
+    }
+
     /// The line comes once for each batch of messages behind a step, and only when somebody still waits.
     #[test]
     fn the_unanswered_line_comes_once_and_only_when_somebody_waits() {
@@ -27569,6 +27768,7 @@ Keep builds green.
         let picture = json!({"role": "user", "content": [{"type": "text", "text": "[nib] image(s) from view_image:"}]});
         let lines = |msgs: Vec<Value>| {
             let mut a = test_agent(agents_dir(&tmp.0).join("t"), json!({}), msgs);
+            a.note_open();
             let before = a.msgs.len();
             a.tell_unanswered();
             a.tell_unanswered(); // the request is repeated after a model error
@@ -27576,8 +27776,8 @@ Keep builds green.
         };
         assert_eq!(lines(vec![user("A"), call(), result(), user("B")]), 1);
         assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user("[wake] x")]), 1);
-        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_LINE), call(), result(), user("C")]), 1);
-        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_LINE), user("C")]), 1);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_START), call(), result(), user("C")]), 1);
+        assert_eq!(lines(vec![user("A"), call(), result(), user("B"), user(UNANSWERED_START), user("C")]), 1);
         // No new message, A has its answer, or A is a line of nib's own.
         assert_eq!(lines(vec![user("A")]), 0);
         assert_eq!(lines(vec![user("A"), call(), result(), picture]), 0);
