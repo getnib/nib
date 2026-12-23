@@ -12944,27 +12944,20 @@ fn read_rule_file(dir: &Path) -> Option<(PathBuf, String)> {
 
 fn push_rule_file(path: &Path, body: String, seen: &mut Vec<PathBuf>, out: &mut Vec<String>) {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !seen.contains(&key) {
+    if !body.is_empty() && !seen.contains(&key) {
         seen.push(key);
         out.push(body);
     }
 }
 
-/// Strip daemon/self-wake bullets from the unmodified stock `.nib/AGENTS.md` in single-shot mode.
+/// The stock `.nib/AGENTS.md` is a manual for running many agents; a one-shot run gets none of it.
 /// Custom user/project edits to `.nib/AGENTS.md` are always preserved verbatim.
-fn sanitize_nib_agents_md_for_single_shot(body: &str) -> String {
-    if body.trim() != NIB_AGENTS_MD.trim() {
-        return body.to_string();
+fn nib_agents_md_for_single_shot(body: &str) -> String {
+    if body.trim() == NIB_AGENTS_MD.trim() {
+        String::new()
+    } else {
+        body.to_string()
     }
-    body.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            !t.starts_with("- **Self-Wake & Required Stop-Wake Decision**")
-                && !t.starts_with("- **Idle is stopped**:")
-                && !t.starts_with("- **No repeatable crons (one-shot wake only)**:")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Rules hierarchy (Agents Standard + nib layers), general to specific.
@@ -13042,7 +13035,7 @@ fn agents_md_block_in_mode(
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let body = if single_shot {
-                sanitize_nib_agents_md_for_single_shot(trimmed)
+                nib_agents_md_for_single_shot(trimmed)
             } else {
                 trimmed.to_string()
             };
@@ -13055,7 +13048,7 @@ fn agents_md_block_in_mode(
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let body = if single_shot {
-                    sanitize_nib_agents_md_for_single_shot(trimmed)
+                    nib_agents_md_for_single_shot(trimmed)
                 } else {
                     trimmed.to_string()
                 };
@@ -25588,6 +25581,12 @@ next wake: in 45m (reason: accidental)"}, "finish_reason": "stop"}],
             !sys_single.contains("**Self-Wake & Required Stop-Wake Decision**"),
             "must omit stock AGENTS.md Self-Wake bullet: {sys_single}"
         );
+
+        assert!(
+            !sys_single.contains("twelve primitives") && !sys_single.contains("Prompt Cache TTL"),
+            "must omit the stock manual: {sys_single}"
+        );
+        assert!(sys_single.contains("You are agent \"oneshot1\". Working directory:"));
 
         assert_eq!(ag1.run(), 0);
         assert_eq!(ag1.turn, 1, "single-shot must not trigger stop-wake nudge");
