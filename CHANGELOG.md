@@ -54,7 +54,6 @@
 
 ## v0.3.16 (2026-12-22)
 
-- **Control-token defuse:** `nib control-token --defuse` stops a leaked control token from being reused by an agent without stopping the agent's other tools (#137).
 - **Sail 1017 / LoRA support:** `flex` default model handling and LoRA adapter fields wired through Sail (#137).
 - **Orphan tool-pair repair:** the message sanitizer drops or repairs orphaned `tool_call` / `tool_result` pairs before the model call instead of failing the step (#137).
 - Release assets (published 2026-12-22, Release workflow 51157308018): `nib-v0.3.16-x86_64-unknown-linux-gnu.tar.gz`, `nib-v0.3.16-aarch64-unknown-linux-gnu.tar.gz`, `nib-v0.3.16-x86_64-pc-windows-msvc.zip`, `nib-v0.3.16-aarch64-pc-windows-msvc.zip`, `SHA256SUMS.txt`. macOS build (`macos-15-intel` runner) was still queued behind the runner backlog; no macOS asset or Homebrew bottle yet.

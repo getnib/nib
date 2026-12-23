@@ -46,7 +46,7 @@ The `nib-usage` agent (this work) at the time of writing:
 
 Without cache the same tokens would list at `$1.02071460`; the cache cut that to `$0.03364260`, saving **`$0.98707200` (96.7%)**.
 
-Check any agent yourself:
+Check any DeepSeek agent yourself:
 
 ```sh
 jq '{model_served,tok_in,tok_cached,tok_out,cache_hit_pct,cost_usd,cost_basis}' \

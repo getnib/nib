@@ -8,7 +8,7 @@ The messages `nib` prints for the common first-run problems, and what to do abou
 nib: no model set. Pass -m MODEL, set NIB_MODEL, or set an API key: ...
 ```
 
-`nib` found no `-m`/`NIB_MODEL`, no `model` in `.nib/config.json`, and no provider key in the environment. Pick one:
+`nib` found no `-m`/`NIB_MODEL` and no `model` in `.nib/config.json`. A provider key alone is enough only for the interactive session. Pick one:
 
 ```sh
 nib -m opencode-go/deepseek-v4.1-flash "fix tests"          # OpenCode Go
@@ -45,7 +45,7 @@ NIB_API_BASE=https://your-gateway/v1 NIB_API_KEY=... nib -m my-model "task"
 To read the key from a differently named variable, set `api_key_env` as a `key=value` override or in `.nib/config.json`:
 
 ```sh
-MY_GATEWAY_KEY=... nib -m my-model api_key_env=MY_GATEWAY_KEY "task"
+NIB_API_BASE=https://your-gateway/v1 MY_GATEWAY_KEY=... nib -m my-model api_key_env=MY_GATEWAY_KEY "task"
 ```
 
 ## `command not found: nib` after installing
@@ -82,7 +82,7 @@ Fixes:
 
 ## The registry says `running` but nothing is happening
 
-A `running` entry whose pid is dead is a **crashed** agent (`status: crashed`, `reason: died` — distinct from `stopped` and `errored`). The next read repairs the registry line and `meta.json` to `crashed`; check `.nib/agents/<name>/meta.json` and `events.jsonl`, fix the cause, and ping the agent — a message or due wake restarts it (through its recorded launcher wrapper when it has one). Stop a live agent with `kill -INT <pid>`, the pid from `.nib/agents.jsonl`; a plain `kill` counts as a crash.
+A `running` entry whose pid is dead is a **crashed** agent (`status: crashed`, `reason: died` — distinct from `stopped` and `errored`). The next `nib wake`, `nib -n NAME ...` or `nib __reap` repairs the registry line and `meta.json` to `crashed`; check `.nib/agents/<name>/meta.json` and `events.jsonl`, fix the cause, and ping the agent — a message or due wake restarts it (through its recorded launcher wrapper when it has one). Stop a live agent with `kill -INT <pid>`, the pid from `.nib/agents.jsonl`; a plain `kill` counts as a crash.
 
 ## Skills are not in the system message
 
@@ -98,13 +98,13 @@ Small local models often lack reliable tool calling. Either pick a tool-capable 
 
 ## Editing the transcript while a turn is running
 
-`nib` takes `transcript.lock` only to append a finished reply, never while a model call is in flight. Edit under the lock and write atomically (temp file + rename): your edit lands first and the reply in flight is appended after it. `nib` records every external edit in `events.jsonl` (`transcript_edited`) and `meta.json` (`edit_count`, `edit_history`).
+`nib` takes `transcript.lock` only to append a finished reply, never while a model call is in flight. Edit under the lock and write atomically (temp file + rename): your edit lands first and the reply in flight is appended after it. `nib` records every external edit made while the agent runs in `events.jsonl` (`transcript_edited`) and `meta.json` (`edit_count`, `edit_history`).
 
 ## `invalid_transcript`: `transcript.jsonl` does not parse
 
 When `transcript.jsonl` cannot be read (a bad hand-edit, a byte that is not UTF-8, a line cut off by a full disk), `nib` repairs it, both while the agent runs and when it starts: it keeps the damaged file as `transcript.corrupt-<ms>.jsonl` and goes on with the lines that can still be read, or with `transcript.last_good.jsonl` (the snapshot updated after every successful model call; also used to revert a transcript after an HTTP 400) when that has more messages. It says so on stderr and logs `transcript_autorecovered` in `events.jsonl`. A damaged transcript is never taken for an empty one.
 
-If neither file has a readable message, or there is no room for the repaired file, nothing is changed: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
+If neither file has a readable message, or there is no room for the repaired file, nothing is changed. At start `nib` only prints the error. During a run the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
 
 Fixes when that happens:
 

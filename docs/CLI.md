@@ -69,9 +69,9 @@ Schedules **one** self-wake for the agent. Durations need a unit: `30s`, `15m`, 
 nib __reap [--json]
 ```
 
-Runs the missed-wake reaper once and prints what changed (`reaped` / `crashed` / `delivered` / `rearmed`, or `nib: no stale agents`). `nib -n NAME ...` and `nib wake ...` run the same pass automatically, so a stale agent is repaired on the next ping or wake call. Any status read (`agents.jsonl` via `registry_entry`, the page) also repairs a dead-pid `running` line to `crashed` on disk.
+Runs the missed-wake reaper once and prints what changed (`reaped` / `crashed` / `delivered` / `rearmed`, or `nib: no stale agents`). `nib -n NAME ...` and `nib wake ...` run the same pass automatically, so a stale agent is repaired on the next ping or wake call. `cat`, `jq` and a `nib goal` that only reads do not repair a dead-pid `running` line.
 
-- **A dead pid is never `running`.** A `.nib/agents.jsonl` entry with `status: running` and a dead pid (a zombie counts as dead; a live `__wake-wait` timer does not keep it running) is `crashed` — distinct from `running`, `stopped` and `errored`. On read it is rewritten to `status: crashed`, `reason: died` (and `meta.json` the same, plus one `crashed` event). The reaper sets `status: crashed`, `reason: reaped`, `pid: null` in the registry line and `meta.json`, appends a `reaped` event, and logs `nib: reaped NAME (...)`.
+- **A dead pid is never `running`.** A `.nib/agents.jsonl` entry with `status: running` and a dead pid (a zombie counts as dead; a live `__wake-wait` timer does not keep it running) is `crashed` — distinct from `running`, `stopped` and `errored`. A `nib` command that looks the line up rewrites it to `status: crashed`, `reason: died` (and `meta.json` the same, plus one `crashed` event). The reaper sets `status: crashed`, `reason: reaped`, `pid: null` in the registry line and `meta.json`, appends a `reaped` event, and logs `nib: reaped NAME (...)`.
 - **A message or due wake restarts a dead agent.** `nib -n NAME "msg"` for a crashed agent starts it again (it does not queue into the void); if the agent ran under its own launcher wrapper (`launcher` recorded from `NIB_WAKE_BIN`, e.g. `nib-wake-opus` for a `model_cmd` agent), the restart spawns through that wrapper, never plain `nib`. A due/overdue wake is delivered the same way.
 - **Queued wakes are delivered.** If the reaped (or any other) agent still has a `wake.json` whose `__wake-wait` timer is gone: an overdue wake (`wake_at_ms <= now`) is cleared and fired now as `[self-wake] <reason>` (logged as `wake_fire`, `source: reap`); a future wake gets a new timer.
 - **Skipped when the host schedules wakes.** With `NIB_EXTERNAL_WAKE_SCHEDULER=1` the wake-timer checks are off (the external scheduler owns delivery); only stale statuses are reaped.
@@ -115,7 +115,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | Variable | Meaning |
 | --- | --- |
 | `NIB_MODEL` | Default model (`-m` wins). |
-| `NIB_ROOT` | Project root; rules and `.nib/` are resolved from here. Defaults to the directory where you launched `nib`. |
+| `NIB_ROOT` | Project root; rules and `.nib/` are resolved from here. Defaults to `AGENTS_ROOT`, else the nearest folder with a `.nib`, from the directory where you launched `nib` upwards, else that directory. |
 | `NIB_STATE_DIR` | Override only where state goes (default `<root>/.nib`). Always set in every agent shell and child process; a value nested inside another `.nib` (`X/.nib/.nib`) collapses to the outer `.nib`, and a `.nib` folder is never used as the project root. |
 | `NIB_API_BASE`, `NIB_API_KEY`, `NIB_API_FORMAT` | OpenAI- or Anthropic-compatible endpoint, key and wire format. |
 | `NIB_MODEL_CMD` | Command that receives the request JSON on stdin and writes the response JSON on stdout. |
@@ -130,14 +130,14 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `SAIL_API_KEY` | Provider keys. `nib` also uses a signed-in `opencode` CLI without a key. |
 | `NIB_TAIL_EFFORT`, `NIB_TAIL_EFFORT_TURN` | Env defaults for the `tail_effort` / `tail_effort_turn` settings. |
 | `NIB_COLOR` | `1` forces colour in the interactive session; `NO_COLOR` disables it. |
-| `NIB_QUIET` | Set (any value) to silence progress output in non-interactive runs. |
+| `NIB_QUIET` | Set (any value) to silence progress output in non-interactive runs; the closing `done` and `cost` lines stay. |
 | `NIB_SKIP_OLLAMA` | `1` skips probing local Ollama models at startup. |
 | `OLLAMA_HOST` | Ollama endpoint probed for local models (default `http://127.0.0.1:11434`). |
 | `AGENTS_ROOT` | Root for project `AGENTS.md` rules; `NIB_ROOT` wins over it. |
-| `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Subscriptions and providers](../README.md#subscriptions-and-providers). |
+| `NIB_ORG`, `NIB_ADVISOR_*` | Labels and limits for the `advisor` tool. See [Providers](../README.md#providers). |
 | `NIB_OWNERS_FILE` | Owners map (JSON: agent name → Sailbox id; also accepts `{"owners": {...}}`, and the `agents-index.json` shape `{"agents": {name: {"box": "sb_..."}}}`). Default `/var/lib/nibtree/owners.json`. When a box has an owners map and `SAILBOX_ID` set and `NAME` belongs to another box, `nib -n NAME <message>` **delivers the message to that box through the ops relay** (one request in `.nib/ops/outbox`, `op=ping_name`) and prints the home box it routed to; it never creates or wakes a local copy. `nib -i -n NAME` and `nib wake -n NAME` refuse (exit 1, naming the owner box). |
 | `NIB_OWNERS_GS` | Optional `gs://` URL of the owners map. Used only when the local file is missing: best-effort `gcloud storage cat` with a 3s hard timeout, cached back to `NIB_OWNERS_FILE`. Any failure is silent (no map = guard off). |
-| `SAILBOX_ID`, `NIB_BOX_ID` | This box's id, compared against the owners map and against a local agent dir's `meta.json` `box` / `sailbox_id` / `sailbox` field. Unset = no ownership check. Full and short `sb_xxxxxxxx` ids match by prefix. |
+| `SAILBOX_ID`, `NIB_BOX_ID` | This box's id, compared against the owners map and against a local agent dir's `meta.json` `box` / `sailbox_id` / `sailbox` field. Unset = the owners map is not checked, but `nib -n NAME <message>` still treats an agent whose `meta.json` names a box as foreign. Full and short `sb_xxxxxxxx` ids match by prefix. |
 | `NIB_CROSS_BOX_WAIT_S` | How long `nib -n NAME` waits for the ops relay result after queueing a cross-box message (default `25`; `0` returns as soon as the request is queued). |
 
 The guard has two halves (#85): (1) the owners map says NAME belongs to another box; (2) a local agent dir exists but its `meta.json` records another box — it was copied/forked from there, and waking it would run a stray duplicate. In both cases `nib -n NAME <message>` routes the message to that box through the ops relay (`op=ping_name`; the relay resolves the global name index and pings the home box) and reports where it went — there is no override env (`NIB_ALLOW_CROSS_BOX` was removed 2026-12-22: agents used it to make 78 stray local copies). To message by name from the shell, `ops/nibops/nib_msg.py NAME <message>` does the same resolution and refuses an unknown name unless `--new`. Unit tests (`cargo test`) run in-process, so under `cfg(test)` the guard ignores ambient `SAILBOX_ID` / owners-map env and stays off.
