@@ -46,7 +46,7 @@ fn second_message(root: &Path, launcher: &Path) -> (bool, usize) {
     let bin = Path::new(env!("CARGO_BIN_EXE_nib"));
     let first = nib(root, launcher, Some(launcher), &["-n", "t", "first"]);
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
-    nib(root, bin, None, &["-n", "t", "SECOND"]);
+    let second = nib(root, bin, None, &["-n", "t", "SECOND"]);
     let dir = root.join(".nib/agents/t");
     let answered = || {
         let ev = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
@@ -61,10 +61,8 @@ fn second_message(root: &Path, launcher: &Path) -> (bool, usize) {
     let ok = answered();
     let _ = std::fs::remove_file(launcher); // ends a runaway chain: a missing launcher is not used
     std::thread::sleep(Duration::from_millis(300));
-    let n = std::fs::read_dir(dir.join("out"))
-        .unwrap()
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("restart-"))
-        .count();
+    // Every hop says so, and shows what the next one said.
+    let n = String::from_utf8_lossy(&second.stderr).matches("its turn goes on if this command ends").count();
     (ok, n)
 }
 
