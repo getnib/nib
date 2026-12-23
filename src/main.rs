@@ -230,7 +230,7 @@ Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in 
 
 Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
-After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
+After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> --message-file msg.md &` and message it with `nib -n <name> --message-file msg.md` (or `--message-stdin`); keep message text out of argv so a shared word cannot match another process; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
 Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. When you stop, end with one line: `next wake: in 45m (reason: ...)`. 45 minutes is the most, because your memory is free to read again for one hour; sooner only if something is due. If you are finished: `next wake: none (reason: finished)` and short notes (e.g. `.nib/agents/<name>/notes.md`). A fixed appointment may be later: nib wakes you then and you start from your notes. Never use sleep loops, cron or outside timers. End your final reply with that single visible line so the user can see it in chat:
 - `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
@@ -259,10 +259,12 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib [-n NAME] [-m MODEL] [--fresh] [--no-tools] <task|@file|->
                                                run one task and exit when it ends; `-` reads the task from stdin
   nib -p ...                                   the same, explicitly
-  nib -n <name> "task" &                       start an agent in the background
+  nib -n NAME --message-file PATH | --message-stdin
+                                               send a message read from PATH/stdin; the body stays out of argv
+  nib -n <name> --message-file msg.md &        start an agent in the background (prefer a file over inline text)
   nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set chat-scoped goal.md (+ registry)
-  nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--no-timer] [--json]
+  nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT|--reason-file PATH] [--no-timer] [--json]
                                                one-shot self-wake only (no repeatable crons; external messages auto-cancel)
   nib eta set TITLE --eta 16:30 --cost 3 [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
   nib eta close ID [--cost ACTUAL] | nib eta list [--org ORG] | nib eta
@@ -12355,7 +12357,7 @@ fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
     wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
 }
 
-/// Start one wake firing in the background: `nib -n NAME "[self-wake] ..."` with
+/// Start one wake firing in the background: `nib -n NAME @inbox/msg-<ms>.md` with
 /// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
 fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
     let dir = agents_dir_in(state_dir).join(name);
@@ -12400,7 +12402,12 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
             cmd.arg("-m").arg(m);
         }
     }
-    cmd.arg(wake_msg)
+    // Same as run_wake_wait: argv carries the inbox file, not the text.
+    let arg = match write_inbox_msg(&dir, wake_msg) {
+        Some(p) => format!("@{}", p.display()),
+        None => wake_msg.to_string(), // better a visible reason than a lost wake
+    };
+    cmd.arg(arg)
         .current_dir(rec_root.as_deref().unwrap_or(root))
         .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
         .env("NIB_WAKE_FIRE", "1")
@@ -14937,6 +14944,10 @@ struct ParsedRunArgs {
     print_mode: bool,
     /// The positional task: literal text, `@file`, or `-` for stdin.
     task: Option<String>,
+    /// `--message-file PATH`: read the message from PATH (argv carries only the path).
+    message_file: Option<String>,
+    /// `--message-stdin`: read the message from stdin (never visible in argv).
+    message_stdin: bool,
     over: Vec<(String, String)>,
 }
 
@@ -14995,6 +15006,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         fresh: false,
         print_mode: false,
         task: None,
+        message_file: None,
+        message_stdin: false,
         over: vec![],
     };
     let mut end_of_opts = false;
@@ -15038,6 +15051,30 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                     i += 1;
                     continue;
                 }
+                "--message-stdin" => {
+                    if parsed.message_stdin || parsed.message_file.is_some() {
+                        return Err("--message-stdin cannot be combined with --message-file".into());
+                    }
+                    parsed.message_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "--message-file" => {
+                    let Some(v) = args.get(i + 1) else {
+                        return Err(format!("missing value for {a}"));
+                    };
+                    if parsed.message_stdin || parsed.message_file.is_some() {
+                        return Err(
+                            "--message-file cannot be combined with --message-stdin or another --message-file".into(),
+                        );
+                    }
+                    if v.is_empty() {
+                        return Err("empty --message-file path".into());
+                    }
+                    parsed.message_file = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
                 "--no-tools" => {
                     parsed
                         .over
@@ -15046,6 +15083,19 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                     continue;
                 }
                 _ => {
+                    if let Some(v) = a.strip_prefix("--message-file=") {
+                        if parsed.message_stdin || parsed.message_file.is_some() {
+                            return Err(
+                                "--message-file cannot be combined with --message-stdin or another --message-file".into(),
+                            );
+                        }
+                        if v.is_empty() {
+                            return Err("empty --message-file path".into());
+                        }
+                        parsed.message_file = Some(v.to_string());
+                        i += 1;
+                        continue;
+                    }
                     if let Some((k, v)) = is_kv_override(a) {
                         parsed.over.push((k.to_string(), v.to_string()));
                         i += 1;
@@ -15063,6 +15113,17 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             return Err(format!("unexpected argument: {a}"));
         }
         i += 1;
+    }
+    // `--message-file PATH` / `--message-stdin` are the safe way to send a message: the body
+    // stays out of the process command line (argv carries only the path, or nothing at all).
+    if parsed.message_file.is_some() || parsed.message_stdin {
+        if parsed.task.is_some() {
+            return Err("--message-file/--message-stdin cannot be combined with a positional task".into());
+        }
+        parsed.task = Some(match (&parsed.message_file, parsed.message_stdin) {
+            (Some(p), _) => format!("@{p}"),
+            _ => "-".to_string(),
+        });
     }
     Ok(parsed)
 }
@@ -15639,6 +15700,23 @@ fn resolve_task_text(task: &str, stdin: &mut dyn Read) -> Result<String, String>
     } else {
         Ok(task.to_string())
     }
+}
+
+/// Write a message into the agent's inbox (`inbox/msg-<ms>.md`) and return its
+/// absolute path. Internal callers pass `@<path>` in argv so the message body never
+/// appears in a process command line (2026-12-22: a shared message text matched
+/// `pkill -f` and killed every agent).
+fn write_inbox_msg(dir: &Path, body: &str) -> Option<PathBuf> {
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).ok()?;
+    let p = inbox.join(format!("msg-{}.md", now_ms()));
+    fs::write(&p, body).ok()?;
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        env::current_dir().ok()?.join(p)
+    };
+    Some(abs)
 }
 
 /// Ping a running agent: append one user message to its transcript under the
@@ -16368,6 +16446,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut at_arg: Option<String> = None;
     let mut in_arg: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut reason_file: Option<String> = None;
     let mut positional_reason: Vec<String> = Vec::new();
     let mut clear = false;
     let mut no_timer = false;
@@ -16393,6 +16472,11 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             i += 1;
             continue;
         }
+        if let Some(v) = a.strip_prefix("--reason-file=") {
+            reason_file = Some(v.to_string());
+            i += 1;
+            continue;
+        }
         if let Some(v) = a.strip_prefix("--name=") {
             name = v.to_string();
             i += 1;
@@ -16400,7 +16484,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
         match a.as_str() {
             "-h" | "--help" => {
-                outln!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
+                outln!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text> | --reason-file <path>] [--no-timer] [--json] [reason]");
                 outln!();
                 outln!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
                 outln!("Any incoming external message cancels a pending wake automatically.");
@@ -16432,6 +16516,13 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                     return fail(&format!("missing value for {a}"));
                 };
                 reason = Some(v.clone());
+                i += 2;
+            }
+            "--reason-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("missing value for --reason-file");
+                };
+                reason_file = Some(v.clone());
                 i += 2;
             }
             "--clear" => {
@@ -16469,6 +16560,20 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     }
     if let Err(e) = validate_agent_name(&name) {
         return fail(&e);
+    }
+    if let Some(rf) = reason_file {
+        if reason.is_some() {
+            return fail("--reason-file cannot be combined with --reason");
+        }
+        match fs::read_to_string(&rf) {
+            Ok(t) => {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    reason = Some(t);
+                }
+            }
+            Err(e) => return fail(&format!("cannot read --reason-file {rf}: {e}")),
+        }
     }
     if reason.is_none() && !positional_reason.is_empty() {
         reason = Some(positional_reason.join(" "));
@@ -16636,8 +16741,18 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
             cmd.arg("-m").arg(m);
         }
     }
-    cmd.arg(&wake_msg)
-        .current_dir(root)
+    // The wake text goes into the agent's inbox; argv carries only the file path
+    // (or `-` with the text on stdin if the file cannot be written).
+    let inbox_msg = write_inbox_msg(&dir, &wake_msg).or_else(|| {
+        let p = env::temp_dir().join(format!("nib-wake-msg-{}.md", now_ms()));
+        fs::write(&p, &wake_msg).ok().map(|_| p)
+    });
+    if let Some(p) = &inbox_msg {
+        cmd.arg(format!("@{}", p.display()));
+    } else {
+        cmd.arg("-").stdin(Stdio::piped());
+    }
+    cmd.current_dir(root)
         .env("NIB_ROOT", root)
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
@@ -16657,10 +16772,20 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     } else {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    match cmd.status() {
-        Ok(st) => st.code().unwrap_or(0),
-        Err(_) => 1,
-    }
+    let code = if inbox_msg.is_some() {
+        match cmd.status() {
+            Ok(st) => st.code().unwrap_or(0),
+            Err(_) => 1,
+        }
+    } else if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(wake_msg.as_bytes());
+        }
+        child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
+    } else {
+        1
+    };
+    code
 }
 
 fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
@@ -18957,6 +19082,24 @@ print(json.dumps(out))
     }
 
     #[test]
+    fn test_write_inbox_msg_keeps_body_out_of_argv() {
+        let tmp = TempDir::new("inbox-msg");
+        let dir = tmp.0.join("agents").join("worker");
+        let body = "close chromium tabs";
+        let p = write_inbox_msg(&dir, body).expect("inbox message written");
+        assert!(p.is_absolute(), "path must be absolute: {p:?}");
+        assert!(p.starts_with(dir.join("inbox")), "under inbox/: {p:?}");
+        assert!(
+            p.file_name().and_then(|f| f.to_str()).unwrap_or("").starts_with("msg-"),
+            "msg-<ts>.md name: {p:?}"
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        // The argv form `@<path>` carries only the path, never the body.
+        let argv = format!("-n worker @{}", p.display());
+        assert!(!argv.contains(body));
+    }
+
+    #[test]
     fn test_parse_run_args_and_resolve_task() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
 
@@ -18978,6 +19121,8 @@ print(json.dumps(out))
                 fresh: true,
                 print_mode: false,
                 task: Some("fix tests".into()),
+                message_file: None,
+                message_stdin: false,
                 over: vec![
                     ("model".into(), "gpt-6.2-astra".into()),
                     ("model_extra".into(), "1".into())
@@ -18994,6 +19139,8 @@ print(json.dumps(out))
                 fresh: false,
                 print_mode: false,
                 task: None,
+                message_file: None,
+                message_stdin: false,
                 over: vec![]
             }
         );
@@ -19018,6 +19165,28 @@ print(json.dumps(out))
 
         let with_file = parse_run_args(&s(&["@prompt.md"])).unwrap();
         assert_eq!(with_file.task.as_deref(), Some("@prompt.md"));
+
+        // --message-file / --message-stdin: the body lives in a file or stdin, never in argv.
+        let mf = parse_run_args(&s(&["-n", "worker", "--message-file", "/tmp/msg.md"])).unwrap();
+        assert_eq!(mf.task.as_deref(), Some("@/tmp/msg.md"));
+        assert_eq!(mf.message_file.as_deref(), Some("/tmp/msg.md"));
+        assert!(!mf.message_stdin);
+        let mf_eq = parse_run_args(&s(&["--message-file=/tmp/msg.md"])).unwrap();
+        assert_eq!(mf_eq.task.as_deref(), Some("@/tmp/msg.md"));
+        let ms = parse_run_args(&s(&["-n", "worker", "--message-stdin"])).unwrap();
+        assert_eq!(ms.task.as_deref(), Some("-"));
+        assert!(ms.message_stdin);
+        assert!(parse_run_args(&s(&["--message-file", "/tmp/a", "inline text"])).is_err());
+        assert!(parse_run_args(&s(&["--message-stdin", "inline text"])).is_err());
+        assert!(parse_run_args(&s(&["--message-stdin", "--message-file", "/tmp/a"])).is_err());
+        assert_eq!(
+            parse_run_args(&s(&["--message-file"])).unwrap_err(),
+            "missing value for --message-file"
+        );
+        assert_eq!(
+            parse_run_args(&s(&["--message-file="])).unwrap_err(),
+            "empty --message-file path"
+        );
 
         assert_eq!(
             parse_run_args(&s(&["-d", "go"])).unwrap_err(),
@@ -24774,7 +24943,22 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             logged.contains("-n timertest"),
             "expected -n timertest, got: {logged}"
         );
-        assert!(logged.contains("[self-wake] fast fire"), "got: {logged}");
+        // Regression (2026-12-22): the self-wake message body must NOT be in the child's argv
+        // (a shared word in argv let `pkill -f` kill every agent). argv carries only @path.
+        assert!(
+            !logged.contains("fast fire"),
+            "self-wake message body leaked into child argv: {logged}"
+        );
+        let at = logged
+            .split_whitespace()
+            .find(|w| w.starts_with('@'))
+            .unwrap_or_else(|| panic!("expected @<inbox file> arg, got: {logged}"));
+        assert!(
+            at.contains("/inbox/msg-") && at.ends_with(".md"),
+            "expected inbox/msg-<ts>.md path, got: {at}"
+        );
+        let body = fs::read_to_string(at.trim_start_matches('@')).unwrap();
+        assert_eq!(body, "[self-wake] fast fire");
 
         // 3. Stale/cancelled token in run_wake_wait must NOT fire (zero duplicate turns)
         let _ = fs::remove_file(&log_file);
@@ -28278,12 +28462,17 @@ Keep builds green.
         let mut fired = String::new();
         for _ in 0..100 {
             fired = fs::read_to_string(&args_file).unwrap_or_default();
-            if fired.contains("[self-wake] do thing") {
+            if fired.contains(".md") {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(fired.trim(), "-n woken [self-wake] do thing", "launcher args: {fired:?}");
+        let file = fired
+            .trim()
+            .strip_prefix("-n woken @")
+            .unwrap_or_else(|| panic!("launcher args: {fired:?}"));
+        assert!(!file.contains(' '), "launcher args: {fired:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), "[self-wake] do thing");
     }
 
     fn cold_agent(tag: &str, cfg: Value, idle_ms: u64) -> (std::path::PathBuf, Agent) {
