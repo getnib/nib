@@ -383,12 +383,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `step_turns` | `0` (off) | Pause the run cleanly (exit 0, status `stopped` reason `step_turns`) after N turns, so a caller can inspect or edit the transcript before the next run |
 | `tail_effort`, `tail_effort_turn` | `""`, `0` (off) | After turn `N`, use `tail_effort` as the reasoning effort for the rest of the run when it is higher than `reasoning_effort` |
 | `send_reasoning` | auto (on for interleaved-reasoning hosts) | Send assistant `reasoning_content` back on later requests: `true`/`false`, or `on`/`off` |
-| `codex_direct` | on (`"off"`/`false` disables) | For `codex/*`, call the Codex Responses API directly with the signed-in Codex credentials instead of the `codex` CLI; falls back to the CLI on auth/transport errors (`codex_direct_fallback`); also `NIB_CODEX_DIRECT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_responses_url` | `https://chatgpt.com/backend-api/codex/responses` | Endpoint for direct `codex/*` calls (default, or `NIB_CODEX_RESPONSES_URL` when set) (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `codex_auth_json_path` | `$CODEX_AUTH_JSON_PATH`, `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` | Where the Codex CLI stores its sign-in, read for direct `codex/*` calls (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
-| `agy_persistent` | on (`"off"`/`false` disables) | Keep one persistent `agy` process per agent across turns instead of starting a new process each turn; also `NIB_AGY_PERSISTENT=0` (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `sail_max_images` | `6` | For Sail, send only the newest N images in the conversation; older ones become a short text note |
-| `sub_cli_cmd` | `null` | Override the argv used to run subscription CLI backends (`claude/*`, `agy/*`, `codex/*`) — for wrappers and tests (legacy: `codex/*`/`agy/*` subscription backends were removed in v0.3.6) |
 | `model_prices` | `{}` | Per-model price overrides for the meter: `{"<model>": {"in": 0.05, "cached": 0.0, "out": 0.15}}` (or `price_in_per_m` / `price_cached_per_m` / `price_out_per_m`) |
 
 If `.nib/prompt.md` exists, it replaces the built-in system prompt.

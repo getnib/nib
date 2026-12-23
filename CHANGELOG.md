@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Unreachable code removed:** the claude/agy/codex command-line backends were refused since 2026-12-20 and could no longer be reached; their code and tests are gone. No change in behaviour: the model ids are refused with the same message.
 - **First start offers only models that work:** the model picker still listed signed-in Claude Code, Antigravity and Codex models first, although nib refuses them since v0.3.6. Pressing Enter saved such a model and every later run failed. They are no longer offered.
 
 ## v0.3.22 (2026-12-23)
