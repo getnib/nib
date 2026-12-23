@@ -5,6 +5,7 @@
 ## v0.3.24 (not released)
 
 - **A message that arrives during a step stands after it:** it used to be filed in front of the step, and the model often took it as dealt with (six messages at once, first step a tool call: 100 of 144 unanswered in 0.3.22, now 0 of 144). One line per batch names the first message still unanswered; a finished order whose answer was cut out of the memory does not count as open. A call is no longer written down twice when a message comes while its command runs, and doubled calls in older transcripts are sent once (#12).
+- **Updating nib no longer loses the waiting wakes of agents started by nib 0.3.22 or older** (Linux). While such an old program runs, a link `nib (deleted)` may stand beside `nib`; nib removes it when the last one has ended (#10).
 
 ## v0.3.23 (2026-12-23)
 
