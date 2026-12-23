@@ -6539,7 +6539,7 @@ const COLD_WAKE_KEEP_TOKENS: usize = 60_000;
 const COLD_WAKE_MESSAGES_CHARS: usize = 32_000;
 const COLD_WAKE_MESSAGE_CHARS: usize = 1_500;
 const EARLIER_HEAD: &str = "[earlier messages to you, oldest first, shortened by nib; orders and rules in them still hold unless a later message changed them]";
-const EARLIER_SEP: &str = "\n\n---\n";
+const EARLIER_SEP: &str = "\n\n[--- next earlier message ---]\n";
 
 /// Size of a message as the model reads it: an image is some 1,500 tokens, not its base64 text.
 fn read_chars(m: &Value) -> usize {
@@ -6556,31 +6556,32 @@ fn read_chars(m: &Value) -> usize {
 /// first. An agent can search the saved transcript for a path it misses, but not for an order it no
 /// longer knows it was given. The block of an earlier cut is carried on.
 fn earlier_messages(dropped: &[Value]) -> Option<String> {
+    const OWN: [&str; 6] = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut size = 0usize;
-    for m in dropped.iter().rev().filter(|m| m["role"] == "user") {
-        let Some(text) = m["content"].as_str() else {
-            continue; // an image
+    'all: for m in dropped.iter().rev().filter(|m| m["role"] == "user") {
+        // Of a message with a picture, its text.
+        let text = match m["content"].as_array() {
+            Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            None => m["content"].as_str().unwrap_or("").to_string(),
         };
-        let parts: Vec<&str> = match text.strip_prefix(EARLIER_HEAD) {
+        let earlier = text.strip_prefix(EARLIER_HEAD);
+        let parts: Vec<&str> = match earlier {
             Some(rest) => rest.split(EARLIER_SEP).collect(),
-            None => vec![text],
+            None if OWN.iter().any(|p| text.trim_start().starts_with(p)) => continue,
+            None => vec![&text],
         };
         for t in parts.into_iter().rev().map(str::trim).filter(|t| !t.is_empty()) {
-            let own = ["[nib]", "[nib WARNING]", "[nib CRITICAL]", "[self-wake]", "[wake]", "[advise]"];
-            if own.iter().any(|p| t.starts_with(p)) || !seen.insert(truncate_head(t, 300).to_string()) {
+            let short = if earlier.is_some() { t.to_string() } else { truncate(t, COLD_WAKE_MESSAGE_CHARS) };
+            if !seen.insert(short.clone()) {
                 continue;
             }
-            let short = truncate(t, COLD_WAKE_MESSAGE_CHARS);
             size += short.len();
             if size > COLD_WAKE_MESSAGES_CHARS {
-                break;
+                break 'all;
             }
             out.push(short);
-        }
-        if size > COLD_WAKE_MESSAGES_CHARS {
-            break;
         }
     }
     if out.is_empty() {
@@ -26846,6 +26847,33 @@ Keep builds green.
         a.handoff_transcript(COLD_WAKE_KEEP_TOKENS * 4, Some((61, "x".into())));
         assert_eq!((count(&a, "RULE: at most 2 at a time"), count(&a, "RULE: box nine stays off")), (1, 1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn earlier_messages_keep_pictures_text_lines_and_near_twins() {
+        let user = |c: Value| json!({"role": "user", "content": c});
+        let head = "Rules for the night. ".repeat(30);
+        let dropped = [
+            user(json!(format!("{head}Box one stays off."))),
+            user(json!(format!("{head}Box two stays off."))),
+            user(json!([{"type": "text", "text": "ORDER with a picture"}, {"type": "image_url", "image_url": {"url": "data:,"}}])),
+            user(json!("before the line\n\n---\n[nib] quoted: keep the box")),
+            user(json!("[self-wake] look again")),
+            user(json!([{"type": "text", "text": "[nib] image(s) from view_image:"}, {"type": "image_url", "image_url": {"url": "data:,"}}])),
+        ];
+        let once = earlier_messages(&dropped).unwrap();
+        // A second cut finds the block of the first one, and a newer copy of one message.
+        let twice = earlier_messages(&[user(json!(once)), dropped[2].clone()]).unwrap();
+        for (cut, text) in [("first", &once), ("second", &twice)] {
+            for t in ["Box one stays off.", "Box two stays off.", "ORDER with a picture", "before the line", "[nib] quoted: keep the box"] {
+                assert_eq!(text.matches(t).count(), 1, "{cut} cut: {t}: {text}");
+            }
+            assert!(!text.contains("look again") && !text.contains("view_image"), "{text}");
+        }
+        assert!(once.find("Box one") < once.find("Box two"), "oldest first");
+        // A long message is shortened once, not again at each cut.
+        let long = earlier_messages(&[user(json!(format!("START {} END", "x".repeat(9_000))))]).unwrap();
+        assert_eq!(earlier_messages(&[user(json!(long))]).unwrap(), long);
     }
 
     #[test]

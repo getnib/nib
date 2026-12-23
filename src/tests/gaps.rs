@@ -258,7 +258,7 @@ fn a_refused_cross_box_message_is_a_failure() {
             }
             thread::sleep(Duration::from_millis(20));
         });
-        assert_eq!(deliver_to_owner_box(&tmp.0, "far", "sb_far", "hello", None, "sb_here"), code);
+        assert_eq!(deliver_to_owner_box(&tmp.0, "far", "sb_far", "hello", None, "sb_here", None), code);
         relay.join().unwrap();
     }
 }
