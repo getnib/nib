@@ -1,0 +1,90 @@
+#![cfg(unix)]
+//! A message to a stopped or crashed agent goes through the launcher it last ran under.
+//! That hop must happen at most once.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::process::Command;
+use std::time::Duration;
+
+/// One test at a time: a script being written while another test forks is "Text file busy".
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn root(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("nib-launcher-it-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join(".nib")).unwrap();
+    script(
+        &d.join("model"),
+        r#"cat >/dev/null; printf '%s' '{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done\n\nnext wake: none (reason: finished)"}}],"usage":{}}'"#,
+    );
+    d
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn nib(root: &Path, bin: &Path, wake_bin: Option<&Path>, args: &[&str]) -> std::process::Output {
+    let mut c = Command::new(bin);
+    c.args(args).current_dir(root).env("HOME", root).env("NIB_ROOT", root);
+    c.env("NIB_MODEL", "mock").env("NIB_MODEL_CMD", root.join("model"));
+    for k in ["NIB_STATE_DIR", "NIB_AGENT", "NIB_RESTARTED", "NIB_WAKE_FIRE", "NIB_WAKE_BIN"] {
+        c.env_remove(k);
+    }
+    if let Some(w) = wake_bin {
+        c.env("NIB_WAKE_BIN", w);
+    }
+    c.output().unwrap()
+}
+
+/// Send a second message from a shell without NIB_WAKE_BIN; returns (delivered, restarts).
+fn second_message(root: &Path, launcher: &Path) -> (bool, usize) {
+    let bin = Path::new(env!("CARGO_BIN_EXE_nib"));
+    let first = nib(root, launcher, Some(launcher), &["-n", "t", "first"]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    nib(root, bin, None, &["-n", "t", "SECOND"]);
+    let dir = root.join(".nib/agents/t");
+    let answered = || {
+        let ev = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        ev.lines().filter(|l| l.contains("\"kind\":\"stop\"")).count() >= 2
+    };
+    for _ in 0..60 {
+        if answered() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ok = answered();
+    let _ = std::fs::remove_file(launcher); // ends a runaway chain: a missing launcher is not used
+    std::thread::sleep(Duration::from_millis(300));
+    let n = std::fs::read_dir(dir.join("out"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("restart-"))
+        .count();
+    (ok, n)
+}
+
+#[test]
+fn plain_binary_as_launcher_restarts_once() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("plain");
+    let launcher = root.join("nib-bin");
+    std::fs::copy(env!("CARGO_BIN_EXE_nib"), &launcher).unwrap();
+    assert_eq!(second_message(&root, &launcher), (true, 1), "(delivered, restarts)");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wrapper_that_sets_another_wake_bin_restarts_once() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("wrapper");
+    let launcher = root.join("wrapper");
+    let bin = env!("CARGO_BIN_EXE_nib");
+    // First run records `launcher`; from then on the wrapper names another program.
+    script(&launcher, &format!("[ -f \"$HOME/again\" ] && export NIB_WAKE_BIN=/bin/true; touch \"$HOME/again\"\nexec {bin} \"$@\""));
+    assert_eq!(second_message(&root, &launcher), (true, 1), "(delivered, restarts)");
+    let _ = std::fs::remove_dir_all(&root);
+}
