@@ -1574,6 +1574,33 @@ impl Flock {
     }
 }
 
+/// The right to run agent `dir`, held by its process from before the start until it exits.
+/// `is_running` alone leaves a gap: a process shows in the registry only after its first save, so
+/// two messages at the same moment used to start two processes. Waits while another process holds
+/// the lock but is not (or no longer) registered; None = that process is running now, or the lock
+/// cannot be used, and the caller goes on by the registry.
+fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> Option<Flock> {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("run.lock"))
+        .ok()?;
+    for _ in 0..200 {
+        match f.try_lock_exclusive() {
+            Ok(()) => return Some(Flock(f)),
+            Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
+            Err(_) => return None, // a file system without locks
+        }
+        if running() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
 impl Drop for Flock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -16154,6 +16181,12 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
     }
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
+    let _run_lock = if parsed.name_explicit && fs::create_dir_all(&dir).is_ok() {
+        acquire_run_lock(&dir, &|| is_running(&state_dir.join("agents.jsonl"), &name))
+    } else {
+        None
+    };
     // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
     if is_running(&state_dir.join("agents.jsonl"), &name) {
         if parsed.fresh {
