@@ -101,9 +101,11 @@ fn the_launcher_gets_the_place_and_options_and_the_sender_the_exit_code() {
     let b = Place::new("place");
     let launcher = b.0.join("launcher");
     script(&launcher, r#"printf '%s|' "$PWD" "$NIB_ROOT" "$NIB_STATE_DIR" "$NIB_WAKE_BIN" "$*" > "$HOME/called"; exit 3"#);
-    let (root, state) = (b.0.join("project"), b.0.join("elsewhere"));
+    let (root, state) = (b.0.join("project"), b.0.join(".nib"));
     fs::create_dir_all(&root).unwrap();
-    b.register(serde_json::json!({"launcher": launcher, "root": root, "state_dir": state}));
+    let start = serde_json::json!({"state_dir": state, "set": {}, "env": {"NIB_ROOT": root, "NIB_WAKE_BIN": launcher}});
+    fs::write(b.dir().join("start.json"), start.to_string()).unwrap();
+    b.register(serde_json::json!({}));
     let out = b.nib(&["-p", "-n", "t", "question"]).output().unwrap();
     let called = b.read("called");
     let got: Vec<&str> = called.split('|').collect();
@@ -184,7 +186,9 @@ fn a_wake_carries_the_model_the_agent_was_started_with() {
     let b = Place::new("model");
     let bin = b.0.join("fake-nib");
     // It says that the agent has started, or the timer tries again for an hour.
-    script(&bin, r#"printf '%s\n' "$*" >> "$HOME/called"; echo '{"kind":"start"}' >> "$HOME/.nib/agents/t/events.jsonl""#);
+    script(&bin, r#"printf '%s %s\n' "$NIB_MODEL" "$*" >> "$HOME/called"; echo '{"kind":"start"}' >> "$HOME/.nib/agents/t/events.jsonl""#);
+    let start = serde_json::json!({"state_dir": b.0.join(".nib"), "set": {}, "env": {"NIB_ROOT": b.0, "NIB_WAKE_BIN": bin, "NIB_MODEL": "only-by-option"}});
+    fs::write(b.dir().join("start.json"), start.to_string()).unwrap();
     fs::write(b.dir().join("meta.json"), r#"{"status":"stopped","model":"only-by-option"}"#).unwrap();
     b.register(serde_json::json!({}));
     let state = b.0.join(".nib");
@@ -193,12 +197,13 @@ fn a_wake_carries_the_model_the_agent_was_started_with() {
     for args in [&timer[..], &["__reap"]] {
         let _ = fs::remove_file(b.0.join("called"));
         b.wake(now_ms() - 1000);
-        let out = b.nib(args).env("NIB_WAKE_BIN", &bin).output().unwrap();
+        // The model of the shell that fires the wake is another one.
+        let out = b.nib(args).env("NIB_MODEL", "of-this-shell").output().unwrap();
         assert!(out.status.success(), "{}", text(&out));
         // The reaper also starts the timer for a second try.
-        let woken = || b.read("called").lines().find(|l| l.starts_with("-n t ")).map(String::from);
+        let woken = || b.read("called").lines().find(|l| l.contains(" -n t ") && !l.contains("__wake-wait")).map(String::from);
         until("the wake", || woken().is_some());
-        assert!(woken().unwrap().contains("-m only-by-option"), "{}: {}", args[0], b.read("called"));
+        assert!(woken().unwrap().starts_with("only-by-option "), "{}: {}", args[0], b.read("called"));
     }
 }
 
