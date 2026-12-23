@@ -164,6 +164,15 @@ fn a_wake_used_up_before_the_first_call_is_made_good_once_and_no_other() {
     h.fired(31, json!({}));
     fs::write(h.dir.join(".nib/agents/w/out/nib.log"), "message kept, delivered later\n").unwrap();
     assert_eq!(h.after_another_call(), 1, "taken by a launcher");
+    // A launcher that waits for a free seat and says nothing: the old timer lives until it ends.
+    h.fired(31, json!({}));
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "sleep 60; :", "nib", "__wake-wait", "--dir"]).arg(h.dir.join(".nib")).args(["-n", "w"]);
+    let mut timer = c.spawn().unwrap();
+    let starts = h.after_another_call();
+    let _ = timer.kill();
+    let _ = timer.wait();
+    assert_eq!(starts, 1, "a silent launcher is still at work");
 
     h.fired(31, json!({}));
     let mut calls: Vec<Child> = (0..5)

@@ -11591,7 +11591,8 @@ fn reap_stale_agents_with(
         }
         let dir = agents_dir_in(state_dir).join(name);
         let Some(wake) = read_wake_state(&dir) else {
-            if entry["status"] != "running" && wake_lost_to_update(&dir, now).is_some() {
+            // A launcher may wait without a word, for a free seat: its old timer lives as long as it does.
+            if entry["status"] != "running" && wake_lost_to_update(&dir, now).is_some() && !wake_wait(state_dir, name) {
                 // Two calls of nib at once: the event makes sure that only one of them takes it.
                 let lost = Flock::acquire(&dir.join(WAKE_LOCK)).ok().and_then(|_lock| {
                     let reason = wake_lost_to_update(&dir, now)?;
