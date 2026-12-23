@@ -2461,7 +2461,7 @@ fn store_wake_later(root: &Path, state_dir: &Path, name: &str, at_ms: u64, reaso
     if cfg!(test) {
         return; // the test binary is not nib
     }
-    let Ok(exe) = env::current_exe() else {
+    let Some(exe) = own_exe() else {
         return;
     };
     let mut cmd = Command::new(exe);
