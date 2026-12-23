@@ -7203,8 +7203,9 @@ impl Agent {
             return true;
         }
         // Messages that came while the model wrote its answer: it did not know them, so they go after
-        // it. Before it they would look dealt with.
-        if self.pending.first().is_some_and(|m| m["role"] == "assistant") {
+        // it. Before it they would look dealt with. A line of nib's own, such as a reminder, can stand
+        // before the answer.
+        if self.pending.iter().any(|m| m["role"] == "assistant") {
             let (known, before) = (self.msgs.len() - self.pending.len(), self.disk.clone());
             if let Ok(n @ 1..) = self.file_arrived_last() {
                 let now = self.disk.clone();

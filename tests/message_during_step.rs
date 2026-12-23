@@ -95,6 +95,22 @@ fn a_message_during_the_model_call_stands_after_the_step() {
     assert_eq!(h.transcript(), ["A", "call", "result out", "B", "C", "done"]);
 }
 
+/// The same when nib has added a line of its own to the request, here the reminder about the last stop.
+#[test]
+fn a_message_during_a_call_with_a_reminder_stands_after_the_step() {
+    let h = Home::new("reminder", "echo out", "1");
+    fs::create_dir_all(h.dir.join(".nib/agents/a")).unwrap();
+    fs::write(h.dir.join(".nib/agents/a/advise_state.json"), r#"{"wake_reminder":true}"#).unwrap();
+    let mut run = h.nib("A");
+    h.wait("req-1");
+    let reminder = h.request(1)[1].clone();
+    assert!(reminder.starts_with("[wake] "), "{reminder}");
+    assert!(h.nib("B").wait().unwrap().success());
+    assert!(run.wait().unwrap().success());
+    assert_eq!(h.request(2), ["A", &reminder, "call", "result out", "B"]);
+    assert_eq!(h.transcript(), ["A", &reminder, "call", "result out", "B", "done"]);
+}
+
 #[test]
 fn a_message_during_the_tool_stands_after_its_result() {
     let h = Home::new("tool", "touch tool-runs; sleep 1; echo out", "0");
