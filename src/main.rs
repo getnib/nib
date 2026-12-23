@@ -10733,9 +10733,25 @@ impl Agent {
         // The tail can start in the middle of a tool call pair; repair it
         // before it is persisted so transcript.jsonl itself is never orphaned.
         sanitize_orphan_tool_pairs(&mut new_msgs);
+        // The file may have grown since it was last read: a message sent meanwhile is kept, and an
+        // edit by someone else wins over the cut (it is adopted at the next step).
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let now_on_disk = fs::read_to_string(self.dir.join(TRANSCRIPT)).unwrap_or_default();
+        if !now_on_disk.is_empty() && now_on_disk != self.disk {
+            match now_on_disk.strip_prefix(self.disk.as_str()).map(parse_transcript) {
+                Some(Ok(arrived)) => new_msgs.extend(arrived),
+                _ => {
+                    self.event("handoff_skipped", json!({"reason": "transcript edited meanwhile"}));
+                    return;
+                }
+            }
+        }
         self.msgs = new_msgs;
         self.disk = transcript_to_jsonl(&self.msgs);
         write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
+        // Messages not saved yet are in the new file already; saving them again would double them.
+        self.pending.clear();
+        self.last_good_len = None;
         self.ctx = (size / 4) as u64;
         self.compacted_since_usage = true;
         self.event(
@@ -28324,6 +28340,38 @@ Keep builds green.
         assert!(fs::read_to_string(dir.join("events.jsonl"))
             .unwrap()
             .contains("cold_wake_compact"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_or_edit_that_arrives_during_the_cut_is_kept() {
+        let (dir, mut a) = cold_agent("cut-ping", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        send_ping(&dir, None, "PING: stop, wrong account").unwrap(); // after the last read of the file
+        assert!(a.compact_before_cold_read(last));
+        assert!(transcript_to_jsonl(&a.msgs).contains("PING: stop, wrong account"));
+        assert!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap().contains("PING: stop, wrong account"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut a) = cold_agent("cut-edit", json!({}), 61 * 60_000);
+        let edited = json!({"role": "user", "content": "EDITED BY HAND"}).to_string() + "\n";
+        fs::write(dir.join(TRANSCRIPT), &edited).unwrap();
+        a.compact_before_cold_read(last);
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), edited, "the edit wins");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_not_saved_yet_is_not_doubled_by_a_handoff() {
+        let (dir, mut a) = cold_agent("cut-pending", json!({"context_window": 40_000}), 0);
+        a.push_msg(json!({"role": "user", "content": "[advise] condition met: once"}));
+        a.ctx = 50_000;
+        assert!(a.auto_handoff_if_over_cap());
+        a.push_msg(json!({"role": "assistant", "content": "ok"}));
+        assert!(a.sync_transcript());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert_eq!(disk.matches("[advise] condition met: once").count(), 1);
+        assert_eq!(disk, transcript_to_jsonl(&a.msgs), "file and memory agree");
         let _ = fs::remove_dir_all(&dir);
     }
 
