@@ -469,3 +469,86 @@ fn a_woken_agent_does_not_pass_the_mark_of_its_wake_on() {
     h.wait("the turn", || h.count("env") == 1);
     assert_eq!(fs::read_to_string(h.dir.join("env")).unwrap(), "[]\n");
 }
+
+/// An update puts a new file in the place of the running one. The timer started before it still
+/// wakes the agent: `mv` as in install.sh, and with no launcher that would find nib by its name.
+#[test]
+fn a_replaced_binary_does_not_lose_the_wake() {
+    let h = Home::new("update");
+    let nib = h.dir.join("bin/nib");
+    fs::create_dir_all(h.dir.join("bin")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_nib"), &nib).unwrap();
+    let run = |args: &[&str]| {
+        let own = h.nib(args);
+        let mut c = Command::new(&nib);
+        c.args(args).current_dir(h.dir.join("home")).env_clear();
+        c.envs(own.get_envs().filter_map(|(k, v)| Some((k, v?)))).env("PATH", "/usr/bin:/bin").env_remove("NIB_WAKE_BIN");
+        assert!(c.status().unwrap().success(), "{args:?}");
+    };
+    // The agent may know the launcher from its first turn; here there is none.
+    for f in ["home/.nib/agents.jsonl", "home/.nib/agents/a/start.json"] {
+        let p = h.dir.join(f);
+        if let Ok(t) = fs::read_to_string(&p) {
+            fs::write(&p, t.replace(&h.dir.join("launcher").display().to_string(), "")).unwrap();
+        }
+    }
+    run(&["wake", "-n", "a", "--in", "2s", "--reason", "look again"]);
+    fs::copy(env!("CARGO_BIN_EXE_nib"), h.dir.join("bin/new")).unwrap();
+    fs::rename(h.dir.join("bin/new"), &nib).unwrap();
+    h.wait("the turn", || h.count("calls") == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((h.count("calls"), h.told()), (1, 1));
+    assert!(!h.agent("wake.json").exists());
+}
+
+/// Agent `a` whose model never writes a `next wake:` line; the next call returns the tool call in
+/// the file `tool`, if there is one.
+fn without_wake_line(tag: &str) -> Home {
+    let h = Home::new(tag);
+    let d = h.dir.display();
+    h.set("reply", r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"All done."}}],"usage":{}}"#);
+    script(
+        &h.dir.join("model"),
+        &format!("cat >/dev/null\necho call >>{d}/calls\nif [ -e {d}/tool ]; then mv {d}/tool {d}/used; cat {d}/used; else cat {d}/reply; fi"),
+    );
+    h
+}
+
+#[test]
+fn nib_sets_no_wake_of_its_own_unless_asked() {
+    let h = without_wake_line("own-off");
+    let o = h.nib(&["-n", "a", "a task"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(h.count("calls"), 1, "no reminder");
+    assert!(!h.agent("wake.json").exists());
+}
+
+/// Switched on, nib wakes an agent that names no wake after 45 minutes and says so. It sets the
+/// next one only when the agent worked after that wake; else it would go on for ever.
+#[test]
+fn nib_s_own_wake_is_shown_and_ends_when_there_is_no_work() {
+    let h = without_wake_line("own-on");
+    let on = |args: &[&str]| {
+        let o = h.nib(args).env("NIB_REQUIRE_WAKE_DECISION", "1").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let said = on(&["-n", "a", "a task"]);
+    assert_eq!(h.count("calls"), 2, "one reminder");
+    assert!(said.contains("nib wakes a at "), "{said}");
+    let reason = || {
+        let w: Value = serde_json::from_str(&fs::read_to_string(h.agent("wake.json")).ok()?).ok()?;
+        w["reason"].as_str().map(String::from)
+    };
+    let own = reason().expect("a wake");
+    // The same wake, due now. The agent works, then still names no wake.
+    h.set("tool", r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]}}],"usage":{}}"#);
+    on(&["wake", "-n", "a", "--in", "1s", "--reason", &own]);
+    h.wait("the turn with work", || h.events("stop").len() == 3);
+    assert_eq!((h.count("calls"), reason()), (5, Some(own.clone())), "work, reply, reminder; set again");
+    // Due again, and now there is nothing to do.
+    on(&["wake", "-n", "a", "--in", "1s", "--reason", &own]);
+    h.wait("the idle turn", || h.events("stop").len() == 4);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((h.count("calls"), reason()), (7, None), "not set again");
+}

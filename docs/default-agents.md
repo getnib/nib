@@ -37,13 +37,8 @@ Concepts are files and conventions. None of them is a command.
 
 Public API list prices (`$ / 1M` tokens: uncached input / cached read / cache write / output):
 
-- `claude/*` (Claude subscription): `claude-fable-5-2` (`$8 / $0.20 / $10–$16 / $40`), `claude-opus-5-5` (`$4 / $0.20 / $5–$8 / $20`), `claude-sonnet-5-5` (`$2 / $0.20 / $2.50–$4 / $10`).
-- `codex/*` (OpenAI/ChatGPT subscription): `gpt-6.3-astra` / `gpt-6.2-astra` (`$8 / $0.40 / $8 / $40`; >272K `$16 / $0.80 / $60`), `gpt-6-astra` (`$10 / $1.00 / $10 / $50`; >272K `$20 / $2.00 / $75`).
-- `agy/*` (Gemini/Antigravity subscription): `gemini-4-neon` (`$3 / $0.15 / $3 / $15`), `gemini-4-carbon` / `argon` (`$2 / $0.10 / $2 / $10`).
-- `glm/*` (Z.ai/GLM subscription): `glm-5.4` / `glm-5.3-flash` (`$0.50 / $0.05 / $0.50 / $2.00`).
+- `glm`: `glm-5.4` / `glm-5.3-flash` (`$0.50 / $0.05 / $0.50 / $2.00`).
 - `deepseek`: `deepseek-chat` / `reasoner` (`$0.28 / $0.028 / $0.28 / $0.42`).
-
-Subscription backends (`claude/*`, `codex/*`, `agy/*`, `glm/*`) incur `$0` marginal API charge on an active subscription (bounded by weekly/5h caps), while `meta.json` tracks exact equivalent API spend (`api_cost_usd`).
 
 **Prompt Cache TTL & How It Works:**
 - **The prompt cache lasts 1 hour.** Memory read again within an hour is free, however long it is. Every cut makes the rest be read as new once (full input price).
