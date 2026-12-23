@@ -123,9 +123,10 @@ fn the_sender_still_gets_everything() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = root("reply", 0);
     std::fs::create_dir_all(root.join("sub")).unwrap();
-    // The first call uses a tool: its line on stderr is the progress a person sees, and it shows the folder.
-    let call = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd > $NIB_ROOT/where; sleep 2\"}"}}]}}],"usage":{}}"#;
-    script(&root.join("model"), &format!("if grep -q '\"role\":\"tool\"'; then printf '%s' '{DONE}'; else printf '%s' '{call}'; fi"));
+    std::fs::write(root.join("sub/AGENTS.md"), "RULE-OF-SUB\n").unwrap();
+    // The first call uses a tool: its line on stderr is the progress a person sees.
+    let call = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sleep 2; echo progress\"}"}}]}}],"usage":{}}"#;
+    script(&root.join("model"), &format!("cat > \"$NIB_ROOT/req\"; if grep -q '\"role\":\"tool\"' \"$NIB_ROOT/req\"; then printf '%s' '{DONE}'; else printf '%s' '{call}'; fi"));
     let mut c = cmd(&root, BIN);
     c.args(["-n", "b", "-"]).current_dir(root.join("sub")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut sender = c.spawn().unwrap();
@@ -135,15 +136,15 @@ fn the_sender_still_gets_everything() {
     let first = err.next().unwrap().unwrap();
     assert!(first.contains("goes on"), "first line: {first}");
     let progress = err.next().unwrap().unwrap();
-    assert!(progress.contains("pwd") && sender.try_wait().unwrap().is_none(), "progress comes during the turn: {progress}");
+    assert!(progress.contains("echo progress") && sender.try_wait().unwrap().is_none(), "progress comes during the turn: {progress}");
     let rest: Vec<String> = err.map(|l| l.unwrap()).collect();
     assert!(rest.iter().any(|l| l.contains("done")), "{rest:?}");
     let mut out = String::new();
     sender.stdout.take().unwrap().read_to_string(&mut out).unwrap();
     assert!(sender.wait().unwrap().success());
     assert_eq!(out.matches("THE ANSWER").count(), 1, "{out}");
-    let place = std::fs::read_to_string(root.join("where")).unwrap();
-    assert!(place.trim().ends_with("/sub"), "the agent works where it was started: {place}");
+    let sent = std::fs::read_to_string(root.join("req")).unwrap();
+    assert!(sent.contains("RULE-OF-SUB"), "the rules of the folder it was started in: {sent}");
     let text = std::fs::read_to_string(root.join(".nib/agents/b/transcript.jsonl")).unwrap();
     assert!(text.contains("KEY=value, from stdin"), "{text}");
     let registry = std::fs::read_to_string(root.join(".nib/agents.jsonl")).unwrap();
