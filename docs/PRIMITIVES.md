@@ -15,7 +15,7 @@ gap; **drop candidate** = another primitive already covers it.
 
 | # | Primitive | Interface | What the agent can do with it | Code | Status |
 |---|---|---|---|---|---|
-| 1 | **nib** (spawn) | `nib -n <name> [-m MODEL] "task" &` | Start a sub-agent under itself with any configured model. The child records the spawner as `parent` (from `NIB_AGENT`). | `main`, `cmd_task`, `open_agent_with_state` in `src/main.rs` | live |
+| 1 | **nib** (spawn) | `nib -n <name> [-m MODEL] "task" &` | Start a sub-agent under itself with any configured model. The child records the spawner as `parent` (from `NIB_AGENT`), and its own project, launcher and model settings in `start.json`: a later message cannot change them. | `main`, `cmd_task`, `open_agent_with_state` in `src/main.rs` | live |
 | 2 | **Ping** | `nib -n <existing> "msg"` | Message any agent: parent, child or peer. A running agent gets it before its next step; a stopped one resumes with it. | `send_ping`, `cmd_task` | live |
 | 3 | **Registry** (org tree) | `.nib/agents.jsonl`: name, pid, `parent`, task, status, goal, next wake | See every agent and the parent/child tree. Reparent a stopped agent by editing `parent` in its `meta.json`; the next run keeps it, and a ping from a peer never reparents it. | `registry_set`, `registry_entry` | live (reparent of a *running* agent: partial, the agent rewrites its own `parent` every step) |
 | 4 | **Meter & status** | `.nib/agents/<name>/meta.json`, rewritten every step | Read its own and any other agent's tokens, cached tokens, `cost_usd`, `api_cost_usd`, `cache_hit_pct`, `ctx_pct`, `elapsed_s`, `age_s`, per-model totals. Sum a subtree with `jq` over the registry. | `Agent::save` | live (timing split below) |
