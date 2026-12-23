@@ -74,6 +74,14 @@ fn every_message_is_answered_exactly_once() {
         let pid = line.split("\"pid\":").nth(1).unwrap().split(',').next().unwrap().to_string();
         assert!(line.contains("\"status\":\"running\""), "{line}");
         assert!(Command::new("kill").args(["-9", "--", &pid]).status().unwrap().success());
+        // A message sent while the process is still dying waits for the reaper or the next message.
+        let dead = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.is_empty() || stat.contains(") Z ")
+        };
+        while !dead() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for _ in 0..4 {
             all.push(send(&root, &mut n));
         }
