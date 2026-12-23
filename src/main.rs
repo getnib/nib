@@ -6550,50 +6550,18 @@ impl Agent {
         // Messages that came while the model wrote its answer: it did not know them, so they go after
         // it. Before it they would look dealt with.
         if self.pending.first().is_some_and(|m| m["role"] == "assistant") {
-            let _ = self.file_arrived_last();
+            let (known, before) = (self.msgs.len() - self.pending.len(), self.disk.clone());
+            if let Ok(n @ 1..) = self.file_arrived_last() {
+                let now = self.disk.clone();
+                self.note_transcript_edit(known, known + n, &before, &now);
+            }
         }
         let base = self.msgs.len() - self.pending.len();
         let readable = match read_transcript(&tpath, &self.disk) {
             Ok(None) => true,
             Ok(Some((raw, disk))) => {
-                let after_msgs = disk.len();
-                let before_bytes = self.disk.len();
-                let after_bytes = raw.len();
-                let before_sha = sha256_hex(self.disk.as_bytes());
-                let after_sha = sha256_hex(raw.as_bytes());
-                let t = now_ms() as u64;
-                let rec = json!({
-                    "t": t,
-                    "turn": self.turn,
-                    "before_msgs": base,
-                    "after_msgs": after_msgs,
-                    "before_bytes": before_bytes,
-                    "after_bytes": after_bytes,
-                    "before_sha": before_sha,
-                    "after_sha": after_sha
-                });
-                self.edit_count = self.edit_count.saturating_add(1);
-                self.edit_history.push(rec);
-                if self.edit_history.len() > MAX_EDIT_HISTORY {
-                    let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
-                    self.edit_history.drain(..excess);
-                }
-                self.event(
-                    "transcript_edited",
-                    json!({
-                        "before": base,
-                        "after": after_msgs,
-                        "before_msgs": base,
-                        "after_msgs": after_msgs,
-                        "before_bytes": before_bytes,
-                        "after_bytes": after_bytes,
-                        "before_sha": before_sha,
-                        "after_sha": after_sha
-                    }),
-                );
-                if after_bytes < before_bytes {
-                    self.compacted_since_usage = true;
-                }
+                let before = std::mem::take(&mut self.disk);
+                self.note_transcript_edit(base, disk.len(), &before, &raw);
                 self.msgs.splice(..base, disk);
                 self.disk = raw;
                 self.last_good_len = None;
@@ -6635,6 +6603,30 @@ impl Agent {
             }
         }
         readable
+    }
+
+    /// Somebody else wrote to the transcript: count it in the meter and log it.
+    fn note_transcript_edit(&mut self, before_msgs: usize, after_msgs: usize, before: &str, after: &str) {
+        let mut rec = json!({
+            "before_msgs": before_msgs, "after_msgs": after_msgs,
+            "before_bytes": before.len(), "after_bytes": after.len(),
+            "before_sha": sha256_hex(before.as_bytes()), "after_sha": sha256_hex(after.as_bytes())
+        });
+        let mut ev = rec.clone();
+        ev["before"] = json!(before_msgs);
+        ev["after"] = json!(after_msgs);
+        self.event("transcript_edited", ev);
+        rec["t"] = json!(now_ms() as u64);
+        rec["turn"] = json!(self.turn);
+        self.edit_count = self.edit_count.saturating_add(1);
+        self.edit_history.push(rec);
+        if self.edit_history.len() > MAX_EDIT_HISTORY {
+            let excess = self.edit_history.len() - MAX_EDIT_HISTORY;
+            self.edit_history.drain(..excess);
+        }
+        if after.len() < before.len() {
+            self.compacted_since_usage = true;
+        }
     }
 
     /// Messages sent to this agent since the file was last read. They are filed after the messages
