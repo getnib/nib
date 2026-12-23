@@ -6703,9 +6703,12 @@ fn advise_load_state(dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn advise_save_state(dir: &Path, st: &Value) {
+/// False when the state could not be written (full disk). A reminder that cannot be recorded as
+/// given must not be given: it would come again at every step.
+fn advise_save_state(dir: &Path, st: &Value) -> bool {
     let _ = fs::create_dir_all(dir);
-    let _ = fs::write(dir.join("advise_state.json"), st.to_string());
+    let tmp = dir.join(format!("advise_state.tmp{}", process::id()));
+    fs::write(&tmp, st.to_string()).is_ok() && fs::rename(&tmp, dir.join("advise_state.json")).is_ok()
 }
 
 /// One line, at most `max` characters. `truncate` is no use here: it puts its cut marker on lines
@@ -6814,7 +6817,9 @@ fn advise_due_lines(dir: &Path, doc: &Value, doc_hash: u64, sig: &AdviseSignals)
         }
         lines.push(advise_reminder_line(cond, doc));
     }
-    advise_save_state(dir, &st);
+    if !advise_save_state(dir, &st) {
+        lines.clear();
+    }
     lines
 }
 
@@ -7007,8 +7012,7 @@ fn take_wake_reminder(dir: &Path) -> Option<String> {
         return None;
     }
     st["wake_reminder"] = json!(false);
-    advise_save_state(dir, &st);
-    Some(WAKE_RULE_SOFT_LINE.to_string())
+    advise_save_state(dir, &st).then(|| WAKE_RULE_SOFT_LINE.to_string())
 }
 
 /// Start of every message that tells an agent which version of its system prompt applies.
@@ -7444,7 +7448,10 @@ impl Agent {
         };
         let now = now_ms() as u64;
         let sig = self.advise_signals(true, now);
-        let lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+        let mut lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+        if let Some(l) = lines.last_mut() {
+            l.push_str(" Then give your full final answer again: only your last reply is delivered.");
+        }
         self.push_advise_lines(lines, true)
     }
 
@@ -11317,6 +11324,8 @@ impl Agent {
         };
         let mut reverted_edit = false;
         let mut run_had_tools = false;
+        // The answer given before a before_close reminder, until the model works on.
+        let mut closing_answer = String::new();
         let mut cold_checked = false;
         let last_turn_ms = self.last_turn_ms();
         loop {
@@ -11685,10 +11694,16 @@ impl Agent {
                     parse_wake_decision_at(&content, now_u64)
                 };
 
+                // Without a turn left the run would end as `max_turns` and the answer would be lost.
+                let used = self.turn.saturating_sub(start_turn);
+                let turn_left = (max_turns == 0 || used < max_turns)
+                    && step_turns.is_none_or(|st| used < st);
                 if !no_tools
+                    && turn_left
                     && advise_is_closing(&content, parsed_decision.as_ref(), wake_enabled)
                     && self.advise_before_close()
                 {
+                    closing_answer = strip_trailing_wake_footer(&content, now_u64);
                     emit_assistant_ev(self, &content);
                     continue;
                 }
@@ -11796,6 +11811,13 @@ impl Agent {
                         self.last_pre_wake_nudge_content.trim_end(),
                         final_content.trim()
                     );
+                    content_enriched = true;
+                }
+
+                // "Noted, nothing to add." after a before_close reminder is not the answer.
+                if !closing_answer.trim().is_empty() && !final_content.contains(closing_answer.trim()) {
+                    final_content =
+                        format!("{}\n\n{}", closing_answer.trim_end(), final_content.trim());
                     content_enriched = true;
                 }
 
@@ -11983,6 +12005,7 @@ impl Agent {
             }
             let n = calls.len();
             run_had_tools = true;
+            closing_answer.clear();
             let mut results = Vec::with_capacity(n);
             let mut pending_images: Vec<(String, String)> = Vec::new();
             let progress_before = self.advise_progress_fingerprint();
