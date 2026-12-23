@@ -16,7 +16,7 @@ fn message_during_the_last_model_call_is_answered() {
         &model,
         format!(
             r#"#!/bin/sh
-cd {root}; echo x >> calls; n=$(wc -l < calls); cat > request$n
+cd {root}; echo x >> calls; n=$(($(wc -l < calls))); cat > request$n
 [ $n = 1 ] && {bin} -n t 'PING: wrong account, stop' 2> ping.log
 [ $n = 1 ] && g='\n<!-- GOAL_COMPLETE -->'
 printf '%s' '{{"choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":"reply '$n"$g"'\n\nnext wake: none (reason: finished)"}}}}],"usage":{{}}}}'

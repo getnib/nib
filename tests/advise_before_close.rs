@@ -34,7 +34,7 @@ fn run(tag: &str, state_is_a_folder: bool, args: &[&str], replies: &[&str]) -> (
     let model = root.join("model");
     std::fs::write(
         &model,
-        format!("#!/bin/sh\ncat >/dev/null; cd {}; echo x >> calls; n=$(wc -l < calls); [ -f r$n ] || n={}; cat r$n\n", root.display(), replies.len()),
+        format!("#!/bin/sh\ncat >/dev/null; cd {}; echo x >> calls; n=$(($(wc -l < calls))); [ -f r$n ] || n={}; cat r$n\n", root.display(), replies.len()),
     )
     .unwrap();
     std::fs::set_permissions(&model, std::fs::Permissions::from_mode(0o755)).unwrap();
