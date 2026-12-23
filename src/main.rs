@@ -2565,6 +2565,9 @@ fn keep_limits(cfg: &mut Value, over: &[(String, String)], dir: &Path, is_self_w
         } else if !old[k].is_null() {
             cfg[k] = old[k].clone();
             limits.insert(k.into(), old[k].clone());
+            if k == "max_turns" {
+                cfg["_explicit_max_turns"] = json!(true);
+            }
         }
     }
     cfg["_limits"] = Value::Object(limits);
@@ -3249,6 +3252,7 @@ fn load_config_env_in(
         files.push(state_dir.join("config.json"));
     }
     let mut ctx_win_explicit = false;
+    let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
     for f in files {
         if let Ok(s) = fs::read_to_string(&f) {
             match serde_json::from_str::<Value>(&s) {
@@ -3261,6 +3265,10 @@ fn load_config_env_in(
                             && !(is_init && defs.get("context_window") == o.get("context_window"))
                         {
                             ctx_win_explicit = true;
+                        }
+                        // `nib init` wrote every default into the file; that is nobody's choice.
+                        if o.contains_key("max_turns") && !(is_init && defs["max_turns"] == o["max_turns"]) {
+                            max_turns_explicit = true;
                         }
                     }
                     merge_config(&mut c, &v, &defs);
@@ -3338,6 +3346,9 @@ fn load_config_env_in(
         }
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
+    }
+    if max_turns_explicit {
+        c["_explicit_max_turns"] = json!(true);
     }
     let custom_providers = load_providers_txt(home);
     resolve_provider_with(
@@ -7301,12 +7312,31 @@ impl Agent {
 
     /// `max_turns`, `max_cost_usd` or `max_minutes` is reached: the agent ends here until a message
     /// starts it. It is not started again by itself, so a wake it has set in this run goes too.
-    fn end_at_limit(&mut self, why: &str) -> i32 {
-        self.save("stopped", Some(why));
+    /// `None`: a message arrived, the run goes on with it. The last look and the stop are one step
+    /// under `transcript.lock`, see `stop_unless_message`: a sender that finds the agent running is
+    /// told so and leaves.
+    fn end_at_limit(&mut self, why: &str, asked_at: u64) -> Option<i32> {
         let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "limit");
+        {
+            let _lock = (!self.ephemeral).then(|| Flock::acquire(&self.dir.join("transcript.lock")).ok());
+            if self.limit_starts_anew(why, asked_at) {
+                return None;
+            }
+            if !self.ephemeral {
+                let readable = self.sync_transcript_locked();
+                self.save_meta("stopped", Some(why), readable);
+            }
+        }
+        self.event("stop", json!({"reason": why}));
         eprintln!("nib: stopped at {why} {}; a message starts it again", self.meter());
         self.print_turn_cost();
-        2
+        Some(2)
+    }
+
+    /// Nobody chose the 200 turns that `max_turns` has by default: there a run pauses and goes on by
+    /// itself, as after a failure. A value from a file or the command line is a limit.
+    fn is_own_limit(&self, why: &str) -> bool {
+        why != "max_turns" || self.cfg["_explicit_max_turns"] == true
     }
 
     /// Audit RP-09: a run that stops abnormally (context_overflow, model_error) must not leave the
@@ -9339,7 +9369,10 @@ impl Agent {
             };
             // The limits count from the last message. One that arrived since the last request is a new
             // start; without this it would wait for good, because nothing starts the agent again.
-            if over.is_some_and(|why| why != "step_turns" && self.limit_starts_anew(why, asked_at)) {
+            if let Some(why) = over.filter(|why| *why != "step_turns" && self.is_own_limit(why)) {
+                if let Some(code) = self.end_at_limit(why, asked_at) {
+                    return code;
+                }
                 over = None;
                 start_turn = self.turn;
                 run_budget_spend = 0.0;
@@ -9353,7 +9386,11 @@ impl Agent {
                     self.print_turn_cost();
                     return 0;
                 }
-                return self.end_at_limit(why);
+                self.save("stopped", Some(why));
+                self.auto_rearm_wake(why);
+                eprintln!("nib: stopped at {why} {}", self.meter());
+                self.print_turn_cost();
+                return 2;
             }
             self.turn += 1;
             self.task_heartbeat_turn();
@@ -9399,15 +9436,15 @@ impl Agent {
                         continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
-                    self.event("stop", json!({"reason": reason, "error": self.last_error}));
                     if reason == "max_minutes" {
-                        if self.limit_starts_anew(reason, asked_at) {
-                            start_turn = self.turn;
-                            run_budget_spend = 0.0;
-                            continue;
+                        if let Some(code) = self.end_at_limit(reason, asked_at) {
+                            return code;
                         }
-                        return self.end_at_limit(reason);
+                        start_turn = self.turn;
+                        run_budget_spend = 0.0;
+                        continue;
                     }
+                    self.event("stop", json!({"reason": reason, "error": self.last_error}));
                     // An overflow stops the agent in both modes. Any other failure leaves an
                     // open session as `stopped`, so the next message can simply continue it.
                     let status = if self.interactive && reason != "context_overflow" {
@@ -16811,6 +16848,21 @@ print(json.dumps(out))
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!log.exists(), "helper must not run when disabled");
         assert!(!dir.join("heartbeat").exists(), "heartbeat file must not be written when disabled");
+    }
+
+    #[test]
+    fn max_turns_is_a_limit_only_when_somebody_set_it() {
+        let tmp = TempDir::new("own-max-turns");
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        let load = |over: &[(String, String)]| {
+            load_config_env(&tmp.0, None, over, &|_| None)["_explicit_max_turns"] == true
+        };
+        assert!(!load(&[]));
+        assert!(load(&[("max_turns".into(), "200".into())]));
+        fs::write(tmp.0.join(".nib/config.json"), defaults().to_string()).unwrap();
+        assert!(!load(&[]), "a file with every default in it, from nib init");
+        fs::write(tmp.0.join(".nib/config.json"), r#"{"max_turns": 200}"#).unwrap();
+        assert!(load(&[]));
     }
 
     #[test]

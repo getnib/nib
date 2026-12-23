@@ -168,6 +168,18 @@ fn a_run_after_its_own_wake_keeps_the_limits_of_the_command_line() {
     assert_eq!(h.calls(), 8);
 }
 
+/// Nobody chose the 200 turns nib has by default: a long job goes on after them.
+#[test]
+fn the_default_of_200_turns_does_not_end_a_long_job() {
+    let h = Home::new("default");
+    h.says("reply202", &STOP.replace("WAKE", "none (reason: finished)"));
+    let o = h.run(&["-n", "a", "work"]);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(h.calls(), 200);
+    h.wait("the rest of the job", || h.calls() == 202);
+    h.rests(202);
+}
+
 #[test]
 fn a_message_that_arrives_when_the_limit_is_reached_is_answered() {
     let h = Home::new("late");

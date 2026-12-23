@@ -366,7 +366,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `context_window` | auto, inferred from the model name (200k unknown/local, 1M Claude 5 / DeepSeek V4 / GLM-5, 1.05M GPT-5/6 & Codex, 1,048,576 Gemini); an explicit value in config or `key=value` wins | Context limit in tokens. The meter shows tokens used against it; at the cap `nib` auto-hands off (compacts to half the window and writes `handoff.md`), and a call that still overflows it stops the agent with `context_overflow` (`0` disables auto-handoff) |
 | `context_warn_pct` | `67` | Context utilization percentage at which `nib` warns the agent to compact `transcript.jsonl` (`[nib WARNING]` at threshold, `[nib CRITICAL]` at 92%; `0` disables) |
 | `max_output_tokens` | `16384` | Max output tokens per completion |
-| `max_turns` | `200` | Stop after N turns (`0` off). At this and the next two limits the agent ends until a message starts it |
+| `max_turns` | `200` | Stop after N turns (`0` off). At a value you set, here or in the next two lines, the agent ends until a message starts it; at the built-in 200 it pauses for `auto_rearm_delay_s` and goes on |
 | `max_cost_usd` | `0.0` | Dollar cap (`0` off) |
 | `max_minutes` | `0.0` | Wall-clock limit (`0` off) |
 | `timeout_s`, `max_timeout_s` | `120`, `3600` | Default and max `bash` timeout |
@@ -376,7 +376,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 | `request_timeout_s` | `600` | HTTP / CLI request timeout in seconds |
 | `skills` | `""` (`"off"` disables) | Extra skill folders, in addition to the ones listed under [Agents Standard](#agents-standard) |
 | `require_wake_decision` | `true` (`NIB_REQUIRE_WAKE_DECISION=0` disables) | Block stopping until the final reply decides to keep working or arms a one-shot wake (`next wake: ...` line, `nib wake`, or `--clear`) |
-| `auto_rearm` | `true` (`NIB_AUTO_REARM=0` disables) | After an abnormal stop (`model_error`, `context_overflow`) with no wake armed, arm one automatically so the agent does not go silent |
+| `auto_rearm` | `true` (`NIB_AUTO_REARM=0` disables) | After an abnormal stop (`model_error`, `context_overflow`, the built-in 200 turns) with no wake armed, arm one automatically so the agent does not go silent |
 | `auto_rearm_delay_s`, `auto_rearm_overflow_s` | `120`, `1800` | Delay before the auto-rearmed wake (seconds); the second value is used after `context_overflow` |
 | `mcp` | on (`"off"` disables) | Set `"off"` to skip MCP server discovery entirely (also skipped with `--no-tools`) |
 | `stream` | off (`true` in the interactive session) | Stream the reply as it arrives instead of waiting for the full response |
