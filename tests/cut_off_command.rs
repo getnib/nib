@@ -48,7 +48,8 @@ fn until(what: &str, f: impl Fn() -> bool) {
 /// what the model was sent with it.
 fn after_a_kill(root: &Path, then: impl Fn()) -> String {
     let mut first = nib(root, &["-n", "a", "long job"]).spawn().unwrap();
-    until("the command", || root.join("runs").exists());
+    // nib notes the command right after its start.
+    until("the command", || root.join("runs").exists() && root.join(".nib/agents/a/command.json").exists());
     let meta = std::fs::read_to_string(root.join(".nib/agents/a/meta.json")).unwrap();
     let pid = serde_json::from_str::<serde_json::Value>(&meta).unwrap()["pid"].as_i64().unwrap();
     let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
