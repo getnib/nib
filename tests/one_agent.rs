@@ -717,3 +717,37 @@ fn a_copied_project_has_its_own_agents() {
     let start = fs::read_to_string(two.join(".nib/agents/w/start.json")).unwrap();
     assert!(start.contains(&*two.to_string_lossy()) && !start.contains(&*one.to_string_lossy()), "{start}");
 }
+
+/// The sender's key on the other ways an agent is started: its launcher, the reaper, `nib wake`.
+#[test]
+fn the_senders_key_does_not_reach_the_agents_server_on_any_way() {
+    let b = Box_::new("keys");
+    let (mine, seen) = server();
+    let (other, _) = server();
+    let launcher = b.dir.join("launcher");
+    fs::write(&launcher, format!("#!/bin/sh\nexport NIB_WAKE_BIN={}\nexec {} \"$@\"\n", launcher.display(), env!("CARGO_BIN_EXE_nib"))).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let call = |own: bool, args: &[&str]| {
+        let mut c = b.nib(&b.home(), None, args);
+        let (base, key) = if own { (&mine, "key-of-the-agent") } else { (&other, "key-of-the-sender") };
+        c.env("NIB_MODEL", "m").env("NIB_API_BASE", base).env("NIB_API_FORMAT", "openai").env("NIB_API_KEY", key);
+        if own {
+            c.env("NIB_WAKE_BIN", &launcher);
+        }
+        c.output().unwrap()
+    };
+    let requests = || seen.lock().unwrap().len();
+    call(true, &["-n", "w", "first"]);
+    assert_eq!(requests(), 1);
+    call(false, &["-n", "w", "through the launcher"]);
+    b.wait("the launcher's start", || requests() == 2);
+    call(false, &["wake", "-n", "w", "--in", "1s", "--reason", "x"]);
+    b.wait("the wake", || requests() == 3);
+    b.wait("the stop", || fs::read_to_string(b.home().join(".nib/agents.jsonl")).unwrap().contains(r#""status":"stopped""#));
+    fs::write(b.agent("w").join("wake.json"), r#"{"wake_at":"2026-01-01T00:00:00Z","wake_at_ms":1767225600000,"reason":"y","set_at_ms":1,"token":"t"}"#).unwrap();
+    call(false, &["__reap"]);
+    b.wait("the reaped wake", || requests() == 4);
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains("key-of-the-agent"), "the agent's own shell still uses its key");
+    assert!(!seen.iter().any(|r| r.contains("key-of-the-sender")), "leaked in request {:?}", seen.iter().position(|r| r.contains("key-of-the-sender")));
+}

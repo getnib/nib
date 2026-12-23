@@ -17278,10 +17278,12 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         let why = setup_unknown(&name, &state_dir);
         if is_self_wake {
             // The wake is not used up by a shell that cannot start the agent.
-            let reason = task_text.trim_start_matches("[self-wake]").trim();
-            let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
-            let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
-            die(&format!("{why}. Its wake is set again"));
+            if read_wake_state(&dir).is_none() {
+                let reason = task_text.trim_start_matches("[self-wake]").trim();
+                let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
+                let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
+            }
+            die(&format!("{why}. Its wake stays set"));
         }
         send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
         die(&format!("{why}. The message is kept and is read at that start"));
