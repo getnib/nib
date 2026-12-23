@@ -102,13 +102,34 @@ Small local models often lack reliable tool calling. Either pick a tool-capable 
 
 ## `invalid_transcript`: `transcript.jsonl` does not parse
 
-When `transcript.jsonl` fails to parse (a bad hand-edit or a torn write), `nib` first tries to recover: it copies the broken file aside as `transcript.corrupt-<ms>.jsonl`, restores `transcript.last_good.jsonl` (the snapshot updated after every successful model call; older snapshots are also used to revert a transcript after an HTTP 400), rewrites the transcript and logs `transcript_autorecovered` in `events.jsonl`. The agent stays live.
+When `transcript.jsonl` cannot be read (a bad hand-edit, a byte that is not UTF-8, a line cut off by a full disk), `nib` repairs it, both while the agent runs and when it starts: it keeps the damaged file as `transcript.corrupt-<ms>.jsonl` and goes on with the lines that can still be read, or with `transcript.last_good.jsonl` (the snapshot updated after every successful model call; also used to revert a transcript after an HTTP 400) when that has more messages. It says so on stderr and logs `transcript_autorecovered` in `events.jsonl`. A damaged transcript is never taken for an empty one.
 
-If `transcript.last_good.jsonl` is missing or also does not parse, `nib` falls back to the old behaviour: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
+If neither file has a readable message, or there is no room for the repaired file, nothing is changed: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
 
 Fixes when that happens:
 
 - Inspect `transcript.corrupt-<ms>.jsonl` (if present) and fix the broken line, or copy a known-good transcript back over `transcript.jsonl` while the agent is stopped, then ping it (`nib -n <name> "continue"`).
 - If you edited the transcript by hand, write it atomically under `flock .nib/agents/<name>/transcript.lock` (temp file + rename) so a partial write cannot truncate it.
+
+## Upgrading and rolling back
+
+`nib` has no self-update command: an upgrade is a binary replacement. All agent state lives as plain files under `.nib/` (or `NIB_STATE_DIR`) and is not migrated by the installer, so a binary from an older or newer release can read the same state directory.
+
+**Upgrade** to the latest release (the installer verifies the tarball against the release's `SHA256SUMS.txt` before replacing `~/.local/bin/nib`, or `NIB_INSTALL_DIR`):
+
+```sh
+cp ~/.local/bin/nib ~/.local/bin/nib.v$(nib --version | awk '{print $2}').bak   # optional backup
+curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
+nib --version
+```
+
+**Pin or roll back** to a specific release by setting `NIB_VERSION`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | NIB_VERSION=v0.3.13 sh
+nib --version   # expected: nib 0.3.13
+```
+
+The installer exits non-zero on a checksum mismatch or when the downloaded binary cannot run on the host (for example glibc older than 2.35), and leaves the existing binary in place. To restore a backup you kept yourself, copy it back over `~/.local/bin/nib` (`install -m 0755 nib.v0.3.13.bak ~/.local/bin/nib`). Rollback does not touch `.nib/`; transcripts, goals, wakes and meters stay as they are, so agents resume where they stopped. New files written by a newer release (for example extra fields in `meta.json`) are ignored by older binaries.
 
 See also: [CLI reference](CLI.md) · [Context Editing & Swarms](context-and-swarms.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).

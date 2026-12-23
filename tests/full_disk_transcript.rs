@@ -2,7 +2,8 @@
 //! disk, must not end the run. nib used to leave half a line in transcript.jsonl, read it back
 //! as a broken edit and stop with "transcript.jsonl does not parse".
 //! A file size limit (`ulimit -f`) cuts the write in the same place without needing a full disk.
-#![cfg(unix)]
+//! Linux only: on the macOS runner the limit was never reached.
+#![cfg(target_os = "linux")]
 
 use serde_json::Value;
 use std::fs;

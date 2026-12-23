@@ -108,9 +108,12 @@ fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "$tmp/nib" "$INSTALL_DIR/nib"
+# Try the new binary beside the old one; the old one is replaced only when the new one runs.
+new="$INSTALL_DIR/.nib.new.$$"
+trap 'rm -rf "$tmp" "$new"' EXIT
+install -m 0755 "$tmp/nib" "$new"
 
-version_out="$("$INSTALL_DIR/nib" --version 2>&1)" || version_ok=0
+version_out="$("$new" --version 2>&1)" || version_ok=0
 case "$version_out" in
   *"GLIBC_"*|*"not found"*|*"version \`"*) version_ok=0 ;;
 esac
@@ -121,6 +124,7 @@ if [ "${version_ok:-1}" = 0 ]; then
   echo "Build from source instead: cargo install --git https://github.com/$REPO --locked" >&2
   exit 1
 fi
+mv -f "$new" "$INSTALL_DIR/nib"
 echo "Installed nib to $INSTALL_DIR/nib ($version_out)"
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;

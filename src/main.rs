@@ -230,7 +230,7 @@ Tool: bash(command, timeout_s?, background?). Each call starts a fresh shell in 
 
 Your context is the file {transcript}, one message per line. nib reads it again before every turn and appends what you say. You may edit it to drop or shorten anything, under its lock (`flock` on `transcript.lock` beside it); the file as it stands is what gets sent next. You decide when to shorten your memory. Do not cut in the middle of work. Cut once, down to notes and what is still needed: when you rest for more than an hour, when the work changes to something new, or when more than about 300,000 tokens make you slow or forgetful. The prompt cache lasts 1 hour: memory read again within an hour is free, however long it is; every cut makes the rest be read as new once. When context reaches the warning threshold (default 80%, `context_warn_pct`), nib appends a `[nib WARNING]` (or `[nib CRITICAL]` at 92%); it is a signal, not a rule, and auto-handoff compacts at `context_window`.
 
-After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> \"task\" &` and message it with `nib -n <name> \"msg\"`; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
+After each turn nib appends one line: turn, context size, tokens, cost, elapsed time. Messages from other agents and the user arrive as user messages. Start another agent with `nib -n <name> --message-file msg.md &` and message it with `nib -n <name> --message-file msg.md` (or `--message-stdin`); keep message text out of argv so a shared word cannot match another process; `.nib/agents.jsonl` lists the agents and `.nib/agents/<name>/meta.json` is its meter. Exit when your turn is done: a stopped agent costs nothing, and a message wakes it. Everything nib stores is under {nibdir}.
 
 Before stopping (replying without a tool call), check whether you can still make concrete progress toward your goal right now — if so, keep working instead of stopping early. When you stop, end with one line: `next wake: in 45m (reason: ...)`. 45 minutes is the most, because your memory is free to read again for one hour; sooner only if something is due. If you are finished: `next wake: none (reason: finished)` and short notes (e.g. `.nib/agents/<name>/notes.md`). A fixed appointment may be later: nib wakes you then and you start from your notes. Never use sleep loops, cron or outside timers. End your final reply with that single visible line so the user can see it in chat:
 - `next wake: <ISO-8601 UTC or in <dur>> (reason: <short reason>)` to arm a one-shot self-wake (e.g. `next wake: in 30m (reason: check build)` or `next wake: 2026-12-15T04:00Z (reason: review results)`), or run `nib wake --in <dur> --reason \"...\"`, OR
@@ -262,10 +262,12 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib [-n NAME] [-m MODEL] [--fresh] [--no-tools] <task|@file|->
                                                run one task and exit when it ends; `-` reads the task from stdin
   nib -p ...                                   the same, explicitly
-  nib -n <name> "task" &                       start an agent in the background
+  nib -n NAME --message-file PATH | --message-stdin
+                                               send a message read from PATH/stdin; the body stays out of argv
+  nib -n <name> --message-file msg.md &        start an agent in the background (prefer a file over inline text)
   nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set chat-scoped goal.md (+ registry)
-  nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT] [--no-timer] [--json]
+  nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT|--reason-file PATH] [--no-timer] [--json]
                                                one-shot self-wake only (no repeatable crons; external messages auto-cancel)
   nib eta set TITLE --eta 16:30 --cost 3 [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
   nib eta close ID [--cost ACTUAL] | nib eta list [--org ORG] | nib eta
@@ -1593,10 +1595,56 @@ impl Flock {
     }
 }
 
+/// The right to run agent `dir`, held by its process from before the start until it exits.
+/// `is_running` alone leaves a gap: a process shows in the registry only after its first save, so
+/// two messages at the same moment used to start two processes. Waits while another process holds
+/// the lock but is not (or no longer) registered. `Running` = that process is registered now;
+/// `Unusable` = the lock cannot be used, and the caller goes on by the registry. `Busy` = held for
+/// five minutes by a process that never registered (MCP servers may take a minute each to start).
+enum RunLock {
+    Held(#[allow(dead_code)] Flock),
+    Running,
+    Busy,
+    Unusable,
+}
+
+fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
+    let Ok(f) = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("run.lock"))
+    else {
+        return RunLock::Unusable;
+    };
+    for _ in 0..6000 {
+        match f.try_lock_exclusive() {
+            Ok(()) => return RunLock::Held(Flock(f)),
+            Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
+            Err(_) => return RunLock::Unusable, // a file system without locks
+        }
+        if running() {
+            return RunLock::Running;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    RunLock::Busy
+}
+
 impl Drop for Flock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+/// A state file as text. A bad byte becomes U+FFFD, so one of them does not make the whole file
+/// look empty; any other read error stays an error. What is written back must come from here.
+fn read_state_text(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|raw| match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 const TRANSCRIPT: &str = "transcript.jsonl";
@@ -1619,7 +1667,7 @@ fn normalize_goal_status(raw: &str) -> Result<&'static str, String> {
 }
 
 fn read_goal_text(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join(GOAL_FILE))
+    read_state_text(&dir.join(GOAL_FILE))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2382,9 +2430,28 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
+const DAMAGED_WAKE: &str = "damaged";
+
 fn read_wake_state(dir: &Path) -> Option<WakeState> {
-    let raw = fs::read_to_string(dir.join(WAKE_FILE)).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let raw = match read_state_text(&dir.join(WAKE_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        raw => raw.unwrap_or_default(),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        // Damaged, but there is a wake: an agent that is never woken is worse than one woken early.
+        // The meter has a copy of the time and the reason; without it the wake is due now.
+        let meta = read_meta(dir);
+        let at_ms = meta["next_wake_at_ms"].as_u64().unwrap_or(1);
+        return Some(WakeState {
+            wake_at: format_iso_utc(at_ms, true),
+            wake_at_ms: at_ms,
+            reason: meta["next_wake_reason"].as_str().map(String::from),
+            set_at_ms: 0,
+            token: DAMAGED_WAKE.into(),
+            timer_pid: None,
+        });
+    };
     let wake_at = v["wake_at"].as_str()?.trim().to_string();
     let wake_at_ms = v["wake_at_ms"].as_u64()?;
     if wake_at.is_empty() || wake_at_ms == 0 {
@@ -2768,11 +2835,90 @@ fn parse_transcript(s: &str) -> Result<Vec<Value>, String> {
     Ok(msgs)
 }
 
+/// The messages of a damaged transcript that can still be read, each with its line as it stands,
+/// and how many lines could not be read. A line with a bad byte is kept when it is still a message
+/// (the byte becomes U+FFFD).
+fn readable_messages(raw: &[u8]) -> (Vec<(String, Value)>, usize) {
+    let mut msgs = Vec::new();
+    let mut lost = 0;
+    for line in raw.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        if text.is_empty() {
+            continue;
+        }
+        match parse_transcript(text) {
+            Ok(m) => msgs.extend(m.into_iter().map(|m| (text.to_string(), m))),
+            Err(_) => lost += 1,
+        }
+    }
+    (msgs, lost)
+}
+
+/// Go on after `transcript.jsonl` turned out to be damaged (a bad byte, a line cut off by a full
+/// disk, a bad edit) or unreadable. The caller holds the transcript lock. The damaged file is moved
+/// to `transcript.corrupt-<ms>.jsonl`; the new one gets the messages that can still be read, or
+/// those of the last good copy when it has more. Says so in events.jsonl and on stderr. When there
+/// is nothing to go on from, or the new file cannot be written, the old file stays and this fails:
+/// a damaged transcript is never taken for an empty one.
+fn repair_transcript(dir: &Path, why: &str) -> Result<(String, Vec<Value>), String> {
+    let tpath = dir.join(TRANSCRIPT);
+    let (mut msgs, lost) = fs::read(&tpath).map_or((Vec::new(), 0), |raw| readable_messages(&raw));
+    let good = fs::read(dir.join(LAST_GOOD_TRANSCRIPT))
+        .map_or(Vec::new(), |raw| readable_messages(&raw).0);
+    let mut from = "readable lines";
+    if good.len() > msgs.len() {
+        from = LAST_GOOD_TRANSCRIPT;
+        // What was sent since the last reply is not in the older copy: it is still to be answered.
+        let last_reply = msgs.iter().rposition(|(_, m)| m["role"] == "assistant");
+        let waiting: Vec<(String, Value)> = msgs[last_reply.map_or(0, |i| i + 1)..]
+            .iter()
+            .filter(|(_, m)| m["role"] == "user" && !good.iter().any(|(_, g)| g == m))
+            .cloned()
+            .collect();
+        msgs = good;
+        msgs.extend(waiting);
+    }
+    if msgs.is_empty() {
+        return Err(why.to_string());
+    }
+    let (lines, msgs): (Vec<String>, Vec<Value>) = msgs.into_iter().unzip();
+    let text = lines.join("\n") + "\n";
+    let kept = format!("transcript.corrupt-{}.jsonl", now_ms());
+    fs::rename(&tpath, dir.join(&kept)).map_err(|e| format!("{why}; cannot keep it: {e}"))?;
+    write_atomic(&tpath, &text);
+    if !fs::read_to_string(&tpath).is_ok_and(|now| now == text) {
+        let _ = fs::rename(dir.join(&kept), &tpath);
+        return Err(format!("{why}; no room to repair it"));
+    }
+    eprintln!(
+        "nib: {} was damaged ({why}). Going on with {} messages from the {from}, {lost} unreadable lines left out; the damaged file is {kept}",
+        tpath.display(),
+        msgs.len()
+    );
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "transcript_autorecovered", "error": why, "corrupt": kept, "from": from, "msgs": msgs.len(), "lost_lines": lost}));
+    }
+    Ok((text, msgs))
+}
+
 /// Read the transcript file under a lock held by the caller. `Ok(None)` means it
 /// still matches `expected`. A file that does not parse is read once more after
 /// 50 ms, because an editor may be mid-write.
 fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Value>)>, String> {
-    let s = fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file is an empty transcript. A bad byte or a read error must not look like one:
+    // the agent would start without its memory and write over the file.
+    let read = || match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| e.to_string()),
+    };
+    let s = match read() {
+        Ok(s) => s,
+        Err(_) => {
+            thread::sleep(Duration::from_millis(50));
+            read()?
+        }
+    };
     if s == expected {
         return Ok(None);
     }
@@ -2780,7 +2926,7 @@ fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Va
         Ok(msgs) => Ok(Some((s, msgs))),
         Err(why) => {
             thread::sleep(Duration::from_millis(50));
-            let s = fs::read_to_string(path).unwrap_or_default();
+            let s = read()?;
             if s == expected {
                 return Ok(None);
             }
@@ -6725,9 +6871,12 @@ fn advise_load_state(dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn advise_save_state(dir: &Path, st: &Value) {
+/// False when the state could not be written (full disk). A reminder that cannot be recorded as
+/// given must not be given: it would come again at every step.
+fn advise_save_state(dir: &Path, st: &Value) -> bool {
     let _ = fs::create_dir_all(dir);
-    let _ = fs::write(dir.join("advise_state.json"), st.to_string());
+    let tmp = dir.join(format!("advise_state.tmp{}", process::id()));
+    fs::write(&tmp, st.to_string()).is_ok() && fs::rename(&tmp, dir.join("advise_state.json")).is_ok()
 }
 
 /// One line, at most `max` characters. `truncate` is no use here: it puts its cut marker on lines
@@ -6836,7 +6985,9 @@ fn advise_due_lines(dir: &Path, doc: &Value, doc_hash: u64, sig: &AdviseSignals)
         }
         lines.push(advise_reminder_line(cond, doc));
     }
-    advise_save_state(dir, &st);
+    if !advise_save_state(dir, &st) {
+        lines.clear();
+    }
     lines
 }
 
@@ -7029,8 +7180,19 @@ fn take_wake_reminder(dir: &Path) -> Option<String> {
         return None;
     }
     st["wake_reminder"] = json!(false);
-    advise_save_state(dir, &st);
-    Some(WAKE_RULE_SOFT_LINE.to_string())
+    advise_save_state(dir, &st).then(|| WAKE_RULE_SOFT_LINE.to_string())
+}
+
+/// Start of every message that tells an agent which version of its system prompt applies.
+const SYSTEM_PROMPT_NOTE: &str = "[nib system-prompt ";
+
+/// The version id in such a message.
+fn system_prompt_note_id(m: &Value) -> Option<&str> {
+    if m["role"] != "user" {
+        return None;
+    }
+    let rest = m["content"].as_str()?.strip_prefix(SYSTEM_PROMPT_NOTE)?;
+    rest.split_once(']').map(|(id, _)| id)
 }
 
 struct Agent {
@@ -7286,7 +7448,8 @@ impl Agent {
             .append(true)
             .open(self.dir.join("events.jsonl"))
         {
-            let _ = writeln!(f, "{data}");
+            // One write per line: senders append to this file too, and pieces would mix.
+            let _ = f.write_all(format!("{data}\n").as_bytes());
         }
     }
 
@@ -7457,7 +7620,10 @@ impl Agent {
         };
         let now = now_ms() as u64;
         let sig = self.advise_signals(true, now);
-        let lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+        let mut lines = advise_due_lines(&self.dir, &doc, hash, &sig);
+        if let Some(l) = lines.last_mut() {
+            l.push_str(" Then give your full final answer again: only your last reply is delivered.");
+        }
         self.push_advise_lines(lines, true)
     }
 
@@ -7542,6 +7708,11 @@ impl Agent {
     /// file alone and keeps its own view as `transcript.nib.jsonl`.
     fn sync_transcript(&mut self) -> bool {
         let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.sync_transcript_locked()
+    }
+
+    /// `sync_transcript` for a caller that holds `transcript.lock`.
+    fn sync_transcript_locked(&mut self) -> bool {
         let tpath = self.dir.join(TRANSCRIPT);
         if !self.disk.is_empty() && !tpath.exists() {
             let _ = fs::create_dir_all(self.dir.join("inbox"));
@@ -7607,26 +7778,16 @@ impl Agent {
                 self.event("transcript_edit_rejected", json!({"error": why}));
                 let own = transcript_to_jsonl(&self.msgs);
                 write_atomic(&self.dir.join("transcript.nib.jsonl"), &own);
-                // Auto-recover instead of staying dead: keep the broken file as
-                // transcript.corrupt-<ms>.jsonl and restore the last-known-good
-                // snapshot. A bad hand-edit (or a torn write) no longer leaves
-                // the agent stopped until a human repairs the transcript.
-                let corrupt_name = format!("transcript.corrupt-{}.jsonl", now_ms());
-                let _ = fs::copy(&tpath, self.dir.join(&corrupt_name));
-                let lg_raw = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)).unwrap_or_default();
-                match parse_transcript(&lg_raw) {
-                    Ok(disk) if !disk.is_empty() => {
-                        write_atomic(&tpath, &lg_raw);
+                // Auto-recover instead of staying dead: a bad hand-edit (or a torn write) no longer
+                // leaves the agent stopped until a human repairs the transcript.
+                match repair_transcript(&self.dir, &why) {
+                    Ok((raw, disk)) => {
                         self.msgs.splice(..base, disk);
-                        self.disk = lg_raw;
-                        self.last_good_len = Some(self.disk.len());
-                        self.event(
-                            "transcript_autorecovered",
-                            json!({"error": why, "corrupt": corrupt_name, "msgs": self.msgs.len()}),
-                        );
+                        self.disk = raw;
+                        self.last_good_len = None;
                         true
                     }
-                    _ => false,
+                    Err(_) => false,
                 }
             }
         };
@@ -7649,6 +7810,94 @@ impl Agent {
             }
         }
         readable
+    }
+
+    /// Messages sent to this agent since the file was last read. They are filed after the messages
+    /// not saved yet (the reply just received), because the model has not seen them. Returns how
+    /// many came from outside; an edit of older lines is left to `sync_transcript`.
+    fn take_arrived_messages(&mut self) -> usize {
+        if self.ephemeral {
+            return 0;
+        }
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.take_arrived_messages_locked()
+    }
+
+    fn take_arrived_messages_locked(&mut self) -> usize {
+        let tpath = self.dir.join(TRANSCRIPT);
+        let raw = fs::read_to_string(&tpath).unwrap_or_default();
+        let Some(Ok(arrived)) = raw.strip_prefix(self.disk.as_str()).map(parse_transcript) else {
+            return 0;
+        };
+        let n = arrived.iter().filter(|m| m["role"] == "user").count();
+        if n == 0 {
+            return 0;
+        }
+        let mut all = self.disk.clone();
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+        all.push_str(&transcript_to_jsonl(&self.pending));
+        all.push_str(&transcript_to_jsonl(&arrived));
+        if write_atomic(&tpath, &all) {
+            self.disk = all;
+            self.pending.clear();
+            self.msgs.extend(arrived);
+        } else {
+            // A full disk: the messages stay where the sender put them, before the reply that did
+            // not know them. That reply stays to be saved, and the model is told what is open.
+            let base = self.msgs.len() - self.pending.len();
+            self.msgs.splice(base..base, arrived);
+            self.disk = raw;
+            self.push_msg(json!({"role": "user", "content": format!(
+                "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+        }
+        n
+    }
+
+    /// Register the agent as stopped, unless a message arrived: then it is filed, the agent stays
+    /// running and the number of messages is returned. Both happen under `transcript.lock`, where a
+    /// sender looks at the registry before it appends (`send_ping_if`), so no message can fall
+    /// between the last look at the file and the stop.
+    fn stop_unless_message(&mut self) -> usize {
+        if self.ephemeral {
+            return 0;
+        }
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let n = self.take_arrived_messages_locked();
+        if n == 0 {
+            let readable = self.sync_transcript_locked();
+            self.save_meta("stopped", None, readable);
+        }
+        n
+    }
+
+    /// Give out a reply after which the run goes on, because a message arrived meanwhile. `waiting`
+    /// is the answer given before a reminder (stop line, before_close): it belongs to this reply, not
+    /// to the answer to the new message. The next answer gets its own reminders.
+    fn deliver_and_go_on(&mut self, reply: &str, waiting: &str, streamed: bool, arrived: usize) {
+        self.wake_decision_nudges = 0;
+        self.last_pre_wake_nudge_content.clear();
+        let waiting = waiting.trim();
+        let whole = if waiting.is_empty() || reply.contains(waiting) {
+            reply.to_string()
+        } else {
+            format!("{waiting}\n\n{}", reply.trim_start())
+        };
+        let reply = whole.as_str();
+        self.event("message_during_last_reply", json!({"n": arrived}));
+        // The run goes on, but what this reply says about the goal counts.
+        self.apply_goal_marker(reply);
+        if !streamed && !reply.trim().is_empty() {
+            if self.acp_sink.is_some() {
+                self.emit_acp(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": format!("{reply}\n\n")}
+                }));
+            } else {
+                outln!("{reply}");
+            }
+        }
     }
 
     /// Persist `self.disk` to `transcript.last_good.jsonl`, appending only newly
@@ -7703,6 +7952,11 @@ impl Agent {
             return true;
         }
         let readable = self.sync_transcript();
+        self.save_meta(status, reason, readable)
+    }
+
+    /// The part of `save` after the transcript: meter and registry line.
+    fn save_meta(&mut self, status: &str, reason: Option<&str>, readable: bool) -> bool {
         let (status, reason) = if readable {
             (status, reason)
         } else {
@@ -7775,7 +8029,7 @@ impl Agent {
             "time_model_ms": self.timing.model_ms, "time_queue_ms": self.timing.queue_ms, "time_tool_ms": self.timing.tool_ms, "turns_n": self.turn,
             "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
-            "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
+            "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "pid_start": pid_start(process::id() as i64), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
             "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
             "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
@@ -7829,7 +8083,7 @@ impl Agent {
             registry_set(
                 &self.registry,
                 &json!({
-                    "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
+                    "name": name, "pid": process::id(), "pid_start": pid_start(process::id() as i64), "parent": self.parent.as_deref(),
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
                     "started": self.started_ms, "meter": meter,
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
@@ -8407,27 +8661,38 @@ impl Agent {
             write_atomic(&path, &d.to_string());
             return;
         }
+        // What the model knows is what stands in its conversation, not what system_prompt.json says:
+        // the agent may have cut that message out of its memory, or the process died before it was saved.
+        let told = self.msgs.iter().rev().find_map(system_prompt_note_id);
         if doc["system"].as_str() == Some(fresh.as_str()) {
-            if !doc["pending_hash"].is_null() {
-                // The edit was taken back: the text at the front is right again.
+            let stale_note = told.is_some_and(|id| id != fresh_hash);
+            if !doc["pending_hash"].is_null() || doc["files"] != json!(files) {
                 if let Some(obj) = doc.as_object_mut() {
                     obj.retain(|k, _| !k.starts_with("pending"));
                 }
                 doc["files"] = json!(files);
                 write_atomic(&path, &doc.to_string());
-                self.event("system_prompt_changed", json!({"reverted": true, "new_hash": fresh_hash}));
-                self.push_msg(json!({"role": "user", "content":
-                    "[nib] The change to your system message was taken back. Follow the system message at the top again, not the later version shown in this conversation."}));
-                return;
             }
-            if doc["files"] != json!(files) {
-                doc["files"] = json!(files);
-                write_atomic(&path, &doc.to_string());
+            if stale_note {
+                // The edit was taken back: the text at the front is right again.
+                self.event("system_prompt_changed", json!({"reverted": true, "new_hash": fresh_hash}));
+                self.push_msg(json!({"role": "user", "content": format!(
+                    "{SYSTEM_PROMPT_NOTE}{fresh_hash}] The change to your system message was taken back. Follow the system message at the top again, not the later version shown in this conversation.")}));
             }
             return;
         }
-        if doc["pending_hash"].as_str() == Some(fresh_hash.as_str()) {
-            return; // this change was already appended once
+        if told == Some(fresh_hash.as_str()) {
+            return; // the conversation already ends with this version
+        }
+        if self.msgs.iter().any(|m| {
+            system_prompt_note_id(m) == Some(fresh_hash.as_str())
+                && m["content"].as_str().is_some_and(|c| c.contains(fresh.as_str()))
+        }) {
+            // Two versions in turn (started from two folders, with and without -p): name it, do not repeat it.
+            self.event("system_prompt_changed", json!({"again": true, "new_hash": fresh_hash, "frozen": true}));
+            self.push_msg(json!({"role": "user", "content": format!(
+                "{SYSTEM_PROMPT_NOTE}{fresh_hash}] The system prompt with this id applies again; its text is above in this conversation.")}));
+            return;
         }
         let old_files = doc["files"].as_object().cloned().unwrap_or_default();
         let mut changed: Vec<String> = Vec::new();
@@ -8452,7 +8717,7 @@ impl Agent {
         self.push_msg(json!({
             "role": "user",
             "content": format!(
-                "[nib] system prompt changed at {} (changed file: {}). Your system message stays frozen until your next compaction; the new text is below and takes effect in full then.
+                "{SYSTEM_PROMPT_NOTE}{fresh_hash}] system prompt changed at {} (changed file: {}). Your system message stays frozen until your next compaction; the new text is below and takes effect in full then.
 
 {}",
                 format_iso_utc(now_ms() as u64, false), names, fresh
@@ -9824,6 +10089,58 @@ impl Agent {
         )
     }
 
+    /// The API refused the request: go back to the transcript it took last, and keep what was said
+    /// since. False, with nothing changed, when there is no such copy.
+    fn revert_to_last_good(&mut self, e: &str) -> bool {
+        let Ok(good_raw) = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)) else {
+            return false;
+        };
+        let Ok(good_msgs) = parse_transcript(&good_raw) else {
+            return false;
+        };
+        let lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.take_arrived_messages_locked(); // sent while the API looked at the request
+        // The last good file is the last request the API took: neither the reply to it nor what was
+        // sent since is in there, and that is no edit. Tool results and images are left out, they
+        // may be the cause.
+        let last = self.msgs.iter().rposition(|m| m["role"] == "assistant");
+        let grown = self.msgs.starts_with(&good_msgs); // nothing older was edited
+        let newer = grown || last.is_some_and(|i| !good_msgs.contains(&self.msgs[i]));
+        let from = match last {
+            _ if grown => good_msgs.len(),
+            Some(i) if newer && self.msgs[i]["tool_calls"].is_null() => i,
+            Some(i) => i + 1,
+            None => 0,
+        };
+        let since: Vec<Value> = self.msgs[from..]
+            .iter()
+            .filter(|m| m["role"] == "user" || (m["role"] == "assistant" && m["tool_calls"].is_null()))
+            .filter(|m| m["content"].is_string())
+            .filter(|m| newer || !good_msgs.contains(m))
+            .cloned()
+            .collect();
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &good_raw) {
+            return false;
+        }
+        drop(lock);
+        self.msgs = good_msgs;
+        self.disk = good_raw;
+        self.last_good_len = Some(self.disk.len());
+        self.pending.clear();
+        self.sub_session = None;
+        self.codex_turn_state = None;
+        self.codex_cookies.clear();
+        self.event("transcript_edit_reverted", json!({"error": truncate(e, 400)}));
+        self.push_msg(json!({
+            "role": "user",
+            "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(e, 400))
+        }));
+        for m in since {
+            self.push_msg(m);
+        }
+        true
+    }
+
     fn should_trigger_transcript_revert(&self) -> bool {
         if self.ephemeral {
             return false;
@@ -10632,6 +10949,18 @@ impl Agent {
         if last_turn_ms == 0 || now.saturating_sub(last_turn_ms) < PROMPT_CACHE_MS {
             return false;
         }
+        // One cut per absence: when the start after it failed (provider down), the next start must
+        // not cut again, or the message that is still waiting for an answer would be the next to go.
+        let cut_since = fs::read_dir(&self.dir).into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_prefix("transcript.pre_cold_")
+                .and_then(|r| r.strip_suffix(".jsonl"))
+                .and_then(|t| t.parse::<u64>().ok())
+                .is_some_and(|t| t > last_turn_ms)
+        });
+        if cut_since {
+            return false;
+        }
         let min_ctx = self.cfg["cold_wake_min_tokens"].as_u64().unwrap_or(COLD_WAKE_MIN_TOKENS);
         let chars: usize = self.msgs.iter().map(|m| m.to_string().len()).sum();
         if ((chars / 4) as u64) < min_ctx {
@@ -10744,9 +11073,14 @@ impl Agent {
         let tail_budget = keep_chars.saturating_sub(fu_chars);
         let mut tail: Vec<Value> = Vec::new();
         let mut size = 0usize;
-        for m in self.msgs[start..].iter().rev() {
+        // After an absence, what came in since the last reply is still unanswered: keep all of it.
+        let unanswered = match (&cold, self.msgs.iter().rposition(|m| m["role"] == "assistant")) {
+            (Some(_), Some(i)) => i + 1,
+            _ => self.msgs.len(),
+        };
+        for (i, m) in self.msgs.iter().enumerate().skip(start).rev() {
             let s = m.to_string().len();
-            if !tail.is_empty() && size + s > tail_budget {
+            if i < unanswered && !tail.is_empty() && size + s > tail_budget {
                 break;
             }
             tail.push(m.clone());
@@ -10791,9 +11125,32 @@ impl Agent {
         // The tail can start in the middle of a tool call pair; repair it
         // before it is persisted so transcript.jsonl itself is never orphaned.
         sanitize_orphan_tool_pairs(&mut new_msgs);
+        // The file may have grown since it was last read: a message sent meanwhile is kept, and an
+        // edit by someone else wins over the cut (it is adopted at the next step).
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let now_on_disk = match fs::read_to_string(self.dir.join(TRANSCRIPT)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.disk.clone(),
+            read => read.unwrap_or_default(), // unreadable: like an edit, the next step repairs it
+        };
+        if now_on_disk != self.disk {
+            match now_on_disk.strip_prefix(self.disk.as_str()).map(parse_transcript) {
+                Some(Ok(arrived)) => new_msgs.extend(arrived),
+                _ => {
+                    self.event("handoff_skipped", json!({"reason": "transcript edited meanwhile"}));
+                    return;
+                }
+            }
+        }
+        let text = transcript_to_jsonl(&new_msgs);
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &text) {
+            self.event("handoff_skipped", json!({"reason": "transcript cannot be written"}));
+            return;
+        }
         self.msgs = new_msgs;
-        self.disk = transcript_to_jsonl(&self.msgs);
-        write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
+        self.disk = text;
+        // Messages not saved yet are in the new file already; saving them again would double them.
+        self.pending.clear();
+        self.last_good_len = None;
         self.ctx = (size / 4) as u64;
         self.compacted_since_usage = true;
         self.event(
@@ -11244,7 +11601,7 @@ impl Agent {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let start_turn = self.turn;
+        let mut start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let wake_enabled = self.self_wake_enabled();
@@ -11262,6 +11619,8 @@ impl Agent {
         };
         let mut reverted_edit = false;
         let mut run_had_tools = false;
+        // The answer given before a before_close reminder, until the model works on.
+        let mut closing_answer = String::new();
         // The task of this run, repeated by the finish check.
         let run_task = self.last_user_text();
         let mut cold_checked = false;
@@ -11368,36 +11727,11 @@ impl Agent {
                         && is_api_400
                         && reason != "context_overflow"
                         && self.should_trigger_transcript_revert()
+                        && self.revert_to_last_good(&e)
                     {
-                        if let Ok(good_raw) =
-                            fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT))
-                        {
-                            if let Ok(good_msgs) = parse_transcript(&good_raw) {
-                                reverted_edit = true;
-                                {
-                                    let _lock =
-                                        Flock::acquire(&self.dir.join("transcript.lock")).ok();
-                                    write_atomic(&self.dir.join(TRANSCRIPT), &good_raw);
-                                }
-                                self.msgs = good_msgs;
-                                self.disk = good_raw;
-                                self.last_good_len = Some(self.disk.len());
-                                self.pending.clear();
-                                self.sub_session = None;
-                                self.codex_turn_state = None;
-                                self.codex_cookies.clear();
-                                self.turn = self.turn.saturating_sub(1);
-                                self.event(
-                                    "transcript_edit_reverted",
-                                    json!({"error": truncate(&e, 400)}),
-                                );
-                                self.push_msg(json!({
-                                    "role": "user",
-                                    "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(&e, 400))
-                                }));
-                                continue;
-                            }
-                        }
+                        reverted_edit = true;
+                        self.turn = self.turn.saturating_sub(1);
+                        continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
@@ -11598,6 +11932,25 @@ impl Agent {
                 let require_wake = !no_tools
                     && wake_enabled
                     && self.cfg["require_wake_decision"].as_bool() != Some(false);
+
+                // A message sent while the model wrote this last reply is still unanswered. Stopping
+                // now would leave it so for good: deliver the reply and go on with the message.
+                // Like a run it had started itself, it gets all of `max_turns`; `step_turns` belongs to
+                // the host, which goes on by itself.
+                let used = self.turn.saturating_sub(start_turn);
+                let may_go_on = step_turns.is_none_or(|st| used < st);
+                let arrived = if may_go_on { self.take_arrived_messages() } else { 0 };
+                if arrived > 0 {
+                    emit_assistant_ev(self, &content);
+                    let waiting = if closing_answer.trim().is_empty() {
+                        std::mem::take(&mut self.last_pre_wake_nudge_content)
+                    } else {
+                        std::mem::take(&mut closing_answer)
+                    };
+                    self.deliver_and_go_on(&content, &waiting, streamed, arrived);
+                    start_turn = self.turn;
+                    continue;
+                }
                 let wake_changed_on_disk = if !wake_enabled {
                     false
                 } else {
@@ -11624,10 +11977,16 @@ impl Agent {
                     parse_wake_decision_at(&content, now_u64)
                 };
 
+                // Without a turn left the run would end as `max_turns` and the answer would be lost.
+                let used = self.turn.saturating_sub(start_turn);
+                let turn_left = (max_turns == 0 || used < max_turns)
+                    && step_turns.is_none_or(|st| used < st);
                 if !no_tools
+                    && turn_left
                     && advise_is_closing(&content, parsed_decision.as_ref(), wake_enabled)
                     && self.advise_before_close()
                 {
+                    closing_answer = strip_trailing_wake_footer(&content, now_u64);
                     emit_assistant_ev(self, &content);
                     continue;
                 }
@@ -11735,6 +12094,13 @@ impl Agent {
                         self.last_pre_wake_nudge_content.trim_end(),
                         final_content.trim()
                     );
+                    content_enriched = true;
+                }
+
+                // "Noted, nothing to add." after a before_close reminder is not the answer.
+                if !closing_answer.trim().is_empty() && !final_content.contains(closing_answer.trim()) {
+                    final_content =
+                        format!("{}\n\n{}", closing_answer.trim_end(), final_content.trim());
                     content_enriched = true;
                 }
 
@@ -11866,8 +12232,25 @@ impl Agent {
                     }
                 }
 
-                self.wake_soft_check_stop(run_had_tools);
                 self.apply_goal_marker(&final_content);
+                // From here on a new message starts a new run. One that is already in the file is
+                // answered now, and it cancels the wake this reply has just armed.
+                if may_go_on {
+                    let arrived = self.stop_unless_message();
+                    if arrived > 0 {
+                        emit_assistant_ev(self, &final_content);
+                        self.deliver_and_go_on(&final_content, "", streamed, arrived);
+                        closing_answer.clear();
+                        start_turn = self.turn;
+                        if !explicit_wake && read_wake_state(&self.dir).is_some() {
+                            let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "incoming_message");
+                        }
+                        continue;
+                    }
+                } else {
+                    self.save("stopped", None);
+                }
+                self.wake_soft_check_stop(run_had_tools);
                 emit_assistant_ev(self, &final_content);
                 let mut stop_ev = json!({"reason": "done"});
                 if let Some((turn, at)) = self.finish_check_at.as_ref() {
@@ -11913,7 +12296,6 @@ impl Agent {
                     eprintln!("nib: done {}", self.meter());
                     self.print_turn_cost();
                 }
-                self.save("stopped", None);
                 return 0;
             }
             self.schema_nudges = 0;
@@ -11925,6 +12307,7 @@ impl Agent {
             }
             let n = calls.len();
             run_had_tools = true;
+            closing_answer.clear();
             let mut results = Vec::with_capacity(n);
             let mut pending_images: Vec<(String, String)> = Vec::new();
             let progress_before = self.advise_progress_fingerprint();
@@ -12167,11 +12550,67 @@ fn alive(pid: i64) -> bool {
     }
 }
 
+/// When process `pid` started (clock ticks since boot, field 22 of /proc/PID/stat), Linux only.
+/// Together with the pid it names one process: after a crash or a box restart the bare pid may
+/// belong to any other program.
+fn pid_start(pid: i64) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// True when the process that wrote this registry line or meter is still alive. Lines from before
+/// `pid_start` was recorded are judged by the pid alone.
+fn record_alive(rec: &Value) -> bool {
+    let pid = rec["pid"].as_i64().unwrap_or(0);
+    alive(pid)
+        && match (rec["pid_start"].as_u64(), pid_start(pid)) {
+            (Some(then), Some(now)) => then == now,
+            _ => true,
+        }
+}
+
 fn read_meta(dir: &Path) -> Value {
-    fs::read_to_string(dir.join("meta.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null)
+    let path = dir.join("meta.json");
+    let read = || match read_state_text(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e.to_string()),
+        Ok(s) => serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()),
+    };
+    read().unwrap_or_else(|_| {
+        // Another program (an ETA, a parent edited by hand) may be in the middle of writing it.
+        thread::sleep(Duration::from_millis(50));
+        read().unwrap_or_else(|why| salvage_meta(dir, &why))
+    })
+}
+
+/// A damaged meter is about to be rewritten by whoever reads it: keep it as `meta.corrupt-<ms>.json`
+/// (its totals can be looked up there) and go on with what the registry knows about the agent, so
+/// it keeps its parent, goal status and wake.
+fn salvage_meta(dir: &Path, why: &str) -> Value {
+    let known = dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|state| read_state_text(&state.join("agents.jsonl")).ok())
+        .and_then(|t| {
+            let name = dir.file_name()?.to_str()?;
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["name"] == name)
+        })
+        .unwrap_or(Value::Null);
+    let kept = format!("meta.corrupt-{}.json", now_ms());
+    if fs::rename(dir.join("meta.json"), dir.join(&kept)).is_err() {
+        return known; // another process was faster
+    }
+    eprintln!("nib: {} was damaged ({why}); kept as {kept}, going on with the registry line", dir.join("meta.json").display());
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "meta_recovered", "error": why, "corrupt": kept}));
+    }
+    if known.is_object() {
+        write_atomic(&dir.join("meta.json"), &known.to_string());
+    }
+    known
 }
 
 /// The reader's rule for one registry line: `running` with a dead pid is `crashed`
@@ -12180,30 +12619,42 @@ pub(crate) const CRASHED_STATUS: &str = "crashed";
 const CRASHED_REASON: &str = "died";
 
 fn registry_fix(entry: &mut Value) {
-    let pid = entry["pid"].as_i64().unwrap_or(0);
-    if entry["status"] == "running" && !alive(pid) {
+    if entry["status"] == "running" && !record_alive(entry) {
         entry["status"] = json!(CRASHED_STATUS);
         entry["reason"] = json!(CRASHED_REASON);
+        entry["crashed_ms"] = json!(now_ms() as u64);
     }
+}
+
+/// How long after a crash was first seen the reaper still resumes the agent by itself.
+const CRASH_RESUME_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// A crash that some reader or another agent's save has already marked, and no reaper has handled.
+fn crash_not_handled(entry: &Value, now: u64) -> bool {
+    entry["status"] == CRASHED_STATUS
+        && entry["reason"] == CRASHED_REASON
+        && entry["crashed_ms"]
+            .as_u64()
+            .is_some_and(|t| now.saturating_sub(t) <= CRASH_RESUME_WINDOW_MS)
 }
 
 /// Rewrite any `running` registry line whose pid is dead to `crashed`, and repair its
 /// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
 /// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
 fn registry_repair(registry: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let has_dead = text.lines().any(|l| {
         serde_json::from_str::<Value>(l).ok().is_some_and(|v| {
-            v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0))
+            v["status"] == "running" && !record_alive(&v)
         })
     });
     if !has_dead {
         return false;
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let Ok(text) = fs::read_to_string(registry) else {
+    let Ok(text) = read_state_text(registry) else {
         return false;
     };
     let mut out: Vec<String> = Vec::new();
@@ -12212,7 +12663,7 @@ fn registry_repair(registry: &Path) -> bool {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
             Ok(mut v) => {
-                if v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0)) {
+                if v["status"] == "running" && !record_alive(&v) {
                     let pid = v["pid"].as_i64().unwrap_or(0);
                     let name = v["name"].as_str().unwrap_or("").to_string();
                     registry_fix(&mut v);
@@ -12237,7 +12688,7 @@ fn registry_repair(registry: &Path) -> bool {
         let mut meta = read_meta(&dir);
         if meta.is_object()
             && meta["status"] == "running"
-            && !alive(meta["pid"].as_i64().unwrap_or(0))
+            && !record_alive(&meta)
         {
             meta["status"] = json!(CRASHED_STATUS);
             meta["reason"] = json!(CRASHED_REASON);
@@ -12262,7 +12713,7 @@ fn registry_repair(registry: &Path) -> bool {
 /// The registry line for `name`, or none when the agent is not registered.
 fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
     registry_repair(registry);
-    let text = fs::read_to_string(registry).ok()?;
+    let text = read_state_text(registry).ok()?;
     text.lines().find_map(|l| {
         let mut v = serde_json::from_str::<Value>(l).ok()?;
         (v["name"].as_str() == Some(name)).then(|| {
@@ -12277,14 +12728,20 @@ fn registry_entry(registry: &Path, name: &str) -> Option<Value> {
 /// `running` line whose process is gone as `errored`. A line nib cannot parse is kept.
 fn registry_set(registry: &Path, entry: &Value) {
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let lines: Vec<String> = fs::read_to_string(registry)
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let text = match read_state_text(registry) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            // Writing now would leave only this agent in the registry.
+            eprintln!("nib: cannot read {}: {e}; not changed", registry.display());
+            return;
+        }
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
     let name = entry["name"].as_str().unwrap_or("");
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
     let mut replaced = false;
@@ -12325,7 +12782,7 @@ fn registry_apply_updates(registry: &Path, updates: &[(String, Value, Value)]) -
         return Vec::new();
     }
     let _lock = Flock::acquire(&registry.with_file_name("agents.lock"));
-    let text = fs::read_to_string(registry).unwrap_or_default();
+    let text = read_state_text(registry).unwrap_or_default();
     let mut done = vec![false; updates.len()];
     let mut applied: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
@@ -12432,7 +12889,7 @@ fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
     wake_wait_alive_with(&proc_cmdlines(), state_dir, name)
 }
 
-/// Start one wake firing in the background: `nib -n NAME "[self-wake] ..."` with
+/// Start one wake firing in the background: `nib -n NAME @inbox/msg-<ms>.md` with
 /// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
 fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
     let dir = agents_dir_in(state_dir).join(name);
@@ -12477,7 +12934,12 @@ fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg:
             cmd.arg("-m").arg(m);
         }
     }
-    cmd.arg(wake_msg)
+    // Same as run_wake_wait: argv carries the inbox file, not the text.
+    let arg = match write_inbox_msg(&dir, wake_msg) {
+        Some(p) => format!("@{}", p.display()),
+        None => wake_msg.to_string(), // better a visible reason than a lost wake
+    };
+    cmd.arg(arg)
         .current_dir(rec_root.as_deref().unwrap_or(root))
         .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
         .env("NIB_WAKE_FIRE", "1")
@@ -12556,7 +13018,7 @@ fn reap_stale_agents_with(
 ) -> ReapReport {
     let mut report = ReapReport::default();
     let registry = state_dir.join("agents.jsonl");
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     // Pass 1: reap stale `running` entries. Updates are applied under `agents.lock`
@@ -12570,11 +13032,8 @@ fn reap_stale_agents_with(
         if name.is_empty() || validate_agent_name(name).is_err() {
             continue;
         }
-        if entry["status"] != "running" {
-            continue;
-        }
-        let pid = entry["pid"].as_i64().unwrap_or(0);
-        if alive(pid) {
+        let died = entry["status"] == "running" && !record_alive(&entry);
+        if !died && !crash_not_handled(&entry, now) {
             continue;
         }
         let mut fixed = entry.clone();
@@ -12592,8 +13051,8 @@ fn reap_stale_agents_with(
         let dir = agents_dir_in(state_dir).join(name);
         let mut meta = read_meta(&dir);
         if meta.is_object()
-            && meta["status"] == "running"
-            && !alive(meta["pid"].as_i64().unwrap_or(0))
+            && (meta["status"] == "running" || meta["status"] == CRASHED_STATUS)
+            && !record_alive(&meta)
         {
             meta["status"] = json!(CRASHED_STATUS);
             meta["reason"] = json!("reaped");
@@ -12643,7 +13102,7 @@ fn reap_stale_agents_with(
     if external_wake_scheduler_enabled() {
         return report;
     }
-    let Ok(text) = fs::read_to_string(&registry) else {
+    let Ok(text) = read_state_text(&registry) else {
         return report;
     };
     for line in text.lines() {
@@ -13195,7 +13654,18 @@ fn open_agent_with_state(
         .unwrap_or("")
         .to_string();
     let tpath = dir.join(TRANSCRIPT);
-    let (disk, msgs) = match read_transcript(&tpath, "") {
+    let read = match read_transcript(&tpath, "") {
+        Err(_) => {
+            // Once more under the lock: the damage may have been an edit in progress.
+            let _lock = Flock::acquire(&dir.join("transcript.lock")).ok();
+            match read_transcript(&tpath, "") {
+                Err(why) => repair_transcript(&dir, &why).map(Some),
+                whole => whole,
+            }
+        }
+        whole => whole,
+    };
+    let (disk, msgs) = match read {
         Ok(None) => {
             let legacy = dir.join("transcript.json");
             if legacy.is_file() {
@@ -14084,12 +14554,15 @@ fn save_model_config(path: &Path, choice: &DetectedModel) -> Result<(), String> 
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let mut doc = match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
+        Ok(s) if s.trim().is_empty() => json!({}),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        // Starting from {} here would delete every other setting because of one typing error.
+        read => read
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+            .and_then(|d| if d.is_object() { Ok(d) } else { Err("not a JSON object".into()) })
+            .map_err(|e| format!("model not saved, {} is damaged: {e}", path.display()))?,
     };
-    if !doc.is_object() {
-        doc = json!({});
-    }
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("model".into(), json!(choice.id));
         if parse_subscription_model(&choice.id).is_some() {
@@ -15018,6 +15491,10 @@ struct ParsedRunArgs {
     print_mode: bool,
     /// The positional task: literal text, `@file`, or `-` for stdin.
     task: Option<String>,
+    /// `--message-file PATH`: read the message from PATH (argv carries only the path).
+    message_file: Option<String>,
+    /// `--message-stdin`: read the message from stdin (never visible in argv).
+    message_stdin: bool,
     over: Vec<(String, String)>,
 }
 
@@ -15058,7 +15535,7 @@ fn clear_agent_state(dir: &Path) -> Result<(), String> {
             kill_pid(pid);
         }
     }
-    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE] {
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, "system_prompt.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
@@ -15076,6 +15553,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         fresh: false,
         print_mode: false,
         task: None,
+        message_file: None,
+        message_stdin: false,
         over: vec![],
     };
     let mut end_of_opts = false;
@@ -15119,6 +15598,30 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                     i += 1;
                     continue;
                 }
+                "--message-stdin" => {
+                    if parsed.message_stdin || parsed.message_file.is_some() {
+                        return Err("--message-stdin cannot be combined with --message-file".into());
+                    }
+                    parsed.message_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "--message-file" => {
+                    let Some(v) = args.get(i + 1) else {
+                        return Err(format!("missing value for {a}"));
+                    };
+                    if parsed.message_stdin || parsed.message_file.is_some() {
+                        return Err(
+                            "--message-file cannot be combined with --message-stdin or another --message-file".into(),
+                        );
+                    }
+                    if v.is_empty() {
+                        return Err("empty --message-file path".into());
+                    }
+                    parsed.message_file = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
                 "--no-tools" => {
                     parsed
                         .over
@@ -15127,6 +15630,19 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                     continue;
                 }
                 _ => {
+                    if let Some(v) = a.strip_prefix("--message-file=") {
+                        if parsed.message_stdin || parsed.message_file.is_some() {
+                            return Err(
+                                "--message-file cannot be combined with --message-stdin or another --message-file".into(),
+                            );
+                        }
+                        if v.is_empty() {
+                            return Err("empty --message-file path".into());
+                        }
+                        parsed.message_file = Some(v.to_string());
+                        i += 1;
+                        continue;
+                    }
                     if let Some((k, v)) = is_kv_override(a) {
                         parsed.over.push((k.to_string(), v.to_string()));
                         i += 1;
@@ -15144,6 +15660,17 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             return Err(format!("unexpected argument: {a}"));
         }
         i += 1;
+    }
+    // `--message-file PATH` / `--message-stdin` are the safe way to send a message: the body
+    // stays out of the process command line (argv carries only the path, or nothing at all).
+    if parsed.message_file.is_some() || parsed.message_stdin {
+        if parsed.task.is_some() {
+            return Err("--message-file/--message-stdin cannot be combined with a positional task".into());
+        }
+        parsed.task = Some(match (&parsed.message_file, parsed.message_stdin) {
+            (Some(p), _) => format!("@{p}"),
+            _ => "-".to_string(),
+        });
     }
     Ok(parsed)
 }
@@ -15686,7 +16213,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         {
             apply_model_choice(&mut cfg, &choice);
             let target = setup_target_path(root, false);
-            let _ = save_model_config(&target, &choice);
+            if let Err(e) = save_model_config(&target, &choice) {
+                eprintln!("nib: {e}");
+            }
         } else {
             check_model_configured(&cfg);
         }
@@ -15722,20 +16251,52 @@ fn resolve_task_text(task: &str, stdin: &mut dyn Read) -> Result<String, String>
     }
 }
 
+/// Write a message into the agent's inbox (`inbox/msg-<ms>.md`) and return its
+/// absolute path. Internal callers pass `@<path>` in argv so the message body never
+/// appears in a process command line (2026-12-22: a shared message text matched
+/// `pkill -f` and killed every agent).
+fn write_inbox_msg(dir: &Path, body: &str) -> Option<PathBuf> {
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).ok()?;
+    let p = inbox.join(format!("msg-{}.md", now_ms()));
+    fs::write(&p, body).ok()?;
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        env::current_dir().ok()?.join(p)
+    };
+    Some(abs)
+}
+
 /// Ping a running agent: append one user message to its transcript under the
 /// lock. The agent reads the file again before its next model step.
 fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
+    send_ping_if(dir, from, text, &|| true).map(|_| ())
+}
+
+/// `send_ping`, but only while `running()` holds under the lock (see `stop_unless_message`).
+/// Returns false, with nothing written, when the agent has stopped.
+fn send_ping_if(
+    dir: &Path,
+    from: Option<&str>,
+    text: &str,
+    running: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let tpath = dir.join(TRANSCRIPT);
     let why = |e: io::Error| format!("cannot write {}: {e}", tpath.display());
     let _lock = Flock::acquire(&dir.join("transcript.lock"))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    if !running() {
+        return Ok(false);
+    }
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&tpath)
         .map_err(why)?;
     let mut line = String::new();
-    if fs::read_to_string(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with('\n')) {
+    // By bytes: after a line cut off inside a character the file is no text any more.
+    if fs::read(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with(b"\n")) {
         line.push('\n');
     }
     line.push_str(&json!({"role": "user", "content": text}).to_string());
@@ -15746,13 +16307,10 @@ fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
         .append(true)
         .open(dir.join("events.jsonl"))
     {
-        let _ = writeln!(
-            ev,
-            "{}",
-            json!({"t": now_ms() as u64, "kind": "ping", "from": from, "text": truncate(text, 2000)})
-        );
+        let line = json!({"t": now_ms() as u64, "kind": "ping", "from": from, "text": truncate(text, 2000)});
+        let _ = ev.write_all(format!("{line}\n").as_bytes());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A headless run started from an agent's `bash` tool inherits the tool's
@@ -16111,50 +16669,55 @@ fn local_meta_box_guard(name: &str, dir: &Path) {
     }
 }
 
-/// Spawn a detached restart of a dead agent through its recorded launcher wrapper
-/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path.
-/// Same env/root/state the wrapper expects. Returns false when the spawn failed.
-fn spawn_launcher_restart(
+/// Run a message for a stopped or dead agent through the launcher it last ran under
+/// (e.g. nib-wake-opus / /tmp/nib), with the message in a file passed as @path and the caller's
+/// options (`-p`, `--fresh`, `-m`, key=value) passed on. The agent gets its own process group, so
+/// it finishes its turn even when the sender is killed (`timeout 30 nib -n X ...`). Waits for it,
+/// prints its reply and returns its exit code; None when the launcher could not be started.
+fn run_through_launcher(
     launcher: &Path,
     root: &Path,
     state_dir: &Path,
     dir: &Path,
     name: &str,
+    options: &[String],
     task_text: &str,
-) -> bool {
-    let _ = fs::create_dir_all(dir.join("out"));
-    let msg_file = dir.join("out").join(format!("restart-{}.txt", now_ms()));
+) -> Option<i32> {
+    let out_dir = dir.join("out");
+    let _ = fs::create_dir_all(&out_dir);
+    let id = format!("restart-{}-{}", now_ms(), process::id());
+    let msg_file = out_dir.join(format!("{id}.txt"));
     write_atomic(&msg_file, task_text);
+    let reply_file = out_dir.join(format!("{id}.out"));
     let mut cmd = Command::new(launcher);
-    cmd.arg("-n")
+    cmd.args(options)
+        .arg("-n")
         .arg(name)
         .arg(format!("@{}", msg_file.display()))
         .current_dir(root)
         .env("NIB_ROOT", root)
         .env("NIB_STATE_DIR", state_dir)
-        .env("NIB_RESTARTED", "1")
+        .env("NIB_WAKE_BIN", launcher)
+        .env("NIB_RESTARTED", name)
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
-    let log_path = dir.join("out").join("nib.log");
-    if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-        if let Ok(log2) = log.try_clone() {
-            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
-        } else {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-    } else {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
+    cmd.stdout(fs::File::create(&reply_file).map_or_else(|_| Stdio::null(), Stdio::from));
+    let log = fs::OpenOptions::new().create(true).append(true).open(out_dir.join("nib.log"));
+    cmd.stderr(log.map_or_else(|_| Stdio::null(), Stdio::from));
     #[cfg(unix)]
-    {
-        cmd.group().spawn().is_ok()
-    }
+    let child = cmd.group().spawn();
     #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
-            .spawn()
-            .is_ok()
+    let child = cmd
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .spawn();
+    let mut child = child.ok()?;
+    eprintln!("nib: {name} runs via {}", launcher.display());
+    let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(1);
+    if let Ok(reply) = fs::read(&reply_file) {
+        let _ = io::stdout().lock().write_all(&reply);
+        let _ = fs::remove_file(&reply_file);
     }
+    Some(code)
 }
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
@@ -16191,9 +16754,12 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
     // A message for a dead process restarts it. If it ran under its own launcher wrapper
     // (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent), spawn through that wrapper
-    // rather than starting it here as a plain nib. Inside the wrapper the env matches, so
-    // the restarted process runs in-process and cannot loop.
-    {
+    // rather than starting it here as a plain nib. NIB_RESTARTED names the agent this process was
+    // started for, so there is one such hop at most, whatever the launcher does with its env. It
+    // is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+    let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
+    env::remove_var("NIB_RESTARTED");
+    if !restarted {
         let reg_path = state_dir.join("agents.jsonl");
         let entry = registry_entry(&reg_path, &name);
         let cur_wake_bin = env::var_os("NIB_WAKE_BIN")
@@ -16219,36 +16785,65 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                         .as_ref()
                         .and_then(|e| e["state_dir"].as_str())
                         .map(PathBuf::from);
-                    if spawn_launcher_restart(
+                    let mut options: Vec<String> = Vec::new();
+                    if parsed.print_mode {
+                        options.push("-p".into());
+                    }
+                    if parsed.fresh {
+                        options.push("--fresh".into());
+                    }
+                    options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+                    // This process now waits for the turn: started by an agent's tool (`nib -n t msg &`),
+                    // it must not hold the tool's pipes meanwhile, or the tool call would not return.
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::create_dir_all(dir.join("out"));
+                        detach_output_from_tool(&dir, parent.is_some());
+                    }
+                    if let Some(code) = run_through_launcher(
                         Path::new(&launcher),
                         rec_root.as_deref().unwrap_or(root),
                         rec_state.as_deref().unwrap_or(&state_dir),
                         &dir,
                         &name,
+                        &options,
                         &task_text,
                     ) {
-                        eprintln!("nib: restarted {name} via {launcher}");
-                        return 0;
+                        return code;
                     }
                 }
             }
         }
     }
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
-    // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
-    if is_running(&state_dir.join("agents.jsonl"), &name) {
-        if parsed.fresh {
-            die(&format!(
-                "agent {name} is already running; --fresh needs a stopped agent"
-            ));
+    // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
+    let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
+    let running = || is_running(&state_dir.join("agents.jsonl"), &name);
+    let _run_lock = loop {
+        let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+        // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
+        if running() {
+            if parsed.fresh {
+                die(&format!(
+                    "agent {name} is already running; --fresh needs a stopped agent"
+                ));
+            }
+            if !is_self_wake {
+                let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
+            }
+            if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
+                eprintln!("nib: sent to {name} (running)");
+                return 0;
+            }
         }
-        if !is_self_wake {
-            let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
+        if matches!(lock, RunLock::Busy) {
+            die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
         }
-        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
-        eprintln!("nib: sent to {name} (running)");
-        return 0;
-    }
+        // It stopped between the two looks: never start beside it without the lock.
+        if !matches!(lock, RunLock::Running) {
+            break lock;
+        }
+    };
     let mut cfg = load_config_in(root, &state_dir, &parsed.over);
     check_model_configured(&cfg);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
@@ -16433,6 +17028,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut at_arg: Option<String> = None;
     let mut in_arg: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut reason_file: Option<String> = None;
     let mut positional_reason: Vec<String> = Vec::new();
     let mut clear = false;
     let mut no_timer = false;
@@ -16458,6 +17054,11 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             i += 1;
             continue;
         }
+        if let Some(v) = a.strip_prefix("--reason-file=") {
+            reason_file = Some(v.to_string());
+            i += 1;
+            continue;
+        }
         if let Some(v) = a.strip_prefix("--name=") {
             name = v.to_string();
             i += 1;
@@ -16465,7 +17066,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
         match a.as_str() {
             "-h" | "--help" => {
-                outln!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text>] [--no-timer] [--json] [reason]");
+                outln!("usage: nib wake [-n NAME] [--at <ISO-8601> | --in <dur> | --clear] [--reason <text> | --reason-file <path>] [--no-timer] [--json] [reason]");
                 outln!();
                 outln!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
                 outln!("Any incoming external message cancels a pending wake automatically.");
@@ -16497,6 +17098,13 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                     return fail(&format!("missing value for {a}"));
                 };
                 reason = Some(v.clone());
+                i += 2;
+            }
+            "--reason-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    return fail("missing value for --reason-file");
+                };
+                reason_file = Some(v.clone());
                 i += 2;
             }
             "--clear" => {
@@ -16534,6 +17142,20 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     }
     if let Err(e) = validate_agent_name(&name) {
         return fail(&e);
+    }
+    if let Some(rf) = reason_file {
+        if reason.is_some() {
+            return fail("--reason-file cannot be combined with --reason");
+        }
+        match fs::read_to_string(&rf) {
+            Ok(t) => {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    reason = Some(t);
+                }
+            }
+            Err(e) => return fail(&format!("cannot read --reason-file {rf}: {e}")),
+        }
     }
     if reason.is_none() && !positional_reason.is_empty() {
         reason = Some(positional_reason.join(" "));
@@ -16637,7 +17259,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         }
         // Periodically verify our token is still active so cancelled timers exit promptly.
         match read_wake_state(&dir) {
-            Some(w) if w.token == token => {}
+            Some(w) if w.token == token || w.token == DAMAGED_WAKE => {}
             _ => return 0,
         }
         let rem = at_ms.saturating_sub(now);
@@ -16651,7 +17273,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         let Some(cur) = read_wake_state(&dir) else {
             return 0;
         };
-        if cur.token != token {
+        if cur.token != token && cur.token != DAMAGED_WAKE {
             return 0;
         }
         let saved_model = read_meta(&dir)["model"]
@@ -16701,8 +17323,18 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
             cmd.arg("-m").arg(m);
         }
     }
-    cmd.arg(&wake_msg)
-        .current_dir(root)
+    // The wake text goes into the agent's inbox; argv carries only the file path
+    // (or `-` with the text on stdin if the file cannot be written).
+    let inbox_msg = write_inbox_msg(&dir, &wake_msg).or_else(|| {
+        let p = env::temp_dir().join(format!("nib-wake-msg-{}.md", now_ms()));
+        fs::write(&p, &wake_msg).ok().map(|_| p)
+    });
+    if let Some(p) = &inbox_msg {
+        cmd.arg(format!("@{}", p.display()));
+    } else {
+        cmd.arg("-").stdin(Stdio::piped());
+    }
+    cmd.current_dir(root)
         .env("NIB_ROOT", root)
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
@@ -16722,10 +17354,20 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     } else {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    match cmd.status() {
-        Ok(st) => st.code().unwrap_or(0),
-        Err(_) => 1,
-    }
+    let code = if inbox_msg.is_some() {
+        match cmd.status() {
+            Ok(st) => st.code().unwrap_or(0),
+            Err(_) => 1,
+        }
+    } else if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(wake_msg.as_bytes());
+        }
+        child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
+    } else {
+        1
+    };
+    code
 }
 
 fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
@@ -19153,6 +19795,24 @@ print(json.dumps(out))
     }
 
     #[test]
+    fn test_write_inbox_msg_keeps_body_out_of_argv() {
+        let tmp = TempDir::new("inbox-msg");
+        let dir = tmp.0.join("agents").join("worker");
+        let body = "close chromium tabs";
+        let p = write_inbox_msg(&dir, body).expect("inbox message written");
+        assert!(p.is_absolute(), "path must be absolute: {p:?}");
+        assert!(p.starts_with(dir.join("inbox")), "under inbox/: {p:?}");
+        assert!(
+            p.file_name().and_then(|f| f.to_str()).unwrap_or("").starts_with("msg-"),
+            "msg-<ts>.md name: {p:?}"
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        // The argv form `@<path>` carries only the path, never the body.
+        let argv = format!("-n worker @{}", p.display());
+        assert!(!argv.contains(body));
+    }
+
+    #[test]
     fn test_parse_run_args_and_resolve_task() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
 
@@ -19174,6 +19834,8 @@ print(json.dumps(out))
                 fresh: true,
                 print_mode: false,
                 task: Some("fix tests".into()),
+                message_file: None,
+                message_stdin: false,
                 over: vec![
                     ("model".into(), "gpt-6.2-astra".into()),
                     ("model_extra".into(), "1".into())
@@ -19190,6 +19852,8 @@ print(json.dumps(out))
                 fresh: false,
                 print_mode: false,
                 task: None,
+                message_file: None,
+                message_stdin: false,
                 over: vec![]
             }
         );
@@ -19214,6 +19878,28 @@ print(json.dumps(out))
 
         let with_file = parse_run_args(&s(&["@prompt.md"])).unwrap();
         assert_eq!(with_file.task.as_deref(), Some("@prompt.md"));
+
+        // --message-file / --message-stdin: the body lives in a file or stdin, never in argv.
+        let mf = parse_run_args(&s(&["-n", "worker", "--message-file", "/tmp/msg.md"])).unwrap();
+        assert_eq!(mf.task.as_deref(), Some("@/tmp/msg.md"));
+        assert_eq!(mf.message_file.as_deref(), Some("/tmp/msg.md"));
+        assert!(!mf.message_stdin);
+        let mf_eq = parse_run_args(&s(&["--message-file=/tmp/msg.md"])).unwrap();
+        assert_eq!(mf_eq.task.as_deref(), Some("@/tmp/msg.md"));
+        let ms = parse_run_args(&s(&["-n", "worker", "--message-stdin"])).unwrap();
+        assert_eq!(ms.task.as_deref(), Some("-"));
+        assert!(ms.message_stdin);
+        assert!(parse_run_args(&s(&["--message-file", "/tmp/a", "inline text"])).is_err());
+        assert!(parse_run_args(&s(&["--message-stdin", "inline text"])).is_err());
+        assert!(parse_run_args(&s(&["--message-stdin", "--message-file", "/tmp/a"])).is_err());
+        assert_eq!(
+            parse_run_args(&s(&["--message-file"])).unwrap_err(),
+            "missing value for --message-file"
+        );
+        assert_eq!(
+            parse_run_args(&s(&["--message-file="])).unwrap_err(),
+            "empty --message-file path"
+        );
 
         assert_eq!(
             parse_run_args(&s(&["-d", "go"])).unwrap_err(),
@@ -23334,6 +24020,157 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
         );
     }
 
+    /// An agent folder with these files, and a way to start the agent in it.
+    fn damaged_agent(tag: &str, transcript: &[u8], last_good: &[u8]) -> (TempDir, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let dir = agents_dir(&tmp.0).join("dmg");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TRANSCRIPT), transcript).unwrap();
+        if !last_good.is_empty() {
+            fs::write(dir.join(LAST_GOOD_TRANSCRIPT), last_good).unwrap();
+        }
+        (tmp, dir)
+    }
+
+    fn start_damaged(tmp: &TempDir, dir: &Path) -> Result<Vec<String>, String> {
+        let ag = open_agent(&tmp.0, dir.to_path_buf(), false, defaults(), None, false, false)?;
+        assert_eq!(
+            fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(),
+            transcript_to_jsonl(&ag.msgs),
+            "file and memory agree"
+        );
+        Ok(ag.msgs.iter().map(|m| m["content"].as_str().unwrap().to_string()).collect())
+    }
+
+    fn kept_damaged(dir: &Path) -> Vec<Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("transcript.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect()
+    }
+
+    fn said(texts: &[&str]) -> Vec<u8> {
+        let role = |i: usize| if i.is_multiple_of(2) { "user" } else { "assistant" };
+        let msgs: Vec<Value> = texts.iter().enumerate().map(|(i, t)| json!({"role": role(i), "content": t})).collect();
+        transcript_to_jsonl(&msgs).into_bytes()
+    }
+
+    #[test]
+    fn damaged_transcript_with_a_bad_byte_is_not_an_empty_memory() {
+        let mut raw = said(&["TASK", "on it", "and?", "done"]);
+        let at = raw.windows(5).position(|w| w == b"on it").unwrap();
+        raw[at] = 0xff;
+        let (tmp, dir) = damaged_agent("dmg-byte", &raw, &said(&["TASK"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "\u{fffd}n it", "and?", "done"]);
+        assert_eq!(kept_damaged(&dir), [raw], "the damaged file is kept");
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(ev.contains("transcript_autorecovered"), "{ev}");
+    }
+
+    #[test]
+    fn damaged_transcript_with_half_a_last_line_loses_only_that_line() {
+        let whole = said(&["TASK", "on it"]);
+        // Cut inside a character, as a full disk does.
+        let half = "{\"role\":\"user\",\"content\":\"caf\u{e9}".as_bytes();
+        let raw = [&whole[..], &half[..half.len() - 1]].concat();
+        let (tmp, dir) = damaged_agent("dmg-half", &raw, b"");
+        // A message sent before the agent starts again stands on its own line.
+        send_ping(&dir, None, "are you there?").unwrap();
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "are you there?"]);
+        assert_eq!(kept_damaged(&dir).len(), 1);
+    }
+
+    #[test]
+    fn damaged_transcript_falls_back_to_a_last_good_copy_that_has_more() {
+        let raw = [b"{garbage\n\xff\xfe\n".as_slice(), &said(&["NEW QUESTION"])].concat();
+        let (tmp, dir) = damaged_agent("dmg-good", &raw, &said(&["TASK", "on it", "and?"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "and?", "NEW QUESTION"]);
+        assert_eq!(kept_damaged(&dir), [raw]);
+    }
+
+    #[test]
+    fn damaged_transcript_without_anything_to_read_is_left_alone() {
+        for raw in [b"\xff\xfe\n".as_slice(), b"{\"role\":\"us"] {
+            let (tmp, dir) = damaged_agent("dmg-none", raw, b"");
+            assert!(start_damaged(&tmp, &dir).unwrap_err().contains("does not parse"));
+            assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "not overwritten");
+        }
+        // No file at all is still a new agent.
+        let (tmp, dir) = damaged_agent("dmg-new", b"", b"");
+        fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+        assert!(open_agent(&tmp.0, dir, false, defaults(), None, false, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_transcript_that_cannot_be_read_is_not_an_empty_memory() {
+        // A link in a circle: it exists, and every read fails, also for root.
+        for good in [said(&["TASK", "on it"]), vec![]] {
+            let (tmp, dir) = damaged_agent("dmg-loop", b"", &good);
+            fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+            std::os::unix::fs::symlink(TRANSCRIPT, dir.join(TRANSCRIPT)).unwrap();
+            if good.is_empty() {
+                assert!(start_damaged(&tmp, &dir).is_err(), "nothing to go on from");
+                assert!(fs::symlink_metadata(dir.join(TRANSCRIPT)).unwrap().is_symlink(), "left alone");
+            } else {
+                assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it"]);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_transcript_of_a_running_agent_keeps_newer_messages() {
+        let tmp = TempDir::new("dmg-run");
+        let dir = tmp.0.join("agent");
+        let msgs = vec![json!({"role": "user", "content": "TASK"}), json!({"role": "assistant", "content": "on it"})];
+        let mut ag = test_agent(dir.clone(), defaults(), msgs);
+        fs::write(dir.join(LAST_GOOD_TRANSCRIPT), said(&["TASK"])).unwrap();
+        assert!(ag.save("running", None));
+        let mut raw = said(&["TASK", "on it", "NEW QUESTION"]);
+        raw.extend(b"\xff{half");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        ag.push_msg(json!({"role": "assistant", "content": "not saved yet"}));
+        assert!(ag.save("running", None));
+        let texts: Vec<&str> = ag.msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(texts, ["TASK", "on it", "NEW QUESTION", "not saved yet"]);
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), transcript_to_jsonl(&ag.msgs));
+        assert_eq!(kept_damaged(&dir), [raw]);
+    }
+
+    #[test]
+    fn a_new_message_survives_a_rejected_request() {
+        for question in ["NEW QUESTION", "continue"] {
+            let tmp = TempDir::new("reject-keeps-message");
+            let dir = agents_dir(&tmp.0).join("rej");
+            fs::create_dir_all(dir.join("inbox")).unwrap();
+            fs::create_dir_all(dir.join("out")).unwrap();
+            let reply = |t: &str| (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": t}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
+            let (base, rx, handle) = spawn_mock_http(vec![
+                reply("first answer"),
+                (400, json!({"error": {"message": "bad request"}})),
+                reply("second answer"),
+            ]);
+            let mut cfg = defaults();
+            cfg["model"] = json!("test-model");
+            cfg["api_base"] = json!(base);
+            cfg["api_format"] = json!("openai");
+            // "continue" was already said once: the same words again are a new message.
+            let mut ag = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": "continue"})]);
+            assert_eq!(ag.run(), 0);
+            ag.push_msg(json!({"role": "user", "content": question}));
+            assert_eq!(ag.run(), 0);
+            handle.join().unwrap();
+            let third = rx.try_iter().nth(2).unwrap().1["messages"].as_array().unwrap().clone();
+            let texts: Vec<&str> = third[1..].iter().filter_map(|m| m["content"].as_str()).collect();
+            assert_eq!(texts.last(), Some(&question), "the question is what gets answered: {texts:?}");
+            assert_eq!(texts.iter().filter(|t| **t == "first answer").count(), 1, "{texts:?}");
+            let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+            assert_eq!(disk, transcript_to_jsonl(&ag.msgs), "file and memory agree");
+        }
+    }
+
     #[test]
     fn test_transcript_and_last_good_append_in_place_across_turns() {
         let tmp = TempDir::new("append-inplace");
@@ -24970,7 +25807,22 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             logged.contains("-n timertest"),
             "expected -n timertest, got: {logged}"
         );
-        assert!(logged.contains("[self-wake] fast fire"), "got: {logged}");
+        // Regression (2026-12-22): the self-wake message body must NOT be in the child's argv
+        // (a shared word in argv let `pkill -f` kill every agent). argv carries only @path.
+        assert!(
+            !logged.contains("fast fire"),
+            "self-wake message body leaked into child argv: {logged}"
+        );
+        let at = logged
+            .split_whitespace()
+            .find(|w| w.starts_with('@'))
+            .unwrap_or_else(|| panic!("expected @<inbox file> arg, got: {logged}"));
+        assert!(
+            at.contains("/inbox/msg-") && at.ends_with(".md"),
+            "expected inbox/msg-<ts>.md path, got: {at}"
+        );
+        let body = fs::read_to_string(at.trim_start_matches('@')).unwrap();
+        assert_eq!(body, "[self-wake] fast fire");
 
         // 3. Stale/cancelled token in run_wake_wait must NOT fire (zero duplicate turns)
         let _ = fs::remove_file(&log_file);
@@ -28336,6 +29188,145 @@ Keep builds green.
         drop(tmp);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_reused_pid_does_not_keep_a_dead_agent_running() {
+        // This test process stands for the unrelated program that got the dead agent's pid.
+        let me = process::id() as i64;
+        let (_tmp, _root, reg, _dir) = reaper_fixture("pid-reuse", "gone", me, "stopped", None, None);
+        let line = |start: Value| json!({"name": "gone", "pid": me, "pid_start": start, "status": "running"});
+        registry_set(&reg, &line(json!(pid_start(me).unwrap() + 1)));
+        assert_eq!(registry_entry(&reg, "gone").unwrap()["status"], "crashed");
+        registry_set(&reg, &line(json!(pid_start(me).unwrap())));
+        assert!(is_running(&reg, "gone"), "the same process is alive");
+        registry_set(&reg, &line(Value::Null));
+        assert!(is_running(&reg, "gone"), "a line from an older nib is judged by the pid");
+    }
+
+    #[test]
+    fn test_reaper_resumes_a_crash_that_another_agent_saw_first() {
+        let now = now_ms() as u64;
+        let (_tmp, root, reg, dir) =
+            reaper_fixture("crash-seen", "worker", 99999980, "running", None, None);
+        // Any other agent's step rewrites the registry and marks the dead line.
+        registry_set(&reg, &json!({"name": "other", "pid": process::id(), "status": "running"}));
+        let state_dir = root.join(".nib");
+        let reap = |t: u64| {
+            reap_stale_agents_with(&root, &state_dir, t, None, &|_, _| true, &mut |_: &str, _: &str| {})
+        };
+        let rep = reap(now);
+        assert_eq!(rep.resumed, vec!["worker".to_string()], "{rep:?}");
+        assert!(read_wake_state(&dir).is_some(), "a wake is armed");
+        assert!(reap(now).reaped.is_empty(), "handled once");
+        // An old crash nobody handled is left alone: no crowd of agents after an update.
+        for crashed_ms in [json!(now - 2 * CRASH_RESUME_WINDOW_MS), Value::Null] {
+            registry_set(&reg, &json!({"name": "old", "pid": 99999979, "status": "crashed", "reason": "died", "crashed_ms": crashed_ms}));
+            assert!(reap(now).reaped.is_empty());
+        }
+    }
+
+    #[test]
+    fn damaged_registry_keeps_every_other_agent() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-byte", "worker", 1, "stopped", None, None);
+        for i in 0..5 {
+            registry_set(&reg, &json!({"name": format!("a{i}"), "status": "stopped", "task": format!("job {i}")}));
+        }
+        let mut raw = fs::read(&reg).unwrap();
+        let at = raw.windows(5).position(|w| w == b"job 3").unwrap();
+        raw[at] = 0xff;
+        fs::write(&reg, &raw).unwrap();
+        // The next save of any agent.
+        registry_set(&reg, &json!({"name": "worker", "pid": process::id(), "status": "running"}));
+        let names: Vec<String> = String::from_utf8_lossy(&fs::read(&reg).unwrap())
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["worker", "a0", "a1", "a2", "a3", "a4"]);
+        fs::write(&reg, &raw).unwrap();
+        assert!(registry_entry(&reg, "a3").is_some(), "readers find it too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_registry_that_cannot_be_read_is_not_overwritten() {
+        let (_tmp, _root, reg, _dir) = reaper_fixture("reg-loop", "worker", 1, "stopped", None, None);
+        fs::remove_file(&reg).unwrap();
+        std::os::unix::fs::symlink("agents.jsonl", &reg).unwrap(); // every read fails, also for root
+        registry_set(&reg, &json!({"name": "worker", "status": "running"}));
+        assert!(fs::symlink_metadata(&reg).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn damaged_meter_is_kept_and_the_agent_keeps_its_parent_and_goal_status() {
+        let (_tmp, root, reg, dir) = reaper_fixture("meta-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), "ship it\n").unwrap();
+        registry_set(&reg, &json!({"name": "worker", "status": "stopped", "parent": "boss", "goal": "ship it", "goal_status": "paused"}));
+        let half = br#"{"status":"stopped","parent":"boss","goal_status":"paused","turn":812,"cost_usd":31.5,"tas"#;
+        fs::write(dir.join("meta.json"), half).unwrap();
+        // Setting a wake rewrites the meter.
+        set_wake_state_in(&root, &root.join(".nib"), "worker", now_ms() as u64 + 600_000, None, false, "test").unwrap();
+        let meta = read_meta(&dir);
+        assert_eq!((&meta["parent"], &meta["goal_status"]), (&json!("boss"), &json!("paused")), "{meta}");
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("meta.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(kept, [half.to_vec()], "the totals can still be looked up");
+    }
+
+    #[test]
+    fn damaged_goal_is_still_a_goal() {
+        let (_tmp, _root, _reg, dir) = reaper_fixture("goal-byte", "worker", 1, "stopped", None, None);
+        fs::write(dir.join(GOAL_FILE), b"ship it \xff\n<!-- nib:ongoing -->\n").unwrap();
+        fs::write(dir.join("meta.json"), r#"{"status":"stopped","goal_status":"paused"}"#).unwrap();
+        let (goal, status, _) = read_goal_state(&dir, "worker");
+        assert!(goal.is_some_and(|g| g.starts_with("ship it")));
+        assert_eq!(status.as_deref(), Some("paused"));
+    }
+
+    #[test]
+    fn damaged_wake_still_wakes_the_agent() {
+        let now = now_ms() as u64;
+        let (_tmp, root, _reg, dir) =
+            reaper_fixture("wake-byte", "worker", 1, "stopped", Some(now as i64 - 1000), Some("check build"));
+        let half = fs::read(dir.join(WAKE_FILE)).unwrap()[..20].to_vec();
+        fs::write(dir.join(WAKE_FILE), &half).unwrap();
+        fs::write(
+            dir.join("meta.json"),
+            json!({"status": "stopped", "next_wake_at": "2026-12-23T01:00Z", "next_wake_at_ms": now - 1000, "next_wake_reason": "check build"}).to_string(),
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        reap_stale_agents_with(&root, &root.join(".nib"), now, None, &|_, _| false, &mut |n: &str, m: &str| {
+            sent.push((n.to_string(), m.to_string()))
+        });
+        assert_eq!(sent, [("worker".to_string(), "[self-wake] check build".to_string())]);
+        assert!(!dir.join(WAKE_FILE).exists(), "once");
+    }
+
+    #[test]
+    fn damaged_config_is_not_replaced_when_a_model_is_picked() {
+        let tmp = TempDir::new("cfg-typo");
+        let path = tmp.0.join("config.json");
+        let choice = DetectedModel {
+            id: "m".into(),
+            provider: "p".into(),
+            label: "M".into(),
+            api_base: None,
+            api_key_env: None,
+            api_format: None,
+        };
+        // A comma too many, as after an edit by hand.
+        let typed = "{\"max_turns\": 50, \"skills\": \"off\",}\n";
+        fs::write(&path, typed).unwrap();
+        assert!(save_model_config(&path, &choice).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), typed);
+        fs::write(&path, "\n").unwrap();
+        assert!(save_model_config(&path, &choice).is_ok(), "an empty file has nothing to lose");
+    }
+
     #[test]
     fn test_crashed_status_on_read_and_page_data_is_distinct() {
         let (_tmp, _root, reg, dir) = reaper_fixture(
@@ -28474,12 +29465,17 @@ Keep builds green.
         let mut fired = String::new();
         for _ in 0..100 {
             fired = fs::read_to_string(&args_file).unwrap_or_default();
-            if fired.contains("[self-wake] do thing") {
+            if fired.contains(".md") {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(fired.trim(), "-n woken [self-wake] do thing", "launcher args: {fired:?}");
+        let file = fired
+            .trim()
+            .strip_prefix("-n woken @")
+            .unwrap_or_else(|| panic!("launcher args: {fired:?}"));
+        assert!(!file.contains(' '), "launcher args: {fired:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), "[self-wake] do thing");
     }
 
     fn cold_agent(tag: &str, cfg: Value, idle_ms: u64) -> (std::path::PathBuf, Agent) {
@@ -28540,6 +29536,153 @@ Keep builds green.
     }
 
     #[test]
+    fn a_message_or_edit_that_arrives_during_the_cut_is_kept() {
+        let (dir, mut a) = cold_agent("cut-ping", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        send_ping(&dir, None, "PING: stop, wrong account").unwrap(); // after the last read of the file
+        assert!(a.compact_before_cold_read(last));
+        assert!(transcript_to_jsonl(&a.msgs).contains("PING: stop, wrong account"));
+        assert!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap().contains("PING: stop, wrong account"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut a) = cold_agent("cut-edit", json!({}), 61 * 60_000);
+        let edited = json!({"role": "user", "content": "EDITED BY HAND"}).to_string() + "\n";
+        fs::write(dir.join(TRANSCRIPT), &edited).unwrap();
+        a.compact_before_cold_read(last);
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), edited, "the edit wins");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_message_falls_between_the_last_look_and_the_stop() {
+        let tmp = TempDir::new("last-look");
+        let dir = tmp.0.join(".nib/agents/t");
+        fs::create_dir_all(&dir).unwrap();
+        let reg = tmp.0.join(".nib/agents.jsonl");
+        let running = || is_running(&reg, "t");
+        let mut a = open_agent(&tmp.0, dir.clone(), true, defaults(), None, false, false).unwrap();
+        a.push_msg(json!({"role": "user", "content": "one"}));
+        assert!(a.save("running", None));
+        a.push_msg(json!({"role": "assistant", "content": "reply to one"}));
+        assert_eq!(send_ping_if(&dir, None, "two", &running), Ok(true));
+        assert_eq!(a.stop_unless_message(), 1, "a message came: no stop");
+        assert!(running());
+        a.push_msg(json!({"role": "assistant", "content": "reply to two"}));
+        assert_eq!(a.stop_unless_message(), 0);
+        assert_eq!(send_ping_if(&dir, None, "three", &running), Ok(false), "too late: the sender starts a run");
+        let disk = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
+        let said: Vec<&str> = disk.iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(said, ["one", "reply to one", "two", "reply to two"]);
+    }
+
+    #[test]
+    fn the_cut_does_not_overwrite_a_file_it_cannot_read() {
+        let (dir, mut a) = cold_agent("cut-byte", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        let mut raw = fs::read(dir.join(TRANSCRIPT)).unwrap();
+        raw.extend(b"{\"role\":\"user\",\"content\":\"new \xff message\"}\n");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        a.compact_before_cold_read(last);
+        assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "repaired at the next step, not lost");
+        assert!(a.save("running", None));
+        assert!(transcript_to_jsonl(&a.msgs).contains("message"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn contents(msgs: &[Value]) -> Vec<String> {
+        msgs.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// An agent whose last accepted request was the one question, with a run folder of its own.
+    fn agent_after(tag: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join(".nib/agents/t");
+        fs::create_dir_all(&dir).unwrap();
+        let mut a = open_agent(&tmp.0, dir.clone(), true, defaults(), None, false, false).unwrap();
+        a.push_msg(json!({"role": "user", "content": "question"}));
+        assert!(a.save("running", None));
+        a.sync_last_good_transcript();
+        (tmp, dir, a)
+    }
+
+    #[test]
+    fn a_message_sent_during_a_rejected_request_is_kept() {
+        let (_tmp, dir, mut a) = agent_after("rej-during");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        a.push_msg(json!({"role": "user", "content": "second"}));
+        assert!(a.save("running", None));
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the API looks at the request
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        assert!(a.save("running", None));
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!(said.len(), 5, "{said:?}");
+            assert_eq!((said[2].as_str(), said[3].as_str(), said[4].as_str()), ("answer", "second", "PING: wrong account"));
+        }
+    }
+
+    #[test]
+    fn a_message_filed_before_a_tool_call_survives_a_rejected_request() {
+        let (_tmp, dir, mut a) = agent_after("rej-tool");
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the model decides on a tool
+        a.push_msg(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}));
+        assert!(a.save("running", None));
+        a.push_msg(json!({"role": "tool", "tool_call_id": "c1", "content": "what the API refuses"}));
+        assert!(a.save("running", None));
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        let said = contents(&a.msgs);
+        assert_eq!(said.iter().filter(|c| *c == "PING: wrong account").count(), 1, "{said:?}");
+        assert!(!said.iter().any(|c| c.contains("what the API refuses")));
+    }
+
+    #[test]
+    fn a_full_disk_loses_neither_the_last_reply_nor_the_message_beside_it() {
+        let (_tmp, dir, mut a) = agent_after("full-last");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        send_ping(&dir, None, "PING").unwrap();
+        // write_atomic writes this temporary file first: a folder in its place makes it fail.
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        assert_eq!(a.stop_unless_message(), 1);
+        fs::remove_dir(&block).unwrap(); // room again
+        assert!(a.save("running", None));
+        let count = |v: &[String], t: &str| v.iter().filter(|c| *c == t).count();
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!((count(&said, "answer"), count(&said, "PING")), (1, 1), "{said:?}");
+        }
+        assert_eq!(a.msgs.last().unwrap()["role"], "user", "something is left to answer");
+    }
+
+    #[test]
+    fn a_cut_that_cannot_be_written_is_skipped() {
+        let (dir, mut a) = cold_agent("cut-full", json!({"context_window": 40_000}), 0);
+        a.push_msg(json!({"role": "user", "content": "[advise] not saved yet"}));
+        a.ctx = 50_000;
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        a.auto_handoff_if_over_cap();
+        fs::remove_dir(&block).unwrap();
+        assert!(a.sync_transcript());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert_eq!(disk.matches("[advise] not saved yet").count(), 1);
+        assert_eq!(disk, transcript_to_jsonl(&a.msgs), "file and memory agree");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_not_saved_yet_is_not_doubled_by_a_handoff() {
+        let (dir, mut a) = cold_agent("cut-pending", json!({"context_window": 40_000}), 0);
+        a.push_msg(json!({"role": "user", "content": "[advise] condition met: once"}));
+        a.ctx = 50_000;
+        assert!(a.auto_handoff_if_over_cap());
+        a.push_msg(json!({"role": "assistant", "content": "ok"}));
+        assert!(a.sync_transcript());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert_eq!(disk.matches("[advise] condition met: once").count(), 1);
+        assert_eq!(disk, transcript_to_jsonl(&a.msgs), "file and memory agree");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cold_wake_leaves_warm_small_command_and_disabled_agents_alone() {
         for (tag, cfg, idle) in [
             ("warm", json!({}), 59 * 60_000),
@@ -28554,6 +29697,37 @@ Keep builds green.
             assert_eq!(a.msgs, before, "{tag}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_waiting_message_survives_failed_starts_after_a_late_wake() {
+        let (dir, mut a) = cold_agent("cut-failed", json!({}), 61 * 60_000);
+        let last = a.last_turn_ms();
+        let cuts = |d: &Path| {
+            fs::read_dir(d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("transcript.pre_cold_")).count()
+        };
+        // A long message, then the wake nib arms itself after the provider failed.
+        a.push_msg(json!({"role": "user", "content": format!("LONG QUESTION {}", "q ".repeat(110_000))}));
+        assert!(a.sync_transcript());
+        assert!(a.compact_before_cold_read(last));
+        a.push_msg(json!({"role": "user", "content": "[self-wake] auto-rearm after model_error stop"}));
+        assert!(a.sync_transcript());
+        thread::sleep(Duration::from_millis(5));
+        a.compact_before_cold_read(last);
+        assert!(transcript_to_jsonl(&a.msgs).contains("LONG QUESTION"), "not answered yet");
+        assert_eq!(cuts(&dir), 1, "one cut and one saved copy per absence");
+        let _ = fs::remove_dir_all(&dir);
+
+        // The first cut comes only at the second start: the first one failed within the hour.
+        let (dir, mut a) = cold_agent("cut-failed2", json!({}), 61 * 60_000);
+        a.push_msg(json!({"role": "user", "content": format!("LONG QUESTION {}", "q ".repeat(110_000))}));
+        a.push_msg(json!({"role": "user", "content": "[self-wake] auto-rearm after model_error stop"}));
+        assert!(a.sync_transcript());
+        assert!(a.compact_before_cold_read(last));
+        let text = transcript_to_jsonl(&a.msgs);
+        assert!(text.contains("LONG QUESTION") && text.contains("NEW MESSAGE"), "both unanswered");
+        assert!(!text.contains("step 0 "), "older turns still go");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -28597,6 +29771,72 @@ Keep builds green.
         let sys2 = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
         assert!(sys2.contains("RULES v2"), "{sys2}");
         assert!(fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default().contains("system_prompt_adopted"));
+    }
+
+    /// An agent whose rules changed from v1 to v2 after its first turn, and what a request now says.
+    fn rule_agent(tag: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join(".nib/agents/frz");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v1").unwrap();
+        let mut ag = test_agent(dir.clone(), defaults(), vec![json!({"role": "user", "content": "go"})]);
+        ag.sync_system_prompt();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v2").unwrap();
+        ag.sync_system_prompt();
+        assert!(ag.msgs.last().unwrap()["content"].as_str().unwrap().contains("RULES v2"));
+        (tmp, dir, ag)
+    }
+
+    #[test]
+    fn rule_change_is_told_again_when_it_left_the_conversation() {
+        // The agent cut its memory (or was killed before the message was saved).
+        let (_tmp, _dir, mut ag) = rule_agent("rule-cut");
+        ag.msgs = vec![json!({"role": "user", "content": "my notes"})];
+        ag.pending.clear();
+        ag.sync_system_prompt();
+        let req = json!(ag.request_messages()).to_string();
+        assert!(req.contains("RULES v2"), "the new rules must reach the model: {req}");
+        let n = ag.msgs.len();
+        ag.sync_system_prompt();
+        assert_eq!(ag.msgs.len(), n, "and only once");
+    }
+
+    #[test]
+    fn fresh_start_uses_the_current_rules_at_the_front() {
+        let (_tmp, dir, mut ag) = rule_agent("rule-fresh");
+        clear_agent_state(&dir).unwrap();
+        ag.msgs = vec![json!({"role": "user", "content": "new task"})];
+        ag.pending.clear();
+        ag.sync_system_prompt();
+        let front = ag.request_messages()[0]["content"].as_str().unwrap().to_string();
+        assert!(front.contains("RULES v2") && !front.contains("RULES v1"), "{front}");
+    }
+
+    #[test]
+    fn rules_that_go_back_and_forth_are_not_repeated_in_full() {
+        let (tmp, _dir, mut ag) = rule_agent("rule-flip");
+        let big = "R ".repeat(5_000);
+        for i in 0..10 {
+            let v = if i % 2 == 0 { "v1" } else { "v2" };
+            fs::write(tmp.0.join(".nib/prompt.md"), format!("RULES {v} {big}")).unwrap();
+            ag.sync_system_prompt();
+            assert!(ag.msgs.last().unwrap()["content"].as_str().unwrap().starts_with(SYSTEM_PROMPT_NOTE));
+        }
+        let size: usize = ag.msgs.iter().map(|m| m.to_string().len()).sum();
+        assert!(size < 40_000, "each version once, then one line per change: {size} chars");
+    }
+
+    #[test]
+    fn rule_change_is_appended_once_when_its_file_cannot_be_written() {
+        let (tmp, dir, mut ag) = rule_agent("rule-nowrite");
+        // write_atomic writes this temporary file first: a folder in its place makes every write fail.
+        fs::create_dir_all(dir.join(format!("system_prompt.tmp{}", process::id()))).unwrap();
+        fs::write(tmp.0.join(".nib/prompt.md"), "RULES v3").unwrap();
+        let n = ag.msgs.len();
+        for _ in 0..5 {
+            ag.sync_system_prompt();
+        }
+        assert_eq!(ag.msgs.len(), n + 1);
     }
 
     #[test]
