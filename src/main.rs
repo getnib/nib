@@ -6618,14 +6618,14 @@ fn is_from_others(m: &Value) -> bool {
 }
 
 /// How a message begins, to name it.
-fn head_of(m: &Value) -> String {
-    let line = first_text(m).split_whitespace().take(30).collect::<Vec<_>>().join(" ");
+fn head_of(text: &str) -> String {
+    let line = text.split_whitespace().take(30).collect::<Vec<_>>().join(" ");
     truncate_head(&line, 100).to_string()
 }
 
-/// How the messages of others in `msgs` begin, oldest first.
-fn heads_of_others(msgs: &[Value]) -> Vec<String> {
-    msgs.iter().filter(|m| is_from_others(m)).map(head_of).collect()
+/// The messages of others in `msgs`, oldest first. The whole text: many senders always begin alike.
+fn texts_of_others(msgs: &[Value]) -> Vec<String> {
+    msgs.iter().filter(|m| is_from_others(m)).map(|m| first_text(m).to_string()).collect()
 }
 
 /// Index behind the last finished answer.
@@ -6832,7 +6832,7 @@ struct Agent {
     deadline_wrap_sent: bool,
     /// The start record with the model of this command line, written when it has answered.
     start_when_answered: Option<(PathBuf, String)>,
-    /// How the messages begin that nobody has answered yet in this run, oldest first.
+    /// The messages that nobody has answered yet in this run, oldest first.
     open: Vec<String>,
     /// Finish checks sent in this run, and (turn, start) of the last one.
     finish_checks: u64,
@@ -7169,7 +7169,7 @@ impl Agent {
     /// there without its answer is not open.
     fn note_open(&mut self) {
         let from = behind_last_answer(&self.msgs).unwrap_or_else(|| self.open_without_answers());
-        self.open = heads_of_others(&self.msgs[from..]);
+        self.open = texts_of_others(&self.msgs[from..]);
     }
 
     /// Where the open messages begin in a file without any answer.
@@ -7190,7 +7190,7 @@ impl Agent {
         };
         let named = self.msgs[i..newest].iter().find_map(named_first_open);
         named
-            .and_then(|h| self.msgs[..i].iter().rposition(|m| is_from_others(m) && head_of(m) == h))
+            .and_then(|h| self.msgs[..i].iter().rposition(|m| is_from_others(m) && head_of(first_text(m)) == h))
             .unwrap_or(i)
     }
 
@@ -7199,7 +7199,7 @@ impl Agent {
     fn tell_unanswered(&mut self) {
         let from = self.msgs.iter().rposition(|m| m["role"] == "tool").map_or(0, |i| i + 1);
         if let Some(end) = behind_last_answer(&self.msgs).filter(|&end| end > from) {
-            self.open = heads_of_others(&self.msgs[end..]);
+            self.open = texts_of_others(&self.msgs[end..]);
             return;
         }
         let Some(last) = self.msgs.iter().rposition(is_from_others).filter(|&i| i >= from) else {
@@ -7208,7 +7208,7 @@ impl Agent {
         if self.msgs[last..].iter().any(|m| first_text(m).starts_with(UNANSWERED_START)) {
             return;
         }
-        let new = heads_of_others(&self.msgs[from..]);
+        let new = texts_of_others(&self.msgs[from..]);
         let first_open = self.open.iter().find(|h| !new.contains(h)).cloned();
         for h in new {
             if !self.open.contains(&h) {
@@ -7216,7 +7216,7 @@ impl Agent {
             }
         }
         if let Some(h) = first_open {
-            self.push_msg(json!({"role": "user", "content": unanswered_line(&h)}));
+            self.push_msg(json!({"role": "user", "content": unanswered_line(&head_of(&h))}));
         }
     }
 
@@ -27732,6 +27732,15 @@ Keep builds green.
     }
 
     #[test]
+    fn two_messages_with_the_same_beginning_are_two_messages() {
+        let long = "From the build watcher, automatic message, please answer in your final reply and do not leave any point out: ";
+        let mut m = vec![un_user(&format!("{long}is build 1 right?"))]; m.extend(un_step("c1")); m.push(un_user(&format!("{long}is build 2 right?")));
+        let (_d, mut a) = un_agent("un-same", m);
+        a.note_open(); a.tell_unanswered();
+        assert_eq!(un_lines(&a), 1, "build 1 is still open");
+    }
+
+    #[test]
     fn a_new_agent_killed_in_its_first_task_and_a_draft_before_the_final_check() {
         let mut m = vec![un_user("FIRST TASK")]; m.extend(un_step("c1")); m.push(un_user("B"));
         let (_d, mut a) = un_agent("un-u9", m);
@@ -27752,7 +27761,7 @@ Keep builds green.
         m.extend(un_step("c2"));
         let mut one = m.clone();
         m.push(un_user("B"));
-        m.push(un_user(&unanswered_line(&head_of(&one[3]))));
+        m.push(un_user(&unanswered_line(&head_of(first_text(&one[3])))));
         m.extend(un_step("c3"));
         for (msgs, want) in [(&mut m, vec!["A \"quoted\" on. it", "B", "C"]), (&mut one, vec!["A \"quoted\" on. it", "C"])] {
             msgs.push(un_user("[self-wake] auto-rearm after model_error stop"));
