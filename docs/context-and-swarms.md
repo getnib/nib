@@ -10,10 +10,14 @@
 - Suppresses stale warnings immediately once a locked transcript edit shrinks `transcript.jsonl` on disk until the next model response reports fresh token usage.
 
 When the estimated context reaches `context_window` (`ctx >= window`), `nib` does not send a huge prompt and does not wait for `context_overflow`: before the next model call it runs an **automatic handoff**:
-- Keeps the system messages and the newest turns that fit in half the window (~`context_window / 2` tokens), dropping older turns.
+- Keeps the system messages, the task (first message) and the newest turns that fit in half the window (~`context_window / 2` tokens), dropping older turns.
+- Keeps messages from people and other agents: those not answered yet whole, as far as there is room (an eighth of the window), older ones shortened in one block, as the cut after a long rest does.
+- Saves the full transcript as `transcript.pre_cold_<ms>.jsonl` first; the note tells the agent where. On a full disk it cuts without that copy and says so.
 - Writes `.nib/agents/<name>/handoff.md` with the goal (`goal.md`), the scheduled next-wake reason, and the tail of the last assistant message.
 - Inserts a `[nib] context auto-handoff` user note at the top of the kept turns pointing at `handoff.md`, and rewrites `transcript.jsonl` atomically.
-- Logs an `auto_handoff` event in `events.jsonl` (`from_pct`, `kept_tokens`, `window`).
+- Logs an `auto_handoff` event in `events.jsonl` (`from_pct`, `kept_tokens`, `window`, `backup`).
+
+When the model refuses a request as too long although nib counted less than `context_window`, the real window is smaller (nib assumes 200k for a model it does not know). `nib` then does the same handoff to half of that request and tries again, at most three times in a row; after that the agent stops with `context_overflow`. Set `context_window` to the real size to avoid the refused requests.
 
 Set `context_window: 0` to disable auto-handoff (for example if your backend does its own truncation).
 

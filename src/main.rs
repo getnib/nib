@@ -6655,7 +6655,8 @@ fn named_first_open(m: &Value) -> Option<&str> {
 /// The messages of others among `dropped`, newest first until the room is used, given back oldest
 /// first. An agent can search the saved transcript for a path it misses, but not for an order it no
 /// longer knows it was given. The block of an earlier cut is carried on.
-fn earlier_messages(dropped: &[Value]) -> Option<String> {
+fn earlier_messages(dropped: &[Value], room: usize) -> Option<String> {
+    let (newest, each) = (COLD_WAKE_NEWEST_CHARS.min(room / 2), COLD_WAKE_MESSAGE_CHARS.min(room / 4));
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut size = 0usize;
@@ -6667,19 +6668,19 @@ fn earlier_messages(dropped: &[Value]) -> Option<String> {
         };
         let parts: Vec<&str> = match text.strip_prefix(EARLIER_HEAD) {
             Some(rest) => rest.split(EARLIER_SEP).collect(),
-            None if OWN_LINES.iter().any(|p| text.trim_start().starts_with(p)) => continue,
+            None if !is_from_others(m) => continue,
             None => vec![&text],
         };
         for t in parts.into_iter().rev().map(str::trim).filter(|t| !t.is_empty()) {
-            let max = if out.is_empty() { COLD_WAKE_NEWEST_CHARS } else { COLD_WAKE_MESSAGE_CHARS };
+            let max = if out.is_empty() { newest } else { each };
             let short = shorten_again(t, max);
             // A repeat is the same text, also when one of the two was shortened before.
-            if !seen.insert(shorten_again(t, COLD_WAKE_MESSAGE_CHARS)) {
+            if !seen.insert(shorten_again(t, each)) {
                 continue;
             }
             // The extra length of the newest one takes no room from the others.
-            size += short.len().min(COLD_WAKE_MESSAGE_CHARS + 60);
-            if size > COLD_WAKE_MESSAGES_CHARS {
+            size += short.len().min(each + 60);
+            if size > room {
                 break 'all;
             }
             out.push(short);
@@ -9518,15 +9519,40 @@ impl Agent {
 
     /// the owner 12:3x AM PT cost plan: compact at ~100k, hard-cap at 150k. When the context reaches the
     /// window, hand off to a fresh context automatically instead of sending a huge prompt (or dying
-    /// with context_overflow): keep the system messages and the most recent turns that fit in half
-    /// the window, write handoff.md (goal + last assistant summary), and record an event.
+    /// with context_overflow): keep the system messages, the messages of others and the most recent
+    /// turns that fit in half the window, save the full transcript, write handoff.md (goal + last
+    /// assistant summary), and record an event.
     fn auto_handoff_if_over_cap(&mut self) -> bool {
         let win = self.cfg["context_window"].as_u64().unwrap_or(0) as usize;
         if win == 0 || self.ctx == 0 || (self.ctx as usize) < win {
             return false;
         }
-        self.handoff_transcript((win / 2).saturating_mul(4), None);
+        let keep = (win / 2) as f64 * self.chars_per_token();
+        self.handoff_transcript(keep as usize, None);
         true
+    }
+
+    /// The provider refused the request as too long although nib counted less than a full window:
+    /// the real window is smaller (nib assumes 200,000 for a model it does not know). Without a cut
+    /// every later message is refused as well. False = nothing worth cutting, or not allowed.
+    fn cut_after_refusal(&mut self) -> bool {
+        let chars: usize = self.msgs.iter().map(read_chars).sum();
+        if self.cfg["context_window"].as_u64().unwrap_or(0) == 0
+            || parse_model_cmd(&self.cfg["model_cmd"]).is_some()
+            || chars < 4 * 4_000
+        {
+            return false;
+        }
+        eprintln!("nib: the model refused {chars} characters as too long; shortening the memory and trying again. Set context_window to its real size.");
+        self.handoff_transcript(chars / 2, None);
+        self.msgs.iter().map(read_chars).sum::<usize>() < chars * 9 / 10
+    }
+
+    /// Characters of this transcript per token, by the last request the provider counted. Numbers and
+    /// base64 have two or fewer; with a fixed four a full window of them would not be shortened.
+    fn chars_per_token(&self) -> f64 {
+        let chars: usize = self.msgs.iter().map(read_chars).sum();
+        (chars as f64 / self.ctx.max(1) as f64).clamp(1.0, 4.0)
     }
 
     /// When this agent last had a turn, from its own events (0 = never).
@@ -9586,6 +9612,7 @@ impl Agent {
     fn handoff_transcript(&mut self, keep_chars: usize, cold: Option<(u64, String)>) {
         let win = self.cfg["context_window"].as_u64().unwrap_or(0) as usize;
         let old_pct = self.ctx_pct();
+        let per_token = self.chars_per_token();
         let last_assistant = self
             .msgs
             .iter()
@@ -9606,11 +9633,24 @@ impl Agent {
             new_msgs.push(self.msgs[start].clone());
             start += 1;
         }
+        // A full window has to be cut also when no copy can be saved.
+        let window_backup = self.dir.join(format!("transcript.pre_cold_{}.jsonl", now_ms()));
+        let window_saved = cold.is_none() && fs::write(&window_backup, transcript_to_jsonl(&self.msgs)).is_ok();
+        if cold.is_none() && !window_saved {
+            let _ = fs::remove_file(&window_backup);
+        }
+        const NOT_SAVED: &str = "the full transcript could not be saved";
+        let saved_note = format!("the full transcript is {}, search it with grep when you need a detail", window_backup.display());
         // The first user message is the task (bench / production runs may have no
         // goal.md): keep it within budget when older turns are dropped. It may use
         // at most half of keep_chars (truncated head beyond that); the tail fills
         // only what is left, so the post-handoff size stays <= keep_chars (~win/2 tokens).
-        let first_user = self.msgs.iter().find(|m| m["role"] == "user").cloned();
+        let first_user = self
+            .msgs
+            .iter()
+            .find(|m| is_from_others(m))
+            .or_else(|| self.msgs.iter().find(|m| m["role"] == "user"))
+            .cloned();
         let mut kept_fu: Option<Value> = None;
         let mut fu_status = "none";
         let mut fu_full_text: Option<String> = None;
@@ -9673,31 +9713,60 @@ impl Agent {
         write_atomic(&self.dir.join("handoff.md"), &handoff);
         let fu_chars = kept_fu.as_ref().map(|m| m.to_string().len()).unwrap_or(0);
         let tail_budget = keep_chars.saturating_sub(fu_chars);
-        let mut tail: Vec<Value> = Vec::new();
-        let mut size = 0usize;
         // After an absence, what came in since the last reply is still unanswered: keep all of it.
         let unanswered = match (&cold, self.msgs.iter().rposition(|m| m["role"] == "assistant")) {
             (Some(_), Some(i)) => i + 1,
             _ => self.msgs.len(),
         };
-        for (i, m) in self.msgs.iter().enumerate().skip(start).rev() {
-            let s = read_chars(m);
-            if i < unanswered && !tail.is_empty() && size + s > tail_budget {
-                break;
+        let tail_from = |budget: usize| {
+            let (mut from, mut size) = (self.msgs.len(), 0usize);
+            for i in (start..self.msgs.len()).rev() {
+                let s = read_chars(&self.msgs[i]);
+                if i < unanswered && from < self.msgs.len() && size + s > budget {
+                    break;
+                }
+                from = i;
+                size += s;
             }
-            tail.push(m.clone());
-            size += s;
+            // Results without their call would be dropped, and the model would ask for them again.
+            while from > start && self.msgs[from..].iter().all(|m| m["role"] == "tool") {
+                from -= 1;
+                size += read_chars(&self.msgs[from]);
+            }
+            (from, size)
+        };
+        // Of what is dropped: at a full window the orders in work, whole, and always the other
+        // messages, shortened.
+        let open_from = behind_last_answer(&self.msgs).unwrap_or(0);
+        let kept_apart = |first_kept: usize| {
+            let room = if cold.is_some() { 0 } else { keep_chars / 4 };
+            let (mut open, mut rest, mut used) = (Vec::new(), Vec::new(), 0usize);
+            for (i, m) in self.msgs[..first_kept].iter().enumerate().skip(start).rev() {
+                if Some(m) == first_user.as_ref() {
+                    continue;
+                }
+                let s = read_chars(m);
+                if i >= open_from && is_from_others(m) && used + s <= room {
+                    open.push(m.clone());
+                    used += s;
+                } else {
+                    rest.push(m.clone());
+                }
+            }
+            open.reverse();
+            rest.reverse();
+            let room = if cold.is_some() { COLD_WAKE_MESSAGES_CHARS } else { COLD_WAKE_MESSAGES_CHARS.min(keep_chars / 8) };
+            let earlier = earlier_messages(&rest, room);
+            used += earlier.as_ref().map_or(0, String::len);
+            (open, earlier, used)
+        };
+        let (mut first_kept, mut size) = tail_from(tail_budget);
+        let (mut open, mut earlier, mut apart) = kept_apart(first_kept);
+        if cold.is_none() && apart > 0 {
+            (first_kept, size) = tail_from(tail_budget.saturating_sub(apart));
+            (open, earlier, apart) = kept_apart(first_kept);
         }
-        tail.reverse();
-        let first_kept = self.msgs.len() - tail.len();
-        let earlier = cold.as_ref().and_then(|_| {
-            let dropped: Vec<Value> = self.msgs[start..first_kept]
-                .iter()
-                .filter(|m| Some(*m) != first_user.as_ref())
-                .cloned()
-                .collect();
-            earlier_messages(&dropped)
-        });
+        let tail = self.msgs[first_kept..].to_vec();
         // If the original first user message is already in the kept tail, don't
         // add a second copy (and the tail alone owns the budget).
         if let (Some(fu), Some(orig)) = (kept_fu.as_ref(), first_user.as_ref()) {
@@ -9710,6 +9779,7 @@ impl Agent {
             size += fu_chars;
             new_msgs.push(fu);
         }
+        let tokens = |chars: usize| (chars as f64 / per_token) as u64;
         let task_note = if fu_status == "kept" {
             " (original task kept)"
         } else if fu_status == "truncated" {
@@ -9727,15 +9797,16 @@ impl Agent {
             new_msgs.push(json!({"role": "user", "content": format!(
                 "[nib] You were away for {idle_min} minutes, so your memory was no longer free to read. nib shortened it from {} to about {} tokens before this turn{}. Nothing is lost: the full transcript is {backup}; search it with grep when you need a detail.\n\n{notes_text}",
                 self.ctx, size / 4, task_note)}));
-            if let Some(text) = earlier {
-                size += text.len();
-                new_msgs.push(json!({"role": "user", "content": text}));
-            }
         } else {
-        new_msgs.push(json!({"role": "user", "content": format!(
-            "[nib] context auto-handoff: transcript compacted at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
-            old_pct, win, self.ctx, size / 4, task_note, self.dir.join("handoff.md").display(), self.dir.display())}));
+            let why = if self.ctx as usize >= win { "" } else { " after the model refused it as too long" };
+            let saved = if window_saved { saved_note.as_str() } else { NOT_SAVED };
+            new_msgs.push(json!({"role": "user", "content": format!(
+                "[nib] context auto-handoff: transcript compacted{why} at {:.0}% of the {}-token window ({} -> ~{} tokens kept). Older turns were dropped{}; {saved}; the handoff note is {}. Continue with your goal; re-read any file or log you still need (agent dir: {}).",
+                old_pct, win, self.ctx, tokens(size + apart), task_note, self.dir.join("handoff.md").display(), self.dir.display())}));
         }
+        size += apart;
+        new_msgs.extend(earlier.map(|text| json!({"role": "user", "content": text})));
+        new_msgs.extend(open);
         new_msgs.extend(tail);
         // The tail can start in the middle of a tool call pair; repair it
         // before it is persisted so transcript.jsonl itself is never orphaned.
@@ -9747,18 +9818,36 @@ impl Agent {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.disk.clone(),
             read => read.unwrap_or_default(), // unreadable: like an edit, the next step repairs it
         };
+        // A skipped cut is tried again at the next step: do not leave a copy each time.
+        let skipped = |a: &Self, why: &str| {
+            if window_saved {
+                let _ = fs::remove_file(&window_backup);
+            }
+            a.event("handoff_skipped", json!({"reason": why}));
+        };
         if now_on_disk != self.disk {
             match now_on_disk.strip_prefix(self.disk.as_str()).map(parse_transcript) {
                 Some(Ok(arrived)) => new_msgs.extend(arrived),
                 _ => {
-                    self.event("handoff_skipped", json!({"reason": "transcript edited meanwhile"}));
+                    skipped(self, "transcript edited meanwhile");
                     return;
                 }
             }
         }
-        let text = transcript_to_jsonl(&new_msgs);
-        if !write_atomic(&self.dir.join(TRANSCRIPT), &text) {
-            self.event("handoff_skipped", json!({"reason": "transcript cannot be written"}));
+        let mut text = transcript_to_jsonl(&new_msgs);
+        let mut written = write_atomic(&self.dir.join(TRANSCRIPT), &text);
+        if !written && window_saved && fs::remove_file(&window_backup).is_ok() {
+            // The copy may have taken the last room on the disk; the cut matters more.
+            for m in new_msgs.iter_mut().filter(|m| m["role"] == "user") {
+                if let Some(t) = m["content"].as_str().filter(|t| t.contains(&saved_note)) {
+                    m["content"] = json!(t.replace(&saved_note, NOT_SAVED));
+                }
+            }
+            text = transcript_to_jsonl(&new_msgs);
+            written = write_atomic(&self.dir.join(TRANSCRIPT), &text);
+        }
+        if !written {
+            skipped(self, "transcript cannot be written");
             return;
         }
         self.msgs = new_msgs;
@@ -9766,17 +9855,17 @@ impl Agent {
         // Messages not saved yet are in the new file already; saving them again would double them.
         self.pending.clear();
         self.last_good_len = None;
-        self.ctx = (size / 4) as u64;
+        self.ctx = tokens(size);
         self.compacted_since_usage = true;
         self.event(
             if cold.is_some() { "cold_wake_compact" } else { "auto_handoff" },
             json!({
                 "from_pct": old_pct,
-                "kept_tokens": size / 4,
+                "kept_tokens": tokens(size),
                 "window": win,
                 "kept_first_user": fu_status,
                 "idle_min": cold.as_ref().map(|c| c.0),
-                "backup": cold.as_ref().map(|c| c.1.clone())
+                "backup": cold.as_ref().map(|c| c.1.clone()).or_else(|| (window_saved && window_backup.exists()).then(|| window_backup.display().to_string()))
             }),
         );
         self.adopt_current_system_prompt();
@@ -10213,6 +10302,7 @@ impl Agent {
                 .unwrap_or(0)
         };
         let mut reverted_edit = false;
+        let mut refused_cuts = 0;
         let mut run_had_tools = false;
         // The answer given before a before_close reminder, until the model works on.
         let mut closing_answer = String::new();
@@ -10318,6 +10408,7 @@ impl Agent {
             let (resp, streamed) = match model_res {
                 Ok(v) => {
                     reverted_edit = false;
+                    refused_cuts = 0;
                     if let Some((file, start)) = self.start_when_answered.take() {
                         write_atomic(&file, &start);
                     }
@@ -10341,6 +10432,11 @@ impl Agent {
                         continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
+                    if reason == "context_overflow" && refused_cuts < 3 && self.cut_after_refusal() {
+                        refused_cuts += 1;
+                        self.turn = self.turn.saturating_sub(1);
+                        continue;
+                    }
                     if reason == "max_minutes" {
                         if let Some(code) = self.end_at_limit(reason, asked_at) {
                             return code;
@@ -27025,9 +27121,9 @@ Keep builds green.
             user(json!("[self-wake] look again")),
             user(json!([{"type": "text", "text": "[nib] image(s) from view_image:"}, {"type": "image_url", "image_url": {"url": "data:,"}}])),
         ];
-        let once = earlier_messages(&dropped).unwrap();
+        let once = earlier_messages(&dropped, COLD_WAKE_MESSAGES_CHARS).unwrap();
         // A second cut finds the block of the first one, and a newer copy of one message.
-        let twice = earlier_messages(&[user(json!(once)), dropped[2].clone()]).unwrap();
+        let twice = earlier_messages(&[user(json!(once)), dropped[2].clone()], COLD_WAKE_MESSAGES_CHARS).unwrap();
         for (cut, text) in [("first", &once), ("second", &twice)] {
             for t in ["Box one stays off.", "Box two stays off.", "ORDER with a picture", "before the line", "[nib] quoted: keep the box"] {
                 assert_eq!(text.matches(t).count(), 1, "{cut} cut: {t}: {text}");
@@ -27037,16 +27133,16 @@ Keep builds green.
         assert!(once.find("Box one") < once.find("Box two"), "oldest first");
         // A long message is shortened once, not again at each cut. The newest keeps more; when it is
         // the newest no longer, the number of missing bytes stays right.
-        let long = earlier_messages(&[user(json!(format!("START {} END", "x".repeat(9_000))))]).unwrap();
-        assert_eq!(earlier_messages(&[user(json!(long.clone()))]).unwrap(), long);
+        let long = earlier_messages(&[user(json!(format!("START {} END", "x".repeat(9_000))))], COLD_WAKE_MESSAGES_CHARS).unwrap();
+        assert_eq!(earlier_messages(&[user(json!(long.clone()))], COLD_WAKE_MESSAGES_CHARS).unwrap(), long);
         assert!(long.contains("[... 1010 bytes cut by nib ...]"), "{long}");
-        let older = earlier_messages(&[user(json!(long)), user(json!("newer"))]).unwrap();
+        let older = earlier_messages(&[user(json!(long)), user(json!("newer"))], COLD_WAKE_MESSAGES_CHARS).unwrap();
         assert!(older.contains("[... 7510 bytes cut by nib ...]") && older.len() < 2_100, "{older}");
         // The order being worked on is not cut in the middle, and takes no room from the others.
         let order = format!("{} KEY-RULE {}", "a ".repeat(1_500), "b ".repeat(1_500));
         let mut many: Vec<Value> = (0..40).map(|i| user(json!(format!("RULE-{i:02} {}", "r".repeat(1_400))))).collect();
         many.push(user(json!(order)));
-        let text = earlier_messages(&many).unwrap();
+        let text = earlier_messages(&many, COLD_WAKE_MESSAGES_CHARS).unwrap();
         assert!(text.contains("KEY-RULE") && text.contains("the oldest can be missing"));
         assert_eq!(text.matches("RULE-").count(), 21);
     }
@@ -27177,6 +27273,167 @@ Keep builds green.
             assert_eq!((count(&said, "answer"), count(&said, "PING")), (1, 1), "{said:?}");
         }
         assert_eq!(a.msgs.last().unwrap()["role"], "user", "something is left to answer");
+    }
+
+    /// An agent at work whose window of `win` tokens is full: task, a rule, an answer, the order it
+    /// works on now, then `steps` steps of 1,200 characters.
+    fn full_agent(tag: &str, win: u64, order: &str, steps: usize) -> (std::path::PathBuf, Agent) {
+        let (dir, mut a) = cold_agent(tag, json!({"context_window": win}), 0);
+        a.msgs.truncate(2);
+        for m in [("assistant", "ready"), ("user", "RULE: box nine stays off"), ("assistant", "noted"), ("user", order)] {
+            a.msgs.push(json!({"role": m.0, "content": m.1}));
+        }
+        work(&mut a, steps);
+        a.ctx = win;
+        (dir, a)
+    }
+
+    fn work(a: &mut Agent, steps: usize) {
+        for i in 0..steps {
+            let id = format!("c{}_{i}", a.msgs.len());
+            a.msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}));
+            a.msgs.push(json!({"role": "tool", "tool_call_id": id, "content": format!("out {id} {}", "w ".repeat(550))}));
+        }
+    }
+
+    fn times(a: &Agent, t: &str) -> usize {
+        transcript_to_jsonl(&a.msgs).matches(t).count()
+    }
+
+    #[test]
+    fn a_full_window_keeps_the_order_in_work_and_the_rules() {
+        let order = format!("ORDER: count the boats {} and end with the word MAST", "in row seven ".repeat(400));
+        let (dir, mut a) = full_agent("full-orders", 40_000, &order, 140);
+        assert!(a.auto_handoff_if_over_cap());
+        assert_eq!(times(&a, &order), 1, "the order in work stays whole");
+        assert_eq!((times(&a, "RULE: box nine stays off"), times(&a, "TASK: keep the books")), (1, 1));
+        work(&mut a, 140);
+        a.ctx = 40_000;
+        assert!(a.auto_handoff_if_over_cap());
+        assert_eq!((times(&a, &order), times(&a, "RULE: box nine stays off")), (1, 1), "second cut");
+        a.msgs.push(json!({"role": "assistant", "content": "MAST"}));
+        a.msgs.push(json!({"role": "user", "content": "ORDER TWO: count the oars"}));
+        work(&mut a, 140);
+        a.ctx = 40_000;
+        assert!(a.auto_handoff_if_over_cap());
+        assert_eq!((times(&a, "ORDER TWO: count the oars"), times(&a, "RULE: box nine stays off")), (1, 1), "third cut");
+        assert_eq!((times(&a, "ORDER: count the boats"), times(&a, &order)), (1, 0), "the answered one is short now");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_window_loses_nothing_from_disk() {
+        let (dir, mut a) = full_agent("full-saved", 40_000, "ORDER", 140);
+        let before = transcript_to_jsonl(&a.msgs);
+        assert!(a.auto_handoff_if_over_cap());
+        let saved = |d: &Path| -> Vec<std::path::PathBuf> {
+            fs::read_dir(d).unwrap().flatten().map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("transcript.pre_cold_")).collect()
+        };
+        let files = saved(&dir);
+        assert_eq!(files.len(), 1, "the memory from before the cut is kept");
+        assert_eq!(fs::read_to_string(&files[0]).unwrap(), before);
+        assert_eq!(times(&a, &files[0].display().to_string()), 1, "and the agent knows where");
+        // A cut that cannot be written leaves no copy behind: it is tried again at every step.
+        work(&mut a, 140);
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        for _ in 0..3 {
+            a.ctx = 40_000;
+            a.auto_handoff_if_over_cap();
+        }
+        assert_eq!(saved(&dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_window_is_cut_also_when_a_token_is_only_two_characters() {
+        let (dir, mut a) = full_agent("full-dense", 40_000, "ORDER", 66);
+        let before: usize = a.msgs.iter().map(read_chars).sum();
+        assert!((75_000..90_000).contains(&before), "{before}");
+        assert!(a.auto_handoff_if_over_cap());
+        let after: usize = a.msgs.iter().map(read_chars).sum();
+        assert!(after < before * 6 / 10, "{before} -> {after} characters");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_window_keeps_the_task_and_not_its_own_note() {
+        let (dir, mut a) = full_agent("full-task", 40_000, "ORDER", 5);
+        let task = format!("TASK: keep the books {} and never delete a line", "of the harbour ".repeat(300));
+        a.msgs[1]["content"] = json!(task);
+        for _ in 0..3 {
+            a.ctx = 40_000;
+            assert!(a.auto_handoff_if_over_cap());
+            assert_eq!(times(&a, &task), 1);
+            work(&mut a, 140);
+        }
+        assert!(times(&a, "[nib] context auto-handoff") <= 1, "old notes go");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_small_window_with_many_orders_stays_below_the_window() {
+        for win in [4_000u64, 16_000, 40_000, 150_000] {
+            let (dir, mut a) = full_agent("full-small", win, "ORDER", 0);
+            a.msgs[1]["content"] = json!("T".repeat(win as usize * 3));
+            for i in 0..60 {
+                a.msgs.push(json!({"role": "user", "content": format!("MESSAGE {i} {}", "\u{e4}x ".repeat(win as usize / 20))}));
+            }
+            work(&mut a, win as usize / 280);
+            for _ in 0..3 {
+                a.ctx = win;
+                assert!(a.auto_handoff_if_over_cap());
+                let size: usize = a.msgs.iter().map(read_chars).sum();
+                assert!(size / 4 < win as usize * 7 / 10, "window {win}: {} tokens", size / 4);
+                assert_eq!(times(&a, "MESSAGE 59 "), 1, "window {win}");
+                work(&mut a, win as usize / 280);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_full_window_keeps_the_last_step_with_its_call() {
+        let (dir, mut a) = full_agent("full-step", 32_000, "ORDER: read the three logs", 20);
+        let calls: Vec<Value> = (0..3).map(|i| json!({"id": format!("big{i}"), "type": "function", "function": {"name": "bash", "arguments": format!("{{\"command\":\"cat log{i}\"}}")}})).collect();
+        a.msgs.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+        for i in 0..3 {
+            a.msgs.push(json!({"role": "tool", "tool_call_id": format!("big{i}"), "content": format!("LOG {i} {}", "z ".repeat(14_000))}));
+        }
+        a.ctx = 32_000;
+        assert!(a.auto_handoff_if_over_cap());
+        assert_eq!((times(&a, "cat log"), times(&a, "LOG ")), (3, 3), "what was just read is there");
+        assert_eq!(a.msgs.last().unwrap()["role"], "tool");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_memory_the_model_refuses_as_too_long_is_cut_and_sent_again() {
+        let ok = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 9, "completion_tokens": 1}});
+        let refused = || (400, json!({"error": {"message": "This model's maximum context length is 32768 tokens"}}));
+        let (base, rx, _handle) = spawn_mock_http(vec![refused(), refused(), (200, ok.clone()), refused(), refused(), refused(), refused()]);
+        // nib assumes 200,000 for a model it does not know; this one has 32,768.
+        let (dir, mut a) = full_agent("full-refused", 200_000, "ORDER: count the boats", 200);
+        for (k, v) in [("model", json!("local")), ("api_base", json!(base)), ("api_format", json!("openai"))] {
+            a.cfg[k] = v;
+        }
+        a.ctx = 62_000;
+        a.retry_base_ms = 1;
+        assert!(a.sync_transcript() || a.save("running", None));
+        assert_eq!(a.run(), 0);
+        let sizes: Vec<usize> = (0..3).map(|_| rx.recv().unwrap().1.to_string().len()).collect();
+        assert!(sizes[1] < sizes[0] * 6 / 10 && sizes[2] < sizes[1] * 6 / 10, "{sizes:?}");
+        assert_eq!((times(&a, "ORDER: count the boats"), times(&a, "RULE: box nine stays off")), (1, 1));
+        // Never without end: after three refused cuts it stops as before.
+        work(&mut a, 200);
+        a.disk = transcript_to_jsonl(&a.msgs);
+        fs::write(dir.join(TRANSCRIPT), &a.disk).unwrap();
+        a.push_msg(json!({"role": "user", "content": "ORDER TWO"}));
+        assert_eq!(a.run(), 1);
+        assert_eq!(read_meta(&dir)["reason"], "context_overflow");
+        assert_eq!((times(&a, "ORDER TWO"), rx.try_iter().count()), (1, 4));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
