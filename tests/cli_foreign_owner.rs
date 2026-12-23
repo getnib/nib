@@ -43,6 +43,8 @@ fn nib_cmd(root: &Path) -> Command {
         .env("NIB_STATE_DIR", root.join(".nib"))
         .env("NIB_REQUIRE_WAKE_DECISION", "0")
         .env("NIB_CROSS_BOX_WAIT_S", "0")
+        // Not the users of the box this test runs on.
+        .env("NIB_AGENT_HOMES_FILE", root.join("no-agent-homes.json"))
         .env("PATH", root.join("bin"));
     cmd
 }
