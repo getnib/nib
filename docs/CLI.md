@@ -112,11 +112,31 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `!<cmd>` | Run a local shell command without calling the model. |
 | `<line>\` | Continue the prompt across multiple lines. |
 
+## How an agent is started
+
+A message never decides how a named agent runs. `agents/NAME/start.json` holds it:
+
+```json
+{"state_dir": "/home/me/.nib", "env": {"NIB_ROOT": "/home/me/project", "NIB_MODEL": "..."}, "set": {"model": "..."}}
+```
+
+- `env`: `NIB_ROOT`, `NIB_WAKE_BIN` (the launcher), `NIB_MODEL`, `NIB_MODEL_CMD`, `NIB_API_BASE`, `NIB_API_FORMAT`, `NIB_REASONING_EFFORT`, `NIB_TAIL_EFFORT` and `NIB_TAIL_EFFORT_TURN` as they were when the agent was created. Keys such as `NIB_API_KEY` are not kept: they come from the shell or the launcher that starts the agent.
+- `set`: later changes with `-m`, `model=...`, `model_cmd=...`, `api_base=...`, `api_format=...`, `api_key_env=...` or `/model`.
+- A model that came from a config file is not copied here; editing that file still changes the agent.
+- `-m` is recorded with that model's first answer. A running agent does not take it; nib says so.
+- When a config file does not parse and the model comes from config files, nib keeps the message, names the file and exits with 1.
+- An agent of an older nib has no such file. It is started with the setup, its project's or the sender's, that gives the model it last ran on. When there is none and the model's name does not say where it runs, nib keeps the message in the transcript (or sets the due wake again, 45 minutes later), calls no model and exits with 1.
+- `NIB_API_KEY` of the sender is not used for an agent that works with another server than the sender's variables, config or command line name.
+- An agent started by another agent takes over its project, not its launcher.
+- To change anything else, such as the launcher, edit the file while the agent is stopped.
+
+`nib -n NAME` looks for the agent in `~/.nib` first, whatever folder it is run from, unless `NIB_STATE_DIR` or `NIB_ROOT` is set, or the project's own `.nib` has an agent of that name with a `start.json`. The unnamed agent `main` belongs to the folder and the shell it is used from.
+
 ## Environment variables
 
 | Variable | Meaning |
 | --- | --- |
-| `NIB_MODEL` | Default model (`-m` wins). |
+| `NIB_MODEL` | Default model (`-m` wins). Like the other model variables it counts when a named agent is created; after that the agent keeps its own (see [How an agent is started](#how-an-agent-is-started)). |
 | `NIB_ROOT` | Project root; rules and `.nib/` are resolved from here. Defaults to `AGENTS_ROOT`, else the nearest folder with a `.nib`, from the directory where you launched `nib` upwards, else that directory. |
 | `NIB_STATE_DIR` | Override only where state goes (default `<root>/.nib`). Always set in every agent shell and child process; a value nested inside another `.nib` (`X/.nib/.nib`) collapses to the outer `.nib`, and a `.nib` folder is never used as the project root. |
 | `NIB_API_BASE`, `NIB_API_KEY`, `NIB_API_FORMAT` | OpenAI- or Anthropic-compatible endpoint, key and wire format. |
@@ -163,6 +183,9 @@ When a Sail (flex) call sits in the provider queue for more than 60s, `nib` reco
     transcript.lock         lock for transcript edits
     transcript.last_good.jsonl  last-known-good snapshot, updated after each successful model call
     transcript.corrupt-<ms>.jsonl  a broken transcript.jsonl kept aside when nib auto-recovered
+    start.json              how the agent is started: project, launcher, model settings
+    run.lock                held by the process that runs the agent
+    model.json              the running model_cmd program, there only during the call
     goal.md                 chat-scoped goal document
     wake.json               scheduled self-wake state (if armed)
     handoff.md              auto-handoff note written when context reaches context_window

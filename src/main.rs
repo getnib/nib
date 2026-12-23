@@ -1376,6 +1376,97 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
     RunLock::Busy
 }
 
+/// `model.json` in the agent's folder, there while a model program (`model_cmd`) runs.
+const MODEL_NOTE: &str = "model.json";
+struct ModelNote(PathBuf);
+
+impl ModelNote {
+    fn write(dir: &Path, pid: u32) -> Self {
+        let file = dir.join(MODEL_NOTE);
+        if let Some(p) = proc_stat(pid as i64) {
+            let nib = process::id() as i64;
+            let note = json!({"pid": pid, "start": p.start, "session": p.session, "nib": nib, "nib_start": pid_start(nib)});
+            write_atomic(&file, &note.to_string());
+        }
+        Self(file)
+    }
+}
+
+impl Drop for ModelNote {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct ProcStat {
+    dead: bool,
+    group: i64,
+    session: i64,
+    start: u64,
+}
+
+/// `/proc/PID/stat`; None when there is no such process, and on systems without `/proc`.
+fn proc_stat(pid: i64) -> Option<ProcStat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    Some(ProcStat {
+        dead: matches!(*f.first()?, "Z" | "X"),
+        group: f.get(2)?.parse().ok()?,
+        session: f.get(3)?.parse().ok()?,
+        start: f.get(19)?.parse().ok()?,
+    })
+}
+
+/// A nib that was killed (by a sender's `timeout`, say) leaves its model program running. Nobody
+/// reads its answer any more, but it goes on working beside the next turn. The next start or the
+/// reaper ends it: the whole process group, only when the nib that started it is gone, and only when
+/// every process in it can be the noted one (same session, not older; the first one, if alive,
+/// started at the noted moment).
+fn end_left_over_model(dir: &Path) {
+    let file = dir.join(MODEL_NOTE);
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let Ok(note) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let nib = note["nib"].as_i64().unwrap_or(0);
+    if alive(nib) && pid_start(nib) == note["nib_start"].as_u64() {
+        return; // its turn is still running
+    }
+    // Another start may have done this already and noted its own program.
+    let forget = || {
+        if fs::read_to_string(&file).is_ok_and(|t| t == text) {
+            let _ = fs::remove_file(&file);
+        }
+    };
+    let group = note["pid"].as_i64().unwrap_or(0);
+    let (session, start) = (note["session"].as_i64(), note["start"].as_u64().unwrap_or(u64::MAX));
+    for _ in 0..100 {
+        let mut found = false;
+        for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else {
+                continue;
+            };
+            let Some(p) = proc_stat(pid).filter(|p| p.group == group && !p.dead) else {
+                continue;
+            };
+            if Some(p.session) != session || p.start < start || (pid == group && p.start != start) {
+                return forget(); // the number belongs to other processes by now
+            }
+            found = true;
+        }
+        // Group 1 or less would mean "every process" to the system call.
+        if !found || group <= 1 {
+            break;
+        }
+        #[cfg(unix)]
+        if let Some(p) = rustix::process::Pid::from_raw(group as i32) {
+            let _ = rustix::process::kill_process_group(p, rustix::process::Signal::Kill);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    forget();
+}
+
 impl Drop for Flock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -2385,20 +2476,6 @@ fn own_exe() -> Option<PathBuf> {
     }
 }
 
-fn resolve_wake_timer_exe() -> Option<PathBuf> {
-    if let Some(p) = env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        own_exe().or_else(|| Some(PathBuf::from("nib")))
-    }
-}
-
 fn spawn_wake_timer(
     root: &Path,
     state_dir: &Path,
@@ -2406,10 +2483,9 @@ fn spawn_wake_timer(
     wake_at_ms: u64,
     token: &str,
 ) -> Result<Option<u32>, String> {
-    let Some(exe) = resolve_wake_timer_exe() else {
+    let Some((mut cmd, root)) = own_command(root, state_dir, name) else {
         return Ok(None);
     };
-    let mut cmd = Command::new(&exe);
     cmd.arg("__wake-wait")
         .arg("--dir")
         .arg(state_dir)
@@ -2421,13 +2497,8 @@ fn spawn_wake_timer(
         .arg(wake_at_ms.to_string())
         .arg("--token")
         .arg(token)
-        .current_dir(root)
-        .env("NIB_ROOT", root)
-        .env_remove("NIB_AGENT")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.env("NIB_STATE_DIR", state_dir);
     #[cfg(unix)]
     let child = cmd
         .group()
@@ -3000,6 +3071,347 @@ fn find_state_dir_with(
 
 fn find_state_dir(root: &Path, launch_cwd: &Path) -> PathBuf {
     find_state_dir_with(root, launch_cwd, &runtime_env_var)
+}
+
+/// The state folder of agent `name`. A named agent of `~/.nib` is found from every folder: a message
+/// sent from a git worktree used to make a second agent there. A folder that never held an agent (a
+/// checkout with only `.nib/bin`) does not become a state folder while `~/.nib` is in use.
+/// An explicit `NIB_STATE_DIR` or `NIB_ROOT` is a separate set of agents and is left alone.
+fn agent_state_dir(root: &Path, launch_cwd: &Path, name: &str) -> PathBuf {
+    let here = find_state_dir(root, launch_cwd);
+    let explicit = ["NIB_STATE_DIR", "NIB_ROOT", "AGENTS_ROOT"]
+        .iter()
+        .any(|k| env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    if cfg!(test) || explicit || name == "main" {
+        return here;
+    }
+    let Some(home) = home_dir().map(|h| h.join(".nib")).filter(|h| !same_path(h, &here)) else {
+        return here;
+    };
+    let has_agents = |state: &Path| state.join("agents.jsonl").is_file();
+    // An agent this version created in the project itself; a stray copy of an older one has no record.
+    if agents_dir_in(&here).join(name).join(START_FILE).is_file() {
+        return here;
+    }
+    let known = agents_dir_in(&home).join(name).is_dir();
+    if !known && (has_agents(&here) || !has_agents(&home)) {
+        return here;
+    }
+    if known && agents_dir_in(&here).join(name).is_dir() {
+        eprintln!(
+            "nib: {name} lives in {}; the copy in {} is not used",
+            home.display(),
+            here.display()
+        );
+    }
+    home
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// How an agent is started: `{"state_dir", "env": {..}, "set": {..}}` in its own folder. `env` is the
+/// part of the environment that decides project, launcher and model, as it was when the agent was
+/// created; `set` holds later `-m` / `/model` changes. Every start uses this, never the sender's
+/// environment. It is not in the registry, because an older nib drops keys it does not know there.
+const START_FILE: &str = "start.json";
+/// A wake that met a shell which cannot start its agent comes again after this time.
+const START_REFUSED_WAKE_MS: u64 = 45 * 60 * 1000;
+const START_ENV: [&str; 9] = [
+    "NIB_ROOT",
+    "NIB_WAKE_BIN",
+    "NIB_MODEL",
+    "NIB_MODEL_CMD",
+    "NIB_API_BASE",
+    "NIB_API_FORMAT",
+    "NIB_REASONING_EFFORT",
+    "NIB_TAIL_EFFORT",
+    "NIB_TAIL_EFFORT_TURN",
+];
+const START_SET: [&str; 5] = ["model", "model_cmd", "api_base", "api_format", "api_key_env"];
+
+/// How sure the start of an agent is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// Read from its `start.json`.
+    Recorded,
+    /// New agent, or worked out for an agent of an older nib: to be recorded.
+    Found,
+    /// Not known, but the name of its last model says where that runs: good for one run.
+    ByName,
+    /// Not known. Nothing may run: any guess would be another agent's setup or server.
+    Unknown,
+}
+
+/// The model `name` last ran on. None = it never ran; empty = it ran, and nobody knows on what.
+fn last_model(dir: &Path) -> Option<String> {
+    if let Some(m) = nonempty_model(&read_meta(dir)["model"]) {
+        return Some(m);
+    }
+    // A damaged transcript still says that the agent ran.
+    let raw = fs::read(dir.join(TRANSCRIPT)).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    if parse_transcript(&text).is_ok_and(|t| t.iter().all(|m| m["role"] != "assistant")) {
+        return None;
+    }
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+    let started = events.lines().rev().filter(|l| l.contains("\"start\"")).find_map(|l| {
+        let e = serde_json::from_str::<Value>(l).ok()?;
+        (e["kind"] == "start").then(|| nonempty_model(&e["model"]))?
+    });
+    Some(started.unwrap_or_default())
+}
+
+/// The config an agent gets with this start record, whatever the environment of this process says.
+fn start_config(start: &Value, state_dir: &Path) -> Value {
+    let get = |k: &str| {
+        if START_ENV.contains(&k) {
+            start["env"][k].as_str().map(String::from)
+        } else {
+            runtime_env_var(k)
+        }
+        .filter(|v| !v.is_empty())
+    };
+    let root = start_root(start, state_dir);
+    load_config_env_in(&root, state_dir, home_dir().as_deref(), &start_set(start), &get)
+}
+
+fn start_set(start: &Value) -> Vec<(String, String)> {
+    let set = start["set"].as_object();
+    set.map(|m| m.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()).unwrap_or_default()
+}
+
+/// The part of this process' environment that would start an agent here.
+fn sender_start(root: &Path, state_dir: &Path) -> Value {
+    let mut env = json!({});
+    for k in START_ENV {
+        if let Some(v) = runtime_env_var(k).filter(|v| !v.trim().is_empty()) {
+            env[k] = json!(v);
+        }
+    }
+    env["NIB_ROOT"] = json!(root);
+    json!({"state_dir": state_dir, "env": env, "set": {}})
+}
+
+/// The start record of `name`. Without a file it is worked out: a new agent takes the sender's setup.
+/// An agent of an older nib takes the setup, its own project's or the sender's, that gives the model
+/// it last ran on. `choice` is the model on this command line. The shell of another agent
+/// (`NIB_AGENT`) never gives its project or launcher away: they describe that agent.
+/// The unnamed agent `main` always follows the shell it is used from.
+fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) -> (Value, Known) {
+    let dir = agents_dir_in(state_dir).join(name);
+    let model_of = |s: &Value| start_config(s, state_dir)["model"].as_str().unwrap_or("").to_string();
+    let parent_root = || {
+        let owns = state_dir.file_name().is_some_and(|n| n == ".nib");
+        state_dir.parent().filter(|p| owns && p.is_dir()).unwrap_or(root).to_path_buf()
+    };
+    let last = last_model(&dir);
+    let not_known = |mut own: Value| {
+        let last = last.clone().unwrap_or_default();
+        let by_name = sail_route(&last).is_some() || parse_opencode_go_model(&last).is_some();
+        // Where that name leads without the config files here: they may name a server for others.
+        let bare = load_config_env_in(Path::new(""), Path::new(""), None, &[("model".into(), json!(last).to_string())], &|k| {
+            (!START_ENV.contains(&k)).then(|| runtime_env_var(k)).flatten().filter(|v| !v.is_empty())
+        });
+        for k in START_SET {
+            own["set"][k] = bare[k].clone();
+        }
+        (own, if by_name { Known::ByName } else { Known::Unknown })
+    };
+    let sender = sender_start(root, state_dir);
+    if name == "main" {
+        return (sender, Known::Recorded);
+    }
+    let file = fs::read_to_string(dir.join(START_FILE)).ok();
+    let file = file.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v["env"].is_object());
+    let recorded = file.is_some();
+    // An older nib kept project and launcher in the registry.
+    let row = || registry_entry(&state_dir.join("agents.jsonl"), name).unwrap_or(Value::Null);
+    let mut own = file.unwrap_or_else(|| {
+        let row = row();
+        let env = json!({"NIB_ROOT": row["root"], "NIB_WAKE_BIN": row["launcher"]});
+        json!({"state_dir": row["state_dir"], "env": env, "set": {}})
+    });
+    let old_state = PathBuf::from(own["state_dir"].as_str().unwrap_or(""));
+    let project = start_root(&own, Path::new(""));
+    let moved = !same_path(&old_state, state_dir);
+    let gone = !project.is_dir();
+    // A state folder inside its project was copied or moved together with it.
+    if gone || (moved && (!recorded || project.join(".nib") == old_state)) {
+        own["env"]["NIB_ROOT"] = json!(parent_root());
+    }
+    if start_launcher(&own).is_none() || (moved && !recorded) {
+        own["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
+    }
+    own["state_dir"] = json!(state_dir);
+    let other_agent = runtime_env_var("NIB_AGENT").filter(|a| !a.trim().is_empty() && a != name);
+    let mut sender = sender;
+    if let Some(l) = start_launcher(&own) {
+        sender["env"]["NIB_WAKE_BIN"] = json!(l);
+    } else if let Some(a) = &other_agent {
+        // The launcher an agent hands on in its shell is its own; another one was used on purpose.
+        let theirs = fs::read_to_string(agents_dir_in(state_dir).join(a).join(START_FILE)).ok();
+        let theirs = theirs.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| start_launcher(&v));
+        if theirs.is_none() || theirs == start_launcher(&sender) {
+            sender["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
+        }
+    }
+    if last.is_none() && !recorded {
+        return (sender, Known::Found); // a new agent
+    }
+    // A config file that does not parse is left out, and another one would name the model.
+    let by_itself = own["env"]["NIB_MODEL"].is_string() || own["set"]["model"].is_string();
+    let damaged = !by_itself && damaged_config(&start_root(&own, root), state_dir).is_some();
+    if recorded && !moved && !gone && !damaged {
+        return (own, Known::Recorded);
+    }
+    if last.is_none() && !damaged {
+        return (own, Known::Found); // recorded, but it never ran
+    }
+    let wanted = choice.map(String::from).or(last.clone()).unwrap_or_default();
+    if !wanted.is_empty() && !damaged && model_of(&own) == wanted {
+        return (own, Known::Found);
+    }
+    // A model from the sender's variables says nothing about the project; one from the config of the
+    // sender's project comes with it.
+    let by_variable = sender["env"]["NIB_MODEL"].is_string();
+    if !wanted.is_empty() && model_of(&sender) == wanted && (by_variable || other_agent.is_none()) {
+        if by_variable {
+            sender["env"]["NIB_ROOT"] = own["env"]["NIB_ROOT"].clone();
+        }
+        return (sender, Known::Found);
+    }
+    if choice.is_some() {
+        return (own, Known::Found); // its own project; the model comes from the command line
+    }
+    not_known(own)
+}
+
+/// The first config file of this project that exists and does not parse.
+fn damaged_config(root: &Path, state_dir: &Path) -> Option<PathBuf> {
+    let home = home_dir().map(|h| h.join(".config/nib/config.json"));
+    let files = [home, Some(root.join(".nib/config.json")), Some(state_dir.join("config.json"))];
+    files.into_iter().flatten().find(|f| {
+        fs::read(f).is_ok_and(|raw| serde_json::from_slice::<Value>(&raw).is_err())
+    })
+}
+
+fn start_root(start: &Value, fallback: &Path) -> PathBuf {
+    start["env"]["NIB_ROOT"].as_str().map_or_else(|| fallback.to_path_buf(), PathBuf::from)
+}
+
+fn start_launcher(start: &Value) -> Option<PathBuf> {
+    start["env"]["NIB_WAKE_BIN"].as_str().map(PathBuf::from).filter(|p| p.is_file())
+}
+
+/// `NIB_API_KEY` belongs to the server the sender works with: the one in its variables, its config or
+/// on this command line (`over`). True when the agent works with another.
+fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value, over: &[(String, String)]) -> bool {
+    if runtime_env_var(DEFAULT_API_KEY_ENV).is_none_or(|k| k.is_empty()) {
+        return false;
+    }
+    let with_over = |mut s: Value| {
+        for (k, v) in over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())) {
+            s["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
+        }
+        start_config(&s, state_dir)
+    };
+    // `http://host/v1/` is the same server as `http://host/v1`.
+    let server = |s: Value| s["api_base"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
+    let agent = with_over(start.clone());
+    agent["api_key_env"] == DEFAULT_API_KEY_ENV
+        && server(agent) != server(with_over(sender_start(root, state_dir)))
+}
+
+/// Replace the sender's setup by the agent's in this process and in what it starts.
+fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str, over: &[(String, String)]) {
+    if name == "main" {
+        return;
+    }
+    if key_is_for_another_server(root, state_dir, start, over) {
+        eprintln!("nib: {name} works with another server than this shell; the {DEFAULT_API_KEY_ENV} here is not used for it (if it is the right key, name the server: NIB_API_BASE)");
+        env::remove_var(DEFAULT_API_KEY_ENV);
+    }
+    for k in START_ENV {
+        match start["env"][k].as_str() {
+            Some(v) => env::set_var(k, v),
+            None => env::remove_var(k),
+        }
+    }
+}
+
+/// Save the start record when it is new: `stays`, the setup without the model of this command line.
+/// The record with that model (`over`) is returned, to be written when it has answered: a typing
+/// error must not stay, however the run ends.
+fn save_start(start: Value, stays: (Value, Known), state_dir: &Path, name: &str, over: &[(String, String)]) -> Option<(PathBuf, String)> {
+    if name == "main" {
+        return None;
+    }
+    let file = agents_dir_in(state_dir).join(name).join(START_FILE);
+    if stays.1 == Known::Found {
+        write_atomic(&file, &stays.0.to_string());
+    }
+    let mut chosen = start;
+    let changes: Vec<_> = over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())).collect();
+    for (k, v) in &changes {
+        chosen["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
+    }
+    (!changes.is_empty()).then(|| (file, chosen.to_string()))
+}
+
+/// Why this shell cannot start `name`. Calling a guessed server would send it the whole conversation.
+fn setup_unknown(name: &str, state_dir: &Path, root: &Path) -> String {
+    if let Some(f) = damaged_config(root, state_dir) {
+        return format!("agent {name} is not started: {} does not parse, so its model is not certain; repair that file, or choose a model with -m", f.display());
+    }
+    let last = last_model(&agents_dir_in(state_dir).join(name)).filter(|m| !m.is_empty());
+    let last = last.unwrap_or_else(|| "a model that is not on record".into());
+    format!("agent {name} last ran on {last}, and this shell does not know how to run that; start it once with its own launcher, or choose a model with -m")
+}
+
+/// `/model` in a session changes the agent's own model, like `-m`.
+fn keep_model_choice(agent: &Agent) {
+    let file = agent.dir.join(START_FILE);
+    let Some(mut start) = fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    else {
+        return;
+    };
+    for k in START_SET {
+        start["set"][k] = agent.cfg[k].clone();
+    }
+    write_atomic(&file, &start.to_string());
+}
+
+/// The program that starts agent `name`, with the agent's own project, launcher and model setup
+/// instead of those of the process that arms or fires its wake. Without a launcher of its own it is
+/// this nib: the launcher of another agent may refuse the name, or start it as that agent.
+fn own_command(root: &Path, state_dir: &Path, name: &str) -> Option<(Command, PathBuf)> {
+    let (start, _) = agent_start(root, state_dir, name, None);
+    let own_root = start_root(&start, root);
+    let this_nib = || {
+        #[cfg(test)]
+        return env::var_os("NIB_WAKE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(not(test))]
+        Some(own_exe().unwrap_or_else(|| PathBuf::from("nib")))
+    };
+    let mut cmd = Command::new(start_launcher(&start).or_else(this_nib)?);
+    for k in START_ENV {
+        match start["env"][k].as_str() {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    if name != "main" && key_is_for_another_server(root, state_dir, &start, &[]) {
+        cmd.env_remove(DEFAULT_API_KEY_ENV);
+    }
+    cmd.current_dir(&own_root)
+        .env("NIB_STATE_DIR", state_dir)
+        .env_remove("NIB_AGENT")
+        .stdin(Stdio::null());
+    Some((cmd, own_root))
 }
 
 fn env_model_cmd(raw: Option<String>) -> Value {
@@ -6317,6 +6729,8 @@ struct Agent {
     edit_history: Vec<Value>,
     start: Instant,
     deadline_wrap_sent: bool,
+    /// The start record with the model of this command line, written when it has answered.
+    start_when_answered: Option<(PathBuf, String)>,
     /// Finish checks sent in this run, and (turn, start) of the last one.
     finish_checks: u64,
     finish_check_at: Option<(u64, Instant)>,
@@ -8284,6 +8698,7 @@ impl Agent {
             .stderr(Stdio::piped());
         let mut child = spawn_grouped(c)
             .map_err(|e| format!("spawn_err:{}:{e}", e.kind() == io::ErrorKind::NotFound))?;
+        let _note = (!self.ephemeral).then(|| ModelNote::write(&self.dir, child.id()));
         let (stdin, stdout, stderr) = child_take_stdio(&mut child);
         let input = stdin_bytes.to_vec();
         let w_thread = thread::spawn(move || {
@@ -9741,6 +10156,9 @@ impl Agent {
             let (resp, streamed) = match model_res {
                 Ok(v) => {
                     reverted_edit = false;
+                    if let Some((file, start)) = self.start_when_answered.take() {
+                        write_atomic(&file, &start);
+                    }
                     self.sync_last_good_transcript();
                     v
                 }
@@ -10601,9 +11019,7 @@ fn alive(pid: i64) -> bool {
 /// Together with the pid it names one process: after a crash or a box restart the bare pid may
 /// belong to any other program.
 fn pid_start(pid: i64) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(19)?.parse().ok()
+    proc_stat(pid).map(|p| p.start)
 }
 
 /// True when the process that wrote this registry line or meter is still alive. Lines from before
@@ -10940,61 +11356,16 @@ fn wake_wait_alive(state_dir: &Path, name: &str) -> bool {
 /// `NIB_WAKE_FIRE=1`, output to `out/nib.log`. Returns false if it could not spawn.
 fn spawn_wake_fire_detached(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> bool {
     let dir = agents_dir_in(state_dir).join(name);
-    // Prefer the launcher recorded when this agent last ran (e.g. nib-opus-advisor's
-    // nib-wake-opus wrapper) so a crashed model_cmd agent restarts via its own wrapper,
-    // never as a plain DeepSeek `nib`.
-    let ent = registry_entry(&state_dir.join("agents.jsonl"), name);
-    let recorded = ent
-        .as_ref()
-        .and_then(|e| e["launcher"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-    let rec_root = ent
-        .as_ref()
-        .filter(|_| recorded.is_some())
-        .and_then(|e| e["root"].as_str())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    let rec_state = ent
-        .as_ref()
-        .filter(|_| recorded.is_some())
-        .and_then(|e| e["state_dir"].as_str())
-        .map(PathBuf::from);
-    let exe = recorded
-        .clone()
-        .or_else(resolve_wake_timer_exe)
-        .unwrap_or_else(|| PathBuf::from("nib"));
-    let mut cmd = Command::new(&exe);
-    cmd.arg("-n").arg(name);
-    let saved_model = read_meta(&dir)["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let cfg = load_config_in(root, state_dir, &[]);
-    if cfg["model"].as_str().unwrap_or("").is_empty()
-        && parse_model_cmd(&cfg["model_cmd"]).is_none()
-    {
-        if let Some(m) = saved_model.as_deref() {
-            cmd.arg("-m").arg(m);
-        }
-    }
+    let Some((mut cmd, _)) = own_command(root, state_dir, name) else {
+        return false;
+    };
     // Same as run_wake_wait: argv carries the inbox file, not the text.
     let arg = match write_inbox_msg(&dir, wake_msg) {
         Some(p) => format!("@{}", p.display()),
         None => wake_msg.to_string(), // better a visible reason than a lost wake
     };
     let token = read_wake_state(&dir).map(|w| w.token).unwrap_or_default();
-    cmd.arg(arg)
-        .current_dir(rec_root.as_deref().unwrap_or(root))
-        .env("NIB_ROOT", rec_root.as_deref().unwrap_or(root))
-        .env("NIB_WAKE_FIRE", "1")
-        .env("NIB_WAKE_TOKEN", token)
-        .env_remove("NIB_AGENT")
-        .stdin(Stdio::null());
-    cmd.env("NIB_STATE_DIR", rec_state.as_deref().unwrap_or(state_dir));
+    cmd.arg("-n").arg(name).arg(arg).env("NIB_WAKE_FIRE", "1").env("NIB_WAKE_TOKEN", token);
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -11125,6 +11496,7 @@ fn reap_stale_agents_with(
                 })
             );
         }
+        end_left_over_model(&dir);
         eprintln!("nib: reaped {name} (status=running, pid {pid} dead, no __wake-wait)");
         report.reaped.push(name.to_string());
         // The turn died mid-flight: arm a short resume wake so it continues, instead of
@@ -11930,6 +12302,7 @@ fn open_agent_with_state(
         start: Instant::now(),
         deadline_wrap_sent: false,
         finish_checks: 0,
+        start_when_answered: None,
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -12045,6 +12418,7 @@ fn open_ephemeral_agent_with_state(
         start: Instant::now(),
         deadline_wrap_sent: false,
         finish_checks: 0,
+        start_when_answered: None,
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -13673,6 +14047,7 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 if let Some(choice) = picked {
                     apply_model_choice(&mut agent.cfg, &choice);
                     let new_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
+                    keep_model_choice(agent);
                     if prev_model != new_model {
                         agent.record_model_switch(&prev_model, &new_model, "interactive");
                         agent.save("running", None);
@@ -14027,14 +14402,16 @@ fn run_interactive_loop(
 
 fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let state_dir = find_state_dir(root, &launch_cwd);
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
-    // Issue #85: interactive mode creates the agent dir too, so it needs the same guard as a task.
-    foreign_owner_guard(&name);
+    let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    // Issue #85 + 2026-12-23: interactive mode creates the agent dir too, so it needs the same
+    // name guards as a task (foreign box, foreign effort home, copied dir).
     let dir = agents_dir_in(&state_dir).join(&name);
-    local_meta_box_guard(&name, &dir);
+    if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
+        die(&msg);
+    }
     if is_running(&state_dir.join("agents.jsonl"), &name) {
         die(&format!(
             "agent {name} is already running; nib -n {name} <text> sends it a message"
@@ -14043,11 +14420,33 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     fs::create_dir_all(dir.join("inbox"))
         .and_then(|_| fs::create_dir_all(dir.join("out")))
         .unwrap_or_else(|e| die(&format!("cannot create agent dir: {e}")));
+    // Held until this process exits, as in cmd_task: two starts at the same moment, one agent.
+    let running = || is_running(&state_dir.join("agents.jsonl"), &name);
+    let _run_lock = if parsed.name_explicit { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+    if running() {
+        die(&format!("agent {name} is already running; nib -n {name} <text> sends it a message"));
+    }
+    let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
+    let stays = agent_start(root, &state_dir, &name, None);
+    let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
+    adopt_env(root, &start, &state_dir, &name, &parsed.over);
+    let root = start_root(&start, root);
+    let root = root.as_path();
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
-    let mut cfg = load_config_in(root, &state_dir, &parsed.over);
+    if known == Known::Unknown {
+        die(&setup_unknown(&name, &state_dir, root));
+    }
+    let mut over = start_set(&start);
+    over.extend(parsed.over.iter().cloned());
+    let mut cfg = load_config_in(root, &state_dir, &over);
     keep_limits(&mut cfg, &parsed.over, &dir, false);
+    let chosen = if cfg["model"].as_str().unwrap_or("").is_empty() {
+        None
+    } else {
+        save_start(start, stays, &state_dir, &name, &parsed.over)
+    };
     let stdin = io::stdin();
     let mut locked = stdin.lock();
     if cfg["model"].as_str().unwrap_or("").is_empty()
@@ -14072,6 +14471,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     install_sigint_handler();
     let mut a = open_agent_with_state(root, &state_dir, dir, true, cfg, parent, true, true)
         .unwrap_or_else(|e| die(&e));
+    a.start_when_answered = chosen;
     a.cwd = launch_cwd;
     a.event(
         "start",
@@ -14369,30 +14769,108 @@ fn copied_dir_message(name: &str, meta_box: &str, this_box: &str) -> String {
     )
 }
 
-/// Cross-box stray guard (#85): `Some(refusal)` when `name` must not be created or woken on this
-/// box — either the owners map assigns it to another box, or its existing local dir's meta.json
-/// was stamped by another box. Off when this box's id is unknown or there is no owners map.
-fn cross_box_refusal(name: &str, dir: Option<&Path>, this_box: &str, owners_file: &Path) -> Option<String> {
-    if this_box.trim().is_empty() {
-        return None;
-    }
-    if let Some(dir) = dir {
-        if let Some(meta_box) = meta_box_owner(dir) {
-            if !same_box(&meta_box, this_box) {
-                return Some(copied_dir_message(name, &meta_box, this_box));
+/// Effort-homes map lookup (flat JSON object agent name -> effort Linux user), e.g.
+/// /etc/nib/agent-homes.json.
+/// Tolerates `{"agents": {...}}` like the owners map.
+fn agent_homes_owner_in(raw: &str, name: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let map = v.get("agents").filter(|m| m.is_object()).unwrap_or(&v);
+    let s = map.get(name)?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Agent-homes map path: `NIB_AGENT_HOMES_FILE` (default /etc/nib/agent-homes.json).
+fn agent_homes_file_path() -> PathBuf {
+    guard_env_var("NIB_AGENT_HOMES_FILE")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if cfg!(test) {
+                // Unit tests run in-process on real boxes: keep the ambient box map out of them
+                // (tests drive the guard through the pure functions or the spawned binary).
+                PathBuf::from("/nonexistent/nib-agent-homes-test.json")
+            } else {
+                PathBuf::from("/etc/nib/agent-homes.json")
+            }
+        })
+}
+
+/// The Linux user running this process: effective uid via /proc/self/status + /etc/passwd, then $USER.
+fn current_effort_user() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let euid = fs::read_to_string("/proc/self/status").ok().and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .and_then(|u| u.parse::<u32>().ok())
+        });
+        if let Some(uid) = euid {
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                for line in passwd.lines() {
+                    let mut cols = line.split(':');
+                    let user = cols.next().unwrap_or("");
+                    let _ = cols.next();
+                    let uid_col = cols.next().unwrap_or("");
+                    if !user.is_empty() && uid_col.parse::<u32>().ok() == Some(uid) {
+                        return Some(user.to_string());
+                    }
+                }
             }
         }
     }
-    let owner = owners_map_owner_in(&owners_map_raw(owners_file)?, name)?;
-    (!same_box(&owner, this_box)).then(|| foreign_owner_message(name, &owner, this_box))
+    env::var("USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("LOGNAME").ok().filter(|s| !s.trim().is_empty()))
 }
 
-/// Die (exit 1) when `name` is owned by another box per the owners map.
-fn foreign_owner_guard(name: &str) {
-    let this_box = local_box_id();
-    if let Some(owner) = foreign_owner(&owners_file_path(), name, &this_box) {
-        die(&foreign_owner_message(name, &owner, &this_box));
+/// Some(owner) when the effort-homes map assigns `name` to a different user on this box.
+fn foreign_home_owner(homes_file: &Path, name: &str, me: &str) -> Option<String> {
+    let me = me.trim();
+    if me.is_empty() {
+        return None;
     }
+    let raw = fs::read_to_string(homes_file).ok()?;
+    let owner = agent_homes_owner_in(&raw, name)?;
+    (owner != me).then_some(owner)
+}
+
+/// One-line refusal for the effort-homes rule (an agent lives with one user on this box).
+fn foreign_home_message(name: &str, owner: &str, me: &str) -> String {
+    format!(
+        "agent {name} lives with user {owner} on this box, not {me}; `nib -n {name} \"<message>\"` delivers a message to it; nothing was created here."
+    )
+}
+
+/// Stray-name guard: `Some(refusal)` when `name` must not be created, woken or written on this
+/// box. Box ownership wins (owners map assigns it to another box, or its local dir's meta.json
+/// was stamped by another box); otherwise the effort-homes map on a box with one Linux user
+/// per effort refuses any name that belongs to another user — even when an
+/// old local copy exists.
+fn cross_box_refusal(name: &str, dir: Option<&Path>, this_box: &str, owners_file: &Path) -> Option<String> {
+    if !this_box.trim().is_empty() {
+        if let Some(dir) = dir {
+            if let Some(meta_box) = meta_box_owner(dir) {
+                if !same_box(&meta_box, this_box) {
+                    return Some(copied_dir_message(name, &meta_box, this_box));
+                }
+            }
+        }
+        if let Some(owner) = owners_map_raw(owners_file)
+            .and_then(|raw| owners_map_owner_in(&raw, name))
+        {
+            if !same_box(&owner, this_box) {
+                return Some(foreign_owner_message(name, &owner, this_box));
+            }
+        }
+    }
+    if let Some(me) = current_effort_user() {
+        if let Some(owner) = foreign_home_owner(&agent_homes_file_path(), name, &me) {
+            return Some(foreign_home_message(name, &owner, &me));
+        }
+    }
+    None
 }
 
 /// `<state>/ops/outbox`: the same outbox ops/nibops/ops_relay.py polls on every source box.
@@ -14472,6 +14950,11 @@ fn wait_relay_result(state_dir: &Path, fname: &str, wait_s: f64) -> Option<(bool
 
 /// Deliver a message for an agent that lives on ANOTHER box: queue it on the ops relay and wait
 /// briefly for the result. Never starts a local copy. Returns the process exit code.
+/// Deliver a message for an agent that is not local to this process:
+/// - another box: `owner` is that box's id;
+/// - another Linux user (effort home) on THIS box: `owner` is this box's own id and `home_user`
+///   is Some((owner user, me)) — an ops-relay ping request (box = this box, by_box = this box), so the relay starts the real agent as the right
+///   user; no dir, registry row or timer is created for a copy here.
 fn deliver_to_owner_box(
     state_dir: &Path,
     name: &str,
@@ -14479,13 +14962,16 @@ fn deliver_to_owner_box(
     message: &str,
     parent: Option<&str>,
     this_box: &str,
+    home_user: Option<(&str, &str)>,
 ) -> i32 {
+    let phrase = match home_user {
+        Some((user, me)) => format!("lives with user {user} on this box, not {me}"),
+        None => format!("lives on box {owner}, not this box ({this_box})"),
+    };
     let fname = match relay_ping_request(state_dir, name, owner, message, parent, this_box) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!(
-                "nib: {name} lives on box {owner}, not this box ({this_box}); could not queue a relay message: {e}"
-            );
+            eprintln!("nib: {name} {phrase}; could not queue a relay message: {e}");
             return 1;
         }
     };
@@ -14495,7 +14981,7 @@ fn deliver_to_owner_box(
     match wait_relay_result(state_dir, &fname, wait_s) {
         Some((true, txt)) => {
             outln!(
-                "nib: {name} lives on box {owner}, not this box ({this_box}); delivered the message to its home box via the ops relay [{fname}]: {txt}"
+                "nib: {name} {phrase}; delivered the message to its home via the ops relay [{fname}]: {txt}"
             );
             if let Some(token) = runtime_env_var("NIB_WAKE_TOKEN") {
                 wake_answered(state_dir.parent().unwrap_or(state_dir), state_dir, name, &token);
@@ -14504,28 +14990,15 @@ fn deliver_to_owner_box(
         }
         Some((false, txt)) => {
             eprintln!(
-                "nib: {name} lives on box {owner}, not this box ({this_box}); the ops relay refused the message [{fname}]: {txt}"
+                "nib: {name} {phrase}; the ops relay refused the message [{fname}]: {txt}"
             );
             1
         }
         None => {
             outln!(
-                "nib: {name} lives on box {owner}, not this box ({this_box}); queued the message for its home box via the ops relay [{fname}] (no relay result within {wait_s:.0}s)"
+                "nib: {name} {phrase}; queued the message for its home via the ops relay [{fname}] (no relay result within {wait_s:.0}s)"
             );
             0
-        }
-    }
-}
-
-/// Die (exit 1) when the local agent dir's meta.json names another box (copied/stray dir).
-fn local_meta_box_guard(name: &str, dir: &Path) {
-    let this_box = local_box_id();
-    if this_box.trim().is_empty() {
-        return;
-    }
-    if let Some(meta_box) = meta_box_owner(dir) {
-        if !same_box(&meta_box, &this_box) {
-            die(&copied_dir_message(name, &meta_box, &this_box));
         }
     }
 }
@@ -14662,15 +15135,15 @@ fn own_program() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    env::current_exe().ok()
+    own_exe()
 }
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let state_dir = find_state_dir(root, &launch_cwd);
     let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
+    let state_dir = agent_state_dir(root, &launch_cwd, &name);
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
@@ -14696,89 +15169,156 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let foreign = foreign_owner(&owners_file_path(), &name, &this_box)
         .or_else(|| meta_box_owner(&dir).filter(|b| !same_box(b, &this_box)));
     if let Some(owner) = foreign {
-        return deliver_to_owner_box(&state_dir, &name, &owner, &task_text, parent.as_deref(), &this_box);
+        return deliver_to_owner_box(
+            &state_dir,
+            &name,
+            &owner,
+            &task_text,
+            parent.as_deref(),
+            &this_box,
+            None,
+        );
+    }
+    // Effort-homes rule (2026-12-23): on a box with one Linux user (effort) per home, a name that
+    // /etc/nib/agent-homes.json gives to another user is delivered to that user's home the same
+    // way a foreign box is: one ops-relay ping with box = this box's own id. Never start a second copy here, even when an old
+    // local agents/NAME dir exists; the message is not written locally and no turn runs here.
+    if let Some(me) = current_effort_user() {
+        if let Some(owner_user) = foreign_home_owner(&agent_homes_file_path(), &name, &me) {
+            if this_box.trim().is_empty() {
+                die(&format!(
+                    "agent {name} lives with user {owner_user} on this box, not {me}; SAILBOX_ID is unset, so the message cannot be relayed to its home"
+                ));
+            }
+            return deliver_to_owner_box(
+                &state_dir,
+                &name,
+                &this_box,
+                &task_text,
+                parent.as_deref(),
+                &this_box,
+                Some((&owner_user, &me)),
+            );
+        }
     }
     // Missed-wake reaper on start: mark dead-pid `running` entries `crashed` and deliver
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
-    // The turn of a stopped agent gets a process of its own, see run_turn_apart: through the launcher
-    // wrapper it last ran under (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent) unless this
-    // is that launcher, else as this nib. `-p` belongs to its caller, a self-wake has no sender.
-    // NIB_RESTARTED names the agent this process was started for, so there is one such hop at most,
-    // whatever the launcher does with its env. It is taken out of the env again: the agent's own
-    // `nib -n other` must still use launchers.
+    let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
+    let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
-    let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
+    let mut restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
     let ours = |f: &Path| f.parent() == Some(&dir.join("out")) && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("restart-"));
-    let _handover = Handover(task.strip_prefix('@').map(PathBuf::from).filter(|f| restarted && ours(f)));
-    let reg_path = state_dir.join("agents.jsonl");
-    if !restarted && !is_running(&reg_path, &name) {
-        let entry = registry_entry(&reg_path, &name).unwrap_or(Value::Null);
-        let text = |k: &str| entry[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
-        let here = env::var_os("NIB_WAKE_BIN").map(PathBuf::from);
-        let launcher = text("launcher").filter(|l| here.as_ref() != Some(l) && l.is_file());
-        let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
-        let rec_root = text("root").filter(|p| p.is_dir()).unwrap_or_else(|| root.to_path_buf());
-        let rec_state = text("state_dir").unwrap_or_else(|| state_dir.clone());
-        let recorded = launcher.is_some().then_some((rec_root.as_path(), rec_state.as_path()));
-        if let Some(program) = launcher.as_ref().or(own.as_ref()) {
-            let mut options: Vec<String> = Vec::new();
-            if parsed.print_mode {
-                options.push("-p".into());
-            }
-            if parsed.fresh {
-                options.push("--fresh".into());
-            }
-            options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
-            if let Some(code) =
-                run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
-            {
-                return code;
-            }
-        }
-    }
+    let handover = Handover(task.strip_prefix('@').map(PathBuf::from).filter(|f| restarted && ours(f)));
     // Empty when an older nib fired the wake: it has removed it already.
     let wake_token = runtime_env_var("NIB_WAKE_TOKEN").unwrap_or_default();
-    // They say how this agent was started, not the agents it sends messages to.
-    if is_self_wake {
-        env::remove_var("NIB_WAKE_FIRE");
-        env::remove_var("NIB_WAKE_TOKEN");
-    }
-    // Held until this process exits. Unnamed runs may be throwaway ones that keep no folder.
+    // Unnamed runs may be throwaway ones that keep no folder.
     let lockable = parsed.name_explicit && fs::create_dir_all(&dir).is_ok();
     let running = || is_running(&state_dir.join("agents.jsonl"), &name);
-    let _run_lock = loop {
-        let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
-        // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
-        if running() {
-            if parsed.fresh {
-                die(&format!(
-                    "agent {name} is already running; --fresh needs a stopped agent"
-                ));
+    let record = || fs::read_to_string(dir.join(START_FILE)).ok();
+    // The lock is held until this process exits.
+    let (stays, start, known, own_root, _run_lock) = loop {
+        let seen = record();
+        let stays = agent_start(root, &state_dir, &name, None);
+        let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
+        let own_root = start_root(&start, root);
+        // The turn of a stopped agent gets a process of its own, see run_turn_apart: through its own
+        // launcher (e.g. nib-wake-opus, which may add credentials) unless this is that launcher, else as
+        // this nib. `-p` belongs to its caller, a self-wake has no sender. NIB_RESTARTED names the agent
+        // this process was started for, so there is one such hop at most, whatever the launcher does with
+        // its env. It is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+        if !restarted && !running() {
+            let launcher =
+                start_launcher(&start).filter(|l| sent_launcher.as_ref().is_none_or(|cur| cur != l.as_os_str()));
+            let own = own_program().filter(|_| parsed.name_explicit && !parsed.print_mode && !is_self_wake);
+            let recorded = launcher.is_some().then_some((own_root.as_path(), state_dir.as_path()));
+            if recorded.is_some() {
+                // This nib works the agent's setup out by itself, from the same shell.
+                adopt_env(root, &start, &state_dir, &name, &parsed.over);
             }
-            if !is_self_wake {
-                let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
-            }
-            if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
-                if is_self_wake {
-                    wake_answered(root, &state_dir, &name, &wake_token);
+            if let Some(program) = launcher.as_ref().or(own.as_ref()) {
+                let mut options: Vec<String> = Vec::new();
+                if parsed.print_mode {
+                    options.push("-p".into());
                 }
-                eprintln!("nib: sent to {name} (running)");
-                return 0;
+                if parsed.fresh {
+                    options.push("--fresh".into());
+                }
+                options.extend(parsed.over.iter().map(|(k, v)| format!("{k}={v}")));
+                if let Some(code) =
+                    run_turn_apart(program, recorded, &dir, &name, &options, &task_text, parent.is_some())
+                {
+                    return code;
+                }
             }
         }
-        if matches!(lock, RunLock::Busy) {
-            die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
+        adopt_env(root, &start, &state_dir, &name, &parsed.over);
+        let lock = loop {
+            let lock = if lockable { acquire_run_lock(&dir, &running) } else { RunLock::Unusable };
+            end_left_over_model(&dir);
+            // Before the model check: a ping needs no model, and `-m` does not reach a running agent.
+            if running() {
+                if parsed.fresh {
+                    die(&format!(
+                        "agent {name} is already running; --fresh needs a stopped agent"
+                    ));
+                }
+                if !is_self_wake {
+                    let _ = clear_wake_state_in(&own_root, &state_dir, &name, "incoming_message");
+                }
+                if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
+                    let unused = if choice.is_some() { "; it is running, so -m was not used: repeat it when it has stopped" } else { "" };
+                    if is_self_wake {
+                        wake_answered(&own_root, &state_dir, &name, &wake_token);
+                    }
+                    eprintln!("nib: sent to {name} (running){unused}");
+                    return 0;
+                }
+            }
+            if matches!(lock, RunLock::Busy) {
+                die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
+            }
+            // It stopped between the two looks: never start beside it without the lock.
+            if !matches!(lock, RunLock::Running) {
+                break lock;
+            }
+        };
+        // Another start recorded the setup while this one waited for the lock: that one counts.
+        if record() == seen {
+            break (stays, start, known, own_root, lock);
         }
-        // It stopped between the two looks: never start beside it without the lock.
-        if !matches!(lock, RunLock::Running) {
-            break lock;
-        }
+        restarted = false;
     };
-    let mut cfg = load_config_in(root, &state_dir, &parsed.over);
+    let root = own_root.as_path();
+    // They say how this agent was started, not the agents its tools send messages to.
+    env::remove_var("NIB_WAKE_FIRE");
+    env::remove_var("NIB_WAKE_TOKEN");
+    if known == Known::Unknown {
+        let why = setup_unknown(&name, &state_dir, root);
+        if is_self_wake {
+            // The wake is not used up by a shell that cannot start the agent.
+            if read_wake_state(&dir).is_none() {
+                let reason = task_text.trim_start_matches("[self-wake]").trim();
+                let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
+                let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
+            }
+            die(&format!("{why}. Its wake stays set"));
+        }
+        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        drop(handover);
+        die(&format!("{why}. The message is kept and is read at that start"));
+    }
+    let mut over = start_set(&start);
+    over.extend(parsed.over.iter().cloned());
+    let mut cfg = load_config_in(root, &state_dir, &over);
     keep_limits(&mut cfg, &parsed.over, &dir, is_self_wake);
+    let model = cfg["model"].as_str().unwrap_or("").to_string();
+    if let Some(sent) = sent_model.filter(|m| choice.is_none() && name != "main" && !m.is_empty() && *m != model) {
+        eprintln!("nib: {name} stays on its own model {model}, not the sender's {sent}; `-m` changes it");
+    }
     check_model_configured(&cfg);
+    let chosen = save_start(start, stays, &state_dir, &name, &parsed.over);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
         cfg["max_turns"] = json!(1);
@@ -14810,7 +15350,10 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         ag.single_shot = single_shot;
         ag
     };
-    a.cwd = launch_cwd;
+    // The folder of a sender outside the agent's project says nothing about the agent.
+    if a.turn == 0 || name == "main" || launch_cwd.starts_with(root) {
+        a.cwd = launch_cwd;
+    }
     if a.task.is_empty() {
         a.task = truncate(&task_text, 200).to_string();
     }
@@ -14825,6 +15368,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     if !(is_self_wake && a.msgs.last().is_some_and(|m| m["role"] == "user" && m["content"] == task_text)) {
         a.push_msg(json!({"role": "user", "content": task_text}));
     }
+    a.start_when_answered = chosen;
     // An interrupt (Ctrl-C, `kill -INT`) stops the agent and it rests. Without this it counted as
     // crashed, and the reaper resumed it a minute later. Not before here: starting does not look at it.
     a.use_global_cancel = true;
@@ -14900,7 +15444,7 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         die("--clear cannot be combined with goal text");
     }
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let state_dir = find_state_dir(root, &launch_cwd);
+    let state_dir = agent_state_dir(root, &launch_cwd, &name);
     if task.is_none() && !clear && status.is_none() {
         let dir = agents_dir_in(&state_dir).join(&name);
         let (goal, goal_status, goal_file) = read_goal_state(&dir, &name);
@@ -14938,6 +15482,12 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     } else {
         resolved_text.as_deref().map(Some)
     };
+    // Goal writes create dir/meta/registry rows: apply the same name guard as a task (foreign
+    // box or another effort user's name on this box). Reads above never create anything.
+    let goal_dir = agents_dir_in(&state_dir).join(&name);
+    if let Some(msg) = cross_box_refusal(&name, Some(&goal_dir), &local_box_id(), &owners_file_path()) {
+        die(&msg);
+    }
     let res = update_goal_state_in(
         root,
         &state_dir,
@@ -15110,7 +15660,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         return fail("--at and --in cannot be combined");
     }
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let state_dir = find_state_dir(root, &launch_cwd);
+    let state_dir = agent_state_dir(root, &launch_cwd, &name);
     let dir = agents_dir_in(&state_dir).join(&name);
     // Issue #85: never arm/clear a wake on a stray local copy of another box's agent.
     if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
@@ -15284,22 +15834,10 @@ fn tail_from(path: &Path, from: u64) -> String {
 /// Run the agent's start program with the text of its wake and wait for it. Returns its exit code.
 fn start_for_wake(root: &Path, state_dir: &Path, name: &str, token: &str, wake_msg: &str) -> i32 {
     let dir = agents_dir_in(state_dir).join(name);
-    let saved_model = read_meta(&dir)["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
-    let mut cmd = Command::new(&exe);
-    cmd.arg("-n").arg(name).stdin(Stdio::null());
-    let cfg = load_config_in(root, state_dir, &[]);
-    if cfg["model"].as_str().unwrap_or("").is_empty()
-        && parse_model_cmd(&cfg["model_cmd"]).is_none()
-    {
-        if let Some(m) = saved_model.as_deref() {
-            cmd.arg("-m").arg(m);
-        }
-    }
+    let Some((mut cmd, _)) = own_command(root, state_dir, name) else {
+        return 1;
+    };
+    cmd.arg("-n").arg(name).env("NIB_WAKE_FIRE", "1").env("NIB_WAKE_TOKEN", token);
     // The wake text goes into the agent's inbox; argv carries only the file path
     // (or `-` with the text on stdin if the file cannot be written).
     let inbox_msg = write_inbox_msg(&dir, wake_msg).or_else(|| {
@@ -15311,12 +15849,6 @@ fn start_for_wake(root: &Path, state_dir: &Path, name: &str, token: &str, wake_m
     } else {
         cmd.arg("-").stdin(Stdio::piped());
     }
-    cmd.current_dir(root)
-        .env("NIB_ROOT", root)
-        .env("NIB_WAKE_FIRE", "1")
-        .env("NIB_WAKE_TOKEN", token)
-        .env_remove("NIB_AGENT")
-        .env("NIB_STATE_DIR", state_dir);
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -15738,6 +16270,7 @@ mod tests {
             start: Instant::now(),
             deadline_wrap_sent: false,
             finish_checks: 0,
+        start_when_answered: None,
             finish_check_at: None,
             last_turn: Value::Null,
             bg: 0,
@@ -25229,6 +25762,32 @@ Keep builds green.
         assert!(!ok2);
         assert!(txt2.contains("refused"));
         let _ = fs::remove_dir_all(&tmp.0);
+    }
+
+    #[test]
+    fn effort_homes_map_lookup_and_foreign_home_owner() {
+        let root = guard_tmp("homes");
+        let homes = root.join("agent-homes.json");
+        fs::write(&homes, r#"{"their-agent":"them","b":"user-b","my-agent":"me"}"#).unwrap();
+        // map lookup: flat object, wrapped {"agents": {...}}, blank value, non-string, bad json
+        assert_eq!(agent_homes_owner_in(r#"{"their-agent":" them "}"#, "their-agent").as_deref(), Some("them"));
+        assert_eq!(agent_homes_owner_in(r#"{"agents":{"their-agent":"them"}}"#, "their-agent").as_deref(), Some("them"));
+        assert!(agent_homes_owner_in(r#"{"their-agent": 5}"#, "their-agent").is_none());
+        assert!(agent_homes_owner_in(r#"{"their-agent": " "}"#, "their-agent").is_none());
+        assert!(agent_homes_owner_in("not json", "their-agent").is_none());
+        assert!(agent_homes_owner_in("{}", "their-agent").is_none());
+        // another user's name -> Some(owner); own name, unknown name, missing map, empty me -> None
+        assert_eq!(foreign_home_owner(&homes, "their-agent", "me").as_deref(), Some("them"));
+        assert!(foreign_home_owner(&homes, "my-agent", "me").is_none());
+        assert!(foreign_home_owner(&homes, "brand-new", "me").is_none());
+        assert!(foreign_home_owner(&root.join("absent.json"), "their-agent", "me").is_none());
+        assert!(foreign_home_owner(&homes, "their-agent", "").is_none());
+        let msg = foreign_home_message("their-agent", "them", "me");
+        assert!(msg.contains("agent their-agent lives with user them on this box, not me"), "{msg}");
+        assert!(msg.contains("`nib -n their-agent \"<message>\"` delivers a message to it"), "{msg}");
+        assert!(!msg.contains("nib-route"), "{msg}");
+        assert!(!root.join("agents").join("their-agent").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
