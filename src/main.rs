@@ -3892,8 +3892,14 @@ fn load_config_env_in(
     }
     let mut ctx_win_explicit = false;
     let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
+    let mut damaged = false;
     for f in files {
-        if let Ok(s) = fs::read_to_string(&f) {
+        let read = fs::read_to_string(&f);
+        damaged |= match &read {
+            Ok(s) => !serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        };
+        if let Ok(s) = read {
             match serde_json::from_str::<Value>(&s) {
                 Ok(v) => {
                     if let Some(o) = v.as_object() {
@@ -3995,6 +4001,9 @@ fn load_config_env_in(
     }
     if max_turns_explicit {
         c["_explicit_max_turns"] = json!(true);
+    }
+    if damaged {
+        c["_config_damaged"] = json!(true);
     }
     let custom_providers = load_providers_txt(home);
     resolve_provider_with(
@@ -6788,6 +6797,41 @@ fn earlier_messages(dropped: &[Value], room: usize) -> Option<String> {
     Some(format!("{EARLIER_HEAD}{EARLIER_SEP}{}", out.join(EARLIER_SEP)))
 }
 const COLD_WAKE_NOTES_CHARS: usize = 12_000;
+
+/// So many of the copies nib saves before it cuts a memory stay, the newest.
+const MEMORY_COPIES: usize = 5;
+
+/// When a copy saved before a cut was made, from its name; None for any other file.
+fn memory_copy_ms(name: &str) -> Option<u64> {
+    name.strip_prefix("transcript.pre_cold_")?.strip_suffix(".jsonl")?.parse().ok()
+}
+
+/// How many of these copies to keep, None = all. Not set = the built-in number. What nib cannot read
+/// may have meant "all", so then it deletes nothing and says why.
+fn memory_copies_to_keep(cfg: &Value) -> Result<Option<usize>, String> {
+    if cfg["_config_damaged"].as_bool() == Some(true) {
+        return Err("a config.json cannot be read".into());
+    }
+    match cfg.get("memory_copies") {
+        None => Ok(Some(MEMORY_COPIES)),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok((n > 0).then_some(n as usize)),
+            None => Err(format!("memory_copies is {v}, not a whole number")),
+        },
+    }
+}
+
+/// Remove all but the newest `keep` copies. Gives the number removed.
+fn remove_old_memory_copies(dir: &Path, keep: usize) -> usize {
+    let mut copies: Vec<(u64, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((memory_copy_ms(&e.file_name().to_string_lossy())?, e.path())))
+        .collect();
+    copies.sort_unstable_by(|a, b| b.cmp(a));
+    copies.iter().skip(keep).filter(|(_, path)| fs::remove_file(path).is_ok()).count()
+}
 
 /// The last event in events.jsonl that `is` wanted (reads the tail only).
 fn last_event(dir: &Path, is: impl Fn(&Value) -> bool) -> Option<Value> {
@@ -9674,11 +9718,7 @@ impl Agent {
         // One cut per absence: when the start after it failed (provider down), the next start must
         // not cut again, or the message that is still waiting for an answer would be the next to go.
         let cut_since = fs::read_dir(&self.dir).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.strip_prefix("transcript.pre_cold_")
-                .and_then(|r| r.strip_suffix(".jsonl"))
-                .and_then(|t| t.parse::<u64>().ok())
-                .is_some_and(|t| t > last_turn_ms)
+            memory_copy_ms(&e.file_name().to_string_lossy()).is_some_and(|t| t > last_turn_ms)
         });
         if cut_since {
             return false;
@@ -9962,6 +10002,16 @@ impl Agent {
                 "backup": cold.as_ref().map(|c| c.1.clone()).or_else(|| (window_saved && window_backup.exists()).then(|| window_backup.display().to_string()))
             }),
         );
+        match memory_copies_to_keep(&self.cfg) {
+            Ok(Some(keep)) => {
+                let files = remove_old_memory_copies(&self.dir, keep);
+                if files > 0 {
+                    self.event("memory_copies_removed", json!({"files": files, "kept": keep}));
+                }
+            }
+            Ok(None) => {}
+            Err(why) => eprintln!("nib: {why}; the saved copies of the memory (transcript.pre_cold_*.jsonl) are all kept"),
+        }
         self.adopt_current_system_prompt();
     }
 
@@ -27474,6 +27524,51 @@ Keep builds green.
         }
         assert_eq!(saved(&dir).len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Cuts once beside eight older copies. Gives the older ones left, by age, 8 the newest.
+    fn copies_left(tag: &str, set: &dyn Fn(&mut Agent)) -> Vec<usize> {
+        let (dir, mut a) = full_agent(&format!("copies-{tag}"), 40_000, "ORDER", 140);
+        // 10 is newer than 9 although "10" sorts before it.
+        for i in 1..9 {
+            fs::write(dir.join(format!("transcript.pre_cold_{}.jsonl", i + 5)), "old").unwrap();
+        }
+        let others = ["transcript.pre_cold_mine.jsonl", "transcript.last_good.jsonl", "transcript.corrupt-1.jsonl", "transcript.pre_cold_1.jsonl.bak"];
+        for f in others {
+            fs::write(dir.join(f), "other").unwrap();
+        }
+        set(&mut a);
+        assert!(a.auto_handoff_if_over_cap());
+        let left: Vec<usize> = (1..9).filter(|i| dir.join(format!("transcript.pre_cold_{}.jsonl", i + 5)).exists()).collect();
+        let copies = fs::read_dir(&dir).unwrap().flatten().filter(|e| memory_copy_ms(&e.file_name().to_string_lossy()).is_some()).count();
+        assert_eq!(copies, left.len() + 1, "{tag}: the copy of this cut stays");
+        assert!(others.iter().all(|f| dir.join(f).exists()), "{tag}: only nib's own copies");
+        let _ = fs::remove_dir_all(&dir);
+        left
+    }
+
+    #[test]
+    fn copies_of_the_memory_do_not_grow_without_end() {
+        assert_eq!(copies_left("default", &|_| ()), [5, 6, 7, 8], "with the new one five");
+        assert_eq!(copies_left("two", &|a| a.cfg["memory_copies"] = json!(2)), [8]);
+        assert_eq!(copies_left("many", &|a| a.cfg["memory_copies"] = json!(100)).len(), 8);
+        assert_eq!(copies_left("all", &|a| a.cfg["memory_copies"] = json!(0)).len(), 8);
+    }
+
+    #[test]
+    fn a_number_of_copies_nib_cannot_read_deletes_none() {
+        for (i, v) in [json!("0"), json!(false), Value::Null, json!("all"), json!(-1), json!(0.5), json!([])].into_iter().enumerate() {
+            assert_eq!(copies_left(&format!("odd{i}"), &|a| a.cfg["memory_copies"] = v.clone()).len(), 8, "{v}");
+        }
+        // The whole file cannot be read: what it says about the copies is not known.
+        for (i, raw) in [&b"{\"memory_copies\": 0,}"[..], b"\xff{\"memory_copies\": 0}", b"[]"].into_iter().enumerate() {
+            let tmp = TempDir::new(&format!("copies-cfg{i}"));
+            fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+            fs::write(tmp.0.join(".nib/config.json"), raw).unwrap();
+            let loaded = load_config_env_in(&tmp.0, &tmp.0.join(".nib"), None, &[], &|_| None);
+            let left = copies_left(&format!("cfg{i}"), &|a| { a.cfg = loaded.clone(); a.cfg["context_window"] = json!(40_000); });
+            assert_eq!(left.len(), 8, "{}", String::from_utf8_lossy(raw));
+        }
     }
 
     #[test]
