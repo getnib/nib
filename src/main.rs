@@ -16051,7 +16051,8 @@ fn spawn_launcher_restart(
         .current_dir(root)
         .env("NIB_ROOT", root)
         .env("NIB_STATE_DIR", state_dir)
-        .env("NIB_RESTARTED", "1")
+        .env("NIB_WAKE_BIN", launcher)
+        .env("NIB_RESTARTED", name)
         .env_remove("NIB_AGENT")
         .stdin(Stdio::null());
     let log_path = dir.join("out").join("nib.log");
@@ -16110,9 +16111,12 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
     // A message for a dead process restarts it. If it ran under its own launcher wrapper
     // (e.g. NIB_WAKE_BIN=nib-wake-opus for a model_cmd agent), spawn through that wrapper
-    // rather than starting it here as a plain nib. Inside the wrapper the env matches, so
-    // the restarted process runs in-process and cannot loop.
-    {
+    // rather than starting it here as a plain nib. NIB_RESTARTED names the agent this process was
+    // started for, so there is one such hop at most, whatever the launcher does with its env. It
+    // is taken out of the env again: the agent's own `nib -n other` must still use launchers.
+    let restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
+    env::remove_var("NIB_RESTARTED");
+    if !restarted {
         let reg_path = state_dir.join("agents.jsonl");
         let entry = registry_entry(&reg_path, &name);
         let cur_wake_bin = env::var_os("NIB_WAKE_BIN")
