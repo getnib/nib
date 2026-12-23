@@ -7758,7 +7758,7 @@ impl Agent {
             "time_model_ms": self.timing.model_ms, "time_queue_ms": self.timing.queue_ms, "time_tool_ms": self.timing.tool_ms, "turns_n": self.turn,
             "ctx_pct": self.ctx_pct(), "context_warn_pct": self.context_warn_pct(), "context_warning": self.context_warning_active(), "cache_hit_pct": self.cache_hit_pct(),
             "edit_count": self.edit_count, "edit_history": self.edit_history,
-            "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "parent": self.parent.as_deref(),
+            "model": self.cfg["model"], "model_served": self.model_served, "pid": process::id(), "pid_start": pid_start(process::id() as i64), "parent": self.parent.as_deref(),
             "started": self.started_ms, "updated_ms": now_ms() as u64,
             "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
             "next_wake_at": self.next_wake_at, "next_wake_at_ms": self.next_wake_at_ms, "next_wake_reason": self.next_wake_reason,
@@ -7812,7 +7812,7 @@ impl Agent {
             registry_set(
                 &self.registry,
                 &json!({
-                    "name": name, "pid": process::id(), "parent": self.parent.as_deref(),
+                    "name": name, "pid": process::id(), "pid_start": pid_start(process::id() as i64), "parent": self.parent.as_deref(),
                     "task": truncate(&self.task, 200), "status": status, "reason": reason,
                     "started": self.started_ms, "meter": meter,
                     "goal": self.goal.as_deref().map(goal_summary), "goal_status": self.goal_status, "goal_file": goal_file,
@@ -12119,6 +12119,26 @@ fn alive(pid: i64) -> bool {
     }
 }
 
+/// When process `pid` started (clock ticks since boot, field 22 of /proc/PID/stat), Linux only.
+/// Together with the pid it names one process: after a crash or a box restart the bare pid may
+/// belong to any other program.
+fn pid_start(pid: i64) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// True when the process that wrote this registry line or meter is still alive. Lines from before
+/// `pid_start` was recorded are judged by the pid alone.
+fn record_alive(rec: &Value) -> bool {
+    let pid = rec["pid"].as_i64().unwrap_or(0);
+    alive(pid)
+        && match (rec["pid_start"].as_u64(), pid_start(pid)) {
+            (Some(then), Some(now)) => then == now,
+            _ => true,
+        }
+}
+
 fn read_meta(dir: &Path) -> Value {
     fs::read_to_string(dir.join("meta.json"))
         .ok()
@@ -12132,8 +12152,7 @@ pub(crate) const CRASHED_STATUS: &str = "crashed";
 const CRASHED_REASON: &str = "died";
 
 fn registry_fix(entry: &mut Value) {
-    let pid = entry["pid"].as_i64().unwrap_or(0);
-    if entry["status"] == "running" && !alive(pid) {
+    if entry["status"] == "running" && !record_alive(entry) {
         entry["status"] = json!(CRASHED_STATUS);
         entry["reason"] = json!(CRASHED_REASON);
     }
@@ -12148,7 +12167,7 @@ fn registry_repair(registry: &Path) -> bool {
     };
     let has_dead = text.lines().any(|l| {
         serde_json::from_str::<Value>(l).ok().is_some_and(|v| {
-            v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0))
+            v["status"] == "running" && !record_alive(&v)
         })
     });
     if !has_dead {
@@ -12164,7 +12183,7 @@ fn registry_repair(registry: &Path) -> bool {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
             Ok(mut v) => {
-                if v["status"] == "running" && !alive(v["pid"].as_i64().unwrap_or(0)) {
+                if v["status"] == "running" && !record_alive(&v) {
                     let pid = v["pid"].as_i64().unwrap_or(0);
                     let name = v["name"].as_str().unwrap_or("").to_string();
                     registry_fix(&mut v);
@@ -12189,7 +12208,7 @@ fn registry_repair(registry: &Path) -> bool {
         let mut meta = read_meta(&dir);
         if meta.is_object()
             && meta["status"] == "running"
-            && !alive(meta["pid"].as_i64().unwrap_or(0))
+            && !record_alive(&meta)
         {
             meta["status"] = json!(CRASHED_STATUS);
             meta["reason"] = json!(CRASHED_REASON);
@@ -12530,8 +12549,7 @@ fn reap_stale_agents_with(
         if entry["status"] != "running" {
             continue;
         }
-        let pid = entry["pid"].as_i64().unwrap_or(0);
-        if alive(pid) {
+        if record_alive(&entry) {
             continue;
         }
         let mut fixed = entry.clone();
@@ -12550,7 +12568,7 @@ fn reap_stale_agents_with(
         let mut meta = read_meta(&dir);
         if meta.is_object()
             && meta["status"] == "running"
-            && !alive(meta["pid"].as_i64().unwrap_or(0))
+            && !record_alive(&meta)
         {
             meta["status"] = json!(CRASHED_STATUS);
             meta["reason"] = json!("reaped");
@@ -28355,6 +28373,21 @@ Keep builds green.
         assert_eq!(w.wake_at_ms, future);
         assert_eq!(w.reason.as_deref(), Some("follow up"));
         drop(tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_reused_pid_does_not_keep_a_dead_agent_running() {
+        // This test process stands for the unrelated program that got the dead agent's pid.
+        let me = process::id() as i64;
+        let (_tmp, _root, reg, _dir) = reaper_fixture("pid-reuse", "gone", me, "stopped", None, None);
+        let line = |start: Value| json!({"name": "gone", "pid": me, "pid_start": start, "status": "running"});
+        registry_set(&reg, &line(json!(pid_start(me).unwrap() + 1)));
+        assert_eq!(registry_entry(&reg, "gone").unwrap()["status"], "crashed");
+        registry_set(&reg, &line(json!(pid_start(me).unwrap())));
+        assert!(is_running(&reg, "gone"), "the same process is alive");
+        registry_set(&reg, &line(Value::Null));
+        assert!(is_running(&reg, "gone"), "a line from an older nib is judged by the pid");
     }
 
     #[test]
