@@ -264,3 +264,27 @@ fn a_delivery_confirmed_by_the_relay_counts() {
     assert_eq!((asked().len(), h.count("starts"), h.count("calls")), (1, 1, 0));
     assert!(h.events("wake_failed").is_empty());
 }
+
+/// The file of a due wake cannot be read and its timer is gone: still one start, after a failed one.
+#[test]
+fn a_damaged_wake_file_is_tried_again_too() {
+    let h = Home::new("damaged");
+    h.wake_in("1h");
+    let w: Value = serde_json::from_str(&fs::read_to_string(h.agent("wake.json")).unwrap()).unwrap();
+    let pid = w["timer_pid"].as_u64().unwrap().to_string();
+    assert!(Command::new("kill").args(["-9", "--", &pid]).status().unwrap().success());
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(h.agent("meta.json")).unwrap()).unwrap();
+    meta["next_wake_at_ms"] = Value::from(1_000);
+    fs::write(h.agent("meta.json"), meta.to_string()).unwrap();
+    fs::write(h.agent("wake.json"), "{\"wake_at\":\"20").unwrap();
+    h.set("mode", "error");
+    h.wait("the reaper", || {
+        assert!(h.nib(&["__reap"]).stdout(Stdio::null()).status().unwrap().success());
+        h.count("starts") == 1
+    });
+    h.set("mode", "ok");
+    h.wait("the turn", || h.count("calls") == 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!((h.count("calls"), h.told()), (1, 1));
+    assert!(!h.agent("wake.json").exists());
+}
