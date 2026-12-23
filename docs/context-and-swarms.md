@@ -52,4 +52,4 @@ Inspect tool logs via bash (`sed -n '1,120p' .nib/agents/main/out/...`) instead 
 - Spawn workers detached: `nib -n worker-1 -m opencode-go/deepseek-v4.1-flash "task" &`
 - Monitor cost, context, and cache efficiency: `jq -c '{name,status,turn,ctx_pct,cache_hit_pct,api_cost_usd}' .nib/agents/*/meta.json`
 - Wake or steer an agent: `nib -n worker-1 "focus on test_foo failure"`
-- Stop any runaway worker cleanly: read `pid` from `.nib/agents.jsonl` and run `kill <pid>`.
+- Stop any runaway worker cleanly: read `pid` from `.nib/agents.jsonl` and run `kill -INT <pid>`. A plain `kill` looks like a crash, and nib resumes the worker about a minute later.
