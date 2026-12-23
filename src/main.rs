@@ -11054,7 +11054,7 @@ const OLD_NIB_AGENTS_MD: &[&str] = &[
     "85ac36aae16cc1face48cf5799eed6463c867bcaf474482d1ab2b020d1c18162", // v0.3.9 to v0.3.19
     "aedeb10a32163df83c8a6eb525b4fc8a980812cff4f91ce1e4bc35e2cf1bae4c",
     "75aab127dedc17f3b178fffd4c430c3db42c98e28829d962b8447bd35d43c620", // v0.3.20
-    "e5cc2a8803e1608ee24b7dff31c0425f3a08c8eb99df1bad2351b9179e2562f2", // v0.3.21
+    "e5cc2a8803e1608ee24b7dff31c0425f3a08c8eb99df1bad2351b9179e2562f2", // v0.3.21 to v0.3.22
 ];
 
 /// Write `.nib/AGENTS.md` inside `state_dir` on first use, and renew it when it is still the untouched
