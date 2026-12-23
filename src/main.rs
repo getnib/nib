@@ -3164,7 +3164,9 @@ fn last_model(dir: &Path) -> Option<String> {
     if let Some(m) = nonempty_model(&read_meta(dir)["model"]) {
         return Some(m);
     }
-    let text = fs::read_to_string(dir.join(TRANSCRIPT)).ok()?;
+    // A damaged transcript still says that the agent ran.
+    let raw = fs::read(dir.join(TRANSCRIPT)).ok()?;
+    let text = String::from_utf8_lossy(&raw);
     if parse_transcript(&text).is_ok_and(|t| t.iter().all(|m| m["role"] != "assistant")) {
         return None;
     }
@@ -3232,57 +3234,66 @@ fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) 
         }
         (own, if by_name { Known::ByName } else { Known::Unknown })
     };
+    let sender = sender_start(root, state_dir);
+    if name == "main" {
+        return (sender, Known::Recorded);
+    }
     let file = fs::read_to_string(dir.join(START_FILE)).ok();
-    let file = file.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    if let Some(mut v) = file.filter(|v| v["env"].is_object() && name != "main") {
-        let old_state = PathBuf::from(v["state_dir"].as_str().unwrap_or(""));
-        let project = start_root(&v, root);
-        let moved = !same_path(&old_state, state_dir);
-        // A state folder inside its project was copied or moved together with it.
-        if (moved && project.join(".nib") == old_state) || !project.is_dir() {
-            v["env"]["NIB_ROOT"] = json!(parent_root());
-        }
-        // Another place can have another config file, and that another model.
-        if (moved || !project.is_dir()) && last.as_ref().is_some_and(|l| *l != model_of(&v)) {
-            return not_known(v);
-        }
-        v["state_dir"] = json!(state_dir);
-        return (v, if moved { Known::Found } else { Known::Recorded });
-    }
-    let mut sender = sender_start(root, state_dir);
+    let file = file.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v["env"].is_object());
+    let recorded = file.is_some();
     // An older nib kept project and launcher in the registry.
-    let row = registry_entry(&state_dir.join("agents.jsonl"), name).unwrap_or(Value::Null);
-    let here = row["state_dir"].as_str().is_some_and(|s| same_path(Path::new(s), state_dir));
-    let kept = |key: &str| row[key].as_str().map(str::trim).filter(|s| here && !s.is_empty());
-    let launcher = kept("launcher").filter(|p| Path::new(p).is_file());
-    if let Some(l) = launcher {
+    let row = || registry_entry(&state_dir.join("agents.jsonl"), name).unwrap_or(Value::Null);
+    let mut own = file.unwrap_or_else(|| {
+        let row = row();
+        let env = json!({"NIB_ROOT": row["root"], "NIB_WAKE_BIN": row["launcher"]});
+        json!({"state_dir": row["state_dir"], "env": env, "set": {}})
+    });
+    let old_state = PathBuf::from(own["state_dir"].as_str().unwrap_or(""));
+    let project = start_root(&own, Path::new(""));
+    let moved = !same_path(&old_state, state_dir);
+    let gone = !project.is_dir();
+    // A state folder inside its project was copied or moved together with it.
+    if gone || (moved && (!recorded || project.join(".nib") == old_state)) {
+        own["env"]["NIB_ROOT"] = json!(parent_root());
+    }
+    if start_launcher(&own).is_none() || (moved && !recorded) {
+        own["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
+    }
+    own["state_dir"] = json!(state_dir);
+    let other_agent = runtime_env_var("NIB_AGENT").filter(|a| !a.trim().is_empty() && a != name);
+    let mut sender = sender;
+    if let Some(l) = start_launcher(&own) {
         sender["env"]["NIB_WAKE_BIN"] = json!(l);
+    } else if let Some(a) = &other_agent {
+        // The launcher an agent hands on in its shell is its own; another one was used on purpose.
+        let theirs = fs::read_to_string(agents_dir_in(state_dir).join(a).join(START_FILE)).ok();
+        let theirs = theirs.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| start_launcher(&v));
+        if theirs.is_none() || theirs == start_launcher(&sender) {
+            sender["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
+        }
     }
-    if name == "main" || (last.is_none() && choice.is_none()) {
-        return (sender, if name == "main" { Known::Recorded } else { Known::Found });
+    if last.is_none() && !recorded {
+        return (sender, Known::Found); // a new agent
     }
-    if last.is_none() {
-        return (sender, Known::Found); // new, with -m
+    // A config file that does not parse is left out, and another one would name the model.
+    let by_itself = own["env"]["NIB_MODEL"].is_string() || own["set"]["model"].is_string();
+    let damaged = !by_itself && damaged_config(&start_root(&own, root), state_dir).is_some();
+    if recorded && !moved && !gone && !damaged {
+        return (own, Known::Recorded);
     }
-    let own_root = kept("root").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(parent_root);
-    let mut own = json!({"state_dir": state_dir, "env": {"NIB_ROOT": own_root}, "set": {}});
-    if let Some(l) = launcher {
-        own["env"]["NIB_WAKE_BIN"] = json!(l);
+    if last.is_none() && !damaged {
+        return (own, Known::Found); // recorded, but it never ran
     }
     let wanted = choice.map(String::from).or(last.clone()).unwrap_or_default();
-    if !wanted.is_empty() && model_of(&own) == wanted {
+    if !wanted.is_empty() && !damaged && model_of(&own) == wanted {
         return (own, Known::Found);
     }
-    let other_agent = runtime_env_var("NIB_AGENT").is_some_and(|a| !a.trim().is_empty() && a != name);
     // A model from the sender's variables says nothing about the project; one from the config of the
     // sender's project comes with it.
     let by_variable = sender["env"]["NIB_MODEL"].is_string();
-    if !wanted.is_empty() && model_of(&sender) == wanted && (by_variable || !other_agent) {
+    if !wanted.is_empty() && model_of(&sender) == wanted && (by_variable || other_agent.is_none()) {
         if by_variable {
             sender["env"]["NIB_ROOT"] = own["env"]["NIB_ROOT"].clone();
-        }
-        if other_agent && launcher.is_none() {
-            sender["env"].as_object_mut().map(|e| e.remove("NIB_WAKE_BIN"));
         }
         return (sender, Known::Found);
     }
@@ -3290,6 +3301,15 @@ fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) 
         return (own, Known::Found); // its own project; the model comes from the command line
     }
     not_known(own)
+}
+
+/// The first config file of this project that exists and does not parse.
+fn damaged_config(root: &Path, state_dir: &Path) -> Option<PathBuf> {
+    let home = home_dir().map(|h| h.join(".config/nib/config.json"));
+    let files = [home, Some(root.join(".nib/config.json")), Some(state_dir.join("config.json"))];
+    files.into_iter().flatten().find(|f| {
+        fs::read(f).is_ok_and(|raw| serde_json::from_slice::<Value>(&raw).is_err())
+    })
 }
 
 fn start_root(start: &Value, fallback: &Path) -> PathBuf {
@@ -3300,23 +3320,30 @@ fn start_launcher(start: &Value) -> Option<PathBuf> {
     start["env"]["NIB_WAKE_BIN"].as_str().map(PathBuf::from).filter(|p| p.is_file())
 }
 
-/// `NIB_API_KEY` belongs to the server the sender works with. True when the agent works with another.
-fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value) -> bool {
+/// `NIB_API_KEY` belongs to the server the sender works with: the one in its variables, its config or
+/// on this command line (`over`). True when the agent works with another.
+fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value, over: &[(String, String)]) -> bool {
     if runtime_env_var(DEFAULT_API_KEY_ENV).is_none_or(|k| k.is_empty()) {
         return false;
     }
-    let agent = start_config(start, state_dir);
+    let with_over = |mut s: Value| {
+        for (k, v) in over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())) {
+            s["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
+        }
+        start_config(&s, state_dir)
+    };
+    let agent = with_over(start.clone());
     agent["api_key_env"] == DEFAULT_API_KEY_ENV
-        && agent["api_base"] != start_config(&sender_start(root, state_dir), state_dir)["api_base"]
+        && agent["api_base"] != with_over(sender_start(root, state_dir))["api_base"]
 }
 
 /// Replace the sender's setup by the agent's in this process and in what it starts.
-fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str) {
+fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str, over: &[(String, String)]) {
     if name == "main" {
         return;
     }
-    if key_is_for_another_server(root, state_dir, start) {
-        eprintln!("nib: {name} works with another server than this shell; the {DEFAULT_API_KEY_ENV} here is not used for it");
+    if key_is_for_another_server(root, state_dir, start, over) {
+        eprintln!("nib: {name} works with another server than this shell; the {DEFAULT_API_KEY_ENV} here is not used for it (if it is the right key, name the server: NIB_API_BASE)");
         env::remove_var(DEFAULT_API_KEY_ENV);
     }
     for k in START_ENV {
@@ -3327,20 +3354,30 @@ fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str) {
     }
 }
 
-/// Save the start record when it is new, or when `over` (this command line) changes the model.
-fn save_start(mut start: Value, known: Known, state_dir: &Path, name: &str, over: &[(String, String)]) {
+/// Save the start record when it is new: `stays`, the setup without the model of this command line.
+/// The record with that model (`over`) is returned, to be written when it has answered: a typing
+/// error must not stay, however the run ends.
+fn save_start(start: Value, stays: (Value, Known), state_dir: &Path, name: &str, over: &[(String, String)]) -> Option<(PathBuf, String)> {
+    if name == "main" {
+        return None;
+    }
+    let file = agents_dir_in(state_dir).join(name).join(START_FILE);
+    if stays.1 == Known::Found {
+        write_atomic(&file, &stays.0.to_string());
+    }
+    let mut chosen = start;
     let changes: Vec<_> = over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())).collect();
-    if name == "main" || (changes.is_empty() && known != Known::Found) {
-        return;
+    for (k, v) in &changes {
+        chosen["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
     }
-    for (k, v) in changes {
-        start["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
-    }
-    write_atomic(&agents_dir_in(state_dir).join(name).join(START_FILE), &start.to_string());
+    (!changes.is_empty()).then(|| (file, chosen.to_string()))
 }
 
 /// Why this shell cannot start `name`. Calling a guessed server would send it the whole conversation.
-fn setup_unknown(name: &str, state_dir: &Path) -> String {
+fn setup_unknown(name: &str, state_dir: &Path, root: &Path) -> String {
+    if let Some(f) = damaged_config(root, state_dir) {
+        return format!("agent {name} is not started: {} does not parse, so its model is not certain; repair that file, or choose a model with -m", f.display());
+    }
     let last = last_model(&agents_dir_in(state_dir).join(name)).filter(|m| !m.is_empty());
     let last = last.unwrap_or_else(|| "a model that is not on record".into());
     format!("agent {name} last ran on {last}, and this shell does not know how to run that; start it once with its own launcher, or choose a model with -m")
@@ -3380,7 +3417,7 @@ fn own_command(root: &Path, state_dir: &Path, name: &str) -> Option<(Command, Pa
             None => cmd.env_remove(k),
         };
     }
-    if name != "main" && key_is_for_another_server(root, state_dir, &start) {
+    if name != "main" && key_is_for_another_server(root, state_dir, &start, &[]) {
         cmd.env_remove(DEFAULT_API_KEY_ENV);
     }
     cmd.current_dir(&own_root)
@@ -7636,6 +7673,8 @@ struct Agent {
     edit_history: Vec<Value>,
     start: Instant,
     deadline_wrap_sent: bool,
+    /// The start record with the model of this command line, written when it has answered.
+    start_when_answered: Option<(PathBuf, String)>,
     /// Finish checks sent in this run, and (turn, start) of the last one.
     finish_checks: u64,
     finish_check_at: Option<(u64, Instant)>,
@@ -12085,6 +12124,9 @@ impl Agent {
             let (resp, streamed) = match model_res {
                 Ok(v) => {
                     reverted_edit = false;
+                    if let Some((file, start)) = self.start_when_answered.take() {
+                        write_atomic(&file, &start);
+                    }
                     self.sync_last_good_transcript();
                     v
                 }
@@ -14173,6 +14215,7 @@ fn open_agent_with_state(
         start: Instant::now(),
         deadline_wrap_sent: false,
         finish_checks: 0,
+        start_when_answered: None,
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -14294,6 +14337,7 @@ fn open_ephemeral_agent_with_state(
         start: Instant::now(),
         deadline_wrap_sent: false,
         finish_checks: 0,
+        start_when_answered: None,
         finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
@@ -16533,22 +16577,25 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
         die(&format!("agent {name} is already running; nib -n {name} <text> sends it a message"));
     }
     let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
-    let (start, known) = agent_start(root, &state_dir, &name, choice);
-    adopt_env(root, &start, &state_dir, &name);
+    let stays = agent_start(root, &state_dir, &name, None);
+    let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
+    adopt_env(root, &start, &state_dir, &name, &parsed.over);
     let root = start_root(&start, root);
     let root = root.as_path();
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
     if known == Known::Unknown {
-        die(&setup_unknown(&name, &state_dir));
+        die(&setup_unknown(&name, &state_dir, root));
     }
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
-    if !cfg["model"].as_str().unwrap_or("").is_empty() {
-        save_start(start, known, &state_dir, &name, &parsed.over);
-    }
+    let chosen = if cfg["model"].as_str().unwrap_or("").is_empty() {
+        None
+    } else {
+        save_start(start, stays, &state_dir, &name, &parsed.over)
+    };
     let stdin = io::stdin();
     let mut locked = stdin.lock();
     if cfg["model"].as_str().unwrap_or("").is_empty()
@@ -16573,6 +16620,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     install_sigint_handler();
     let mut a = open_agent_with_state(root, &state_dir, dir, true, cfg, parent, true, true)
         .unwrap_or_else(|e| die(&e));
+    a.start_when_answered = chosen;
     a.cwd = launch_cwd;
     a.event(
         "start",
@@ -17204,11 +17252,10 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
     let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
-    // What holds again when the model of `-m` never answers.
-    let without_choice = choice.map(|_| agent_start(root, &state_dir, &name, None));
-    let (start, known) = agent_start(root, &state_dir, &name, choice);
+    let stays = agent_start(root, &state_dir, &name, None);
+    let (start, known) = choice.map_or_else(|| stays.clone(), |_| agent_start(root, &state_dir, &name, choice));
     let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
-    adopt_env(root, &start, &state_dir, &name);
+    adopt_env(root, &start, &state_dir, &name, &parsed.over);
     let root = start_root(&start, root);
     let root = root.as_path();
     // A stopped agent is started through its own launcher (e.g. nib-wake-opus), which may add
@@ -17275,7 +17322,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         }
     };
     if known == Known::Unknown {
-        let why = setup_unknown(&name, &state_dir);
+        let why = setup_unknown(&name, &state_dir, root);
         if is_self_wake {
             // The wake is not used up by a shell that cannot start the agent.
             if read_wake_state(&dir).is_none() {
@@ -17296,8 +17343,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         eprintln!("nib: {name} stays on its own model {model}, not the sender's {sent}; `-m` changes it");
     }
     check_model_configured(&cfg);
-    let start_file = dir.join(START_FILE);
-    save_start(start, known, &state_dir, &name, &parsed.over);
+    let chosen = save_start(start, stays, &state_dir, &name, &parsed.over);
     let no_tools = cfg["no_tools"].as_bool() == Some(true);
     if no_tools && !parsed.over.iter().any(|(k, _)| k == "max_turns") && cfg["max_turns"] == 200 {
         cfg["max_turns"] = json!(1);
@@ -17341,19 +17387,8 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
     a.push_msg(json!({"role": "user", "content": task_text}));
-    let answers = |a: &Agent| a.by_model.values().map(|m| m.turns).sum::<u64>();
-    let before = answers(&a);
-    let code = a.run();
-    // A model that never answered (a typing error) must not stay the agent's model.
-    if let Some((old, sure)) = without_choice.filter(|_| name != "main" && answers(&a) == before) {
-        if matches!(sure, Known::Recorded | Known::Found) {
-            write_atomic(&start_file, &old.to_string());
-        } else {
-            let _ = fs::remove_file(&start_file);
-        }
-        eprintln!("nib: {model} gave no answer; -m is not kept for {name}");
-    }
-    code
+    a.start_when_answered = chosen;
+    a.run()
 }
 
 /// `nib eta ...` / `nib scaffold ...` / `nib meter ...`: hand off to the nib-eta / nib-scaffold / nib-meter helper on PATH
@@ -18215,6 +18250,7 @@ mod tests {
             start: Instant::now(),
             deadline_wrap_sent: false,
             finish_checks: 0,
+        start_when_answered: None,
             finish_check_at: None,
             last_turn: Value::Null,
             bg: 0,

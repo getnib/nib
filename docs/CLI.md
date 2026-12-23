@@ -121,9 +121,11 @@ A message never decides how a named agent runs. `agents/NAME/start.json` holds i
 - `env`: `NIB_ROOT`, `NIB_WAKE_BIN` (the launcher), `NIB_MODEL`, `NIB_MODEL_CMD`, `NIB_API_BASE`, `NIB_API_FORMAT`, `NIB_REASONING_EFFORT`, `NIB_TAIL_EFFORT` and `NIB_TAIL_EFFORT_TURN` as they were when the agent was created. Keys such as `NIB_API_KEY` are not kept: they come from the shell or the launcher that starts the agent.
 - `set`: later changes with `-m`, `model=...`, `model_cmd=...`, `api_base=...`, `api_format=...`, `api_key_env=...` or `/model`.
 - A model that came from a config file is not copied here; editing that file still changes the agent.
-- `-m` stays only when that model answered at least once. A running agent does not take it; nib says so.
+- `-m` is recorded with that model's first answer. A running agent does not take it; nib says so.
+- When a config file does not parse and the model comes from config files, nib keeps the message, names the file and exits with 1.
 - An agent of an older nib has no such file. It is started with the setup, its project's or the sender's, that gives the model it last ran on. When there is none and the model's name does not say where it runs, nib keeps the message in the transcript (or sets the due wake again, 45 minutes later), calls no model and exits with 1.
-- `NIB_API_KEY` of the sender is not used for an agent that works with another server.
+- `NIB_API_KEY` of the sender is not used for an agent that works with another server than the sender's variables, config or command line name.
+- An agent started by another agent takes over its project, not its launcher.
 - To change anything else, such as the launcher, edit the file while the agent is stopped.
 
 `nib -n NAME` looks for the agent in `~/.nib` first, whatever folder it is run from, unless `NIB_STATE_DIR` or `NIB_ROOT` is set, or the project's own `.nib` has an agent of that name with a `start.json`. The unnamed agent `main` belongs to the folder and the shell it is used from.

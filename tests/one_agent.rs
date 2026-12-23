@@ -751,3 +751,99 @@ fn the_senders_key_does_not_reach_the_agents_server_on_any_way() {
     assert!(seen[0].contains("key-of-the-agent"), "the agent's own shell still uses its key");
     assert!(!seen.iter().any(|r| r.contains("key-of-the-sender")), "leaked in request {:?}", seen.iter().position(|r| r.contains("key-of-the-sender")));
 }
+
+// Second round of the review.
+
+#[test]
+fn y1_after_a_move_dash_m_works_as_the_refusal_says() {
+    let b = Box_::new("y1");
+    let (root, launcher) = advisor(&b);
+    fs::remove_file(launcher).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    let (ok, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert!(!ok && out.contains("choose a model with -m"), "{out}");
+    let (ok, out) = b.try_run(Some("cheap"), &["-m", "cheap", "-n", "advisor", "THIRD"]);
+    assert!(ok, "refused with -m too: {out}");
+}
+
+#[test]
+fn y2_a_bad_byte_in_the_transcript_does_not_make_an_older_agent_new() {
+    let b = Box_::new("y2");
+    b.run(&b.home(), Some("good"), &["-n", "w", "first"]);
+    b.older("w");
+    fs::remove_file(b.agent("w").join("meta.json")).unwrap();
+    let p = b.agent("w").join("transcript.jsonl");
+    let mut raw = fs::read(&p).unwrap();
+    let at = raw.windows(5).position(|x| x == b"first").unwrap();
+    raw[at] = 0xff;
+    fs::write(&p, raw).unwrap();
+    let (_, out) = b.try_run(Some("cheap"), &["-n", "w", "SECOND"]);
+    assert!(!b.lines("calls").contains(&"cheap".to_string()), "ran on the sender's model: {out}");
+}
+
+#[test]
+fn y3_dash_m_that_never_answered_is_not_kept_when_the_sender_is_killed() {
+    let b = Box_::new("y3");
+    b.config(&b.home(), "good");
+    b.run(&b.home(), None, &["-n", "w", "first"]);
+    b.model("good", "sleep 30");
+    // `timeout 2 nib -m TYPO -n w ...`: no answer yet when nib is killed.
+    let mut c = b.nib(&b.home(), None, &["-m", "typo", "-n", "w", "change"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    b.wait("the call", || b.lines("pids").len() == 2);
+    c.kill().unwrap();
+    c.wait().unwrap();
+    b.model("good", "");
+    b.run(&b.home(), None, &["-n", "w", "third"]);
+    let meta = fs::read_to_string(b.agent("w").join("meta.json")).unwrap();
+    assert!(!meta.contains(r#""model":"typo""#), "stays on a model that never answered");
+}
+
+#[test]
+fn y4_the_same_command_twice_keeps_its_key() {
+    let b = Box_::new("y4");
+    let (mine, seen) = server();
+    let base = format!("api_base={mine}");
+    for text in ["first", "SECOND"] {
+        let o = b.nib(&b.home(), None, &["-n", "w", "-m", "m", &base, "api_format=openai", text]).env("NIB_API_KEY", "my-key").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let with_key: Vec<bool> = seen.lock().unwrap().iter().map(|r| r.contains("my-key")).collect();
+    assert_eq!(with_key, [true, true], "key sent with each request");
+}
+
+#[test]
+fn y5_a_typing_error_in_the_projects_config_does_not_change_the_model() {
+    let b = Box_::new("y5");
+    let (root, _) = advisor(&b);
+    fs::write(root.join(".nib/config.json"), r#"{"model":"good",}"#).unwrap();
+    let cfg = b.home().join(".config/nib");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(cfg.join("config.json"), format!(r#"{{"model":"cheap","model_cmd":["{}"]}}"#, b.dir.join("cheap").display())).unwrap();
+    let (_, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert!(!b.lines("calls").contains(&"cheap".to_string()), "ran on the box's model: {out}");
+}
+
+#[test]
+fn y6_a_message_is_kept_when_the_projects_config_is_damaged() {
+    let b = Box_::new("y6");
+    let (root, _) = advisor(&b);
+    fs::write(root.join(".nib/config.json"), r#"{"model":"good",}"#).unwrap();
+    let (ok, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
+    assert!(ok || b.transcript("advisor").contains("SECOND"), "message gone: {out}");
+}
+
+#[test]
+fn y7_an_agent_made_by_an_advisor_can_be_reached_from_outside() {
+    let b = Box_::new("y7");
+    b.config(&b.dir.join("advisor-root"), "good");
+    // A launcher that starts only its own agent.
+    let l = b.dir.join("launcher");
+    fs::write(&l, "#!/bin/sh\necho 'usage: only advisor' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(&l, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = b.nib(&b.home(), Some("cheap"), &["-n", "child", "first"]);
+    c.env("NIB_AGENT", "advisor").env("NIB_ROOT", b.dir.join("advisor-root")).env("NIB_STATE_DIR", b.home().join(".nib")).env("NIB_WAKE_BIN", &l);
+    assert!(c.output().unwrap().status.success());
+    let (ok, out) = b.try_run(Some("cheap"), &["-n", "child", "SECOND"]);
+    let start = fs::read_to_string(b.agent("child").join("start.json")).unwrap_or_default();
+    assert!(ok && b.transcript("child").contains("SECOND"), "lost: {out}; recorded: {start}");
+}
