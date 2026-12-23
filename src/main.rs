@@ -28057,7 +28057,7 @@ Keep builds green.
         a.note_open();
         assert_eq!(a.open.len(), 3, "{:?}", a.open);
         // One text is the beginning of the other; letters of more than one byte.
-        assert_eq!(name_of(&format!("{long}\u{e4}\u{f6}"), &[format!("{long}\u{e4}\u{f6} \u{fc}")]), head_of(&long));
+        assert_eq!(name_of(&format!("{long}\u{e4}\u{f6}"), &[format!("{long}\u{e4}\u{f6} \u{fc}")]), head_of(long));
         assert!(name_of(&format!("{long}x\u{e4} y"), &[format!("{long}x\u{f6} y")]).ends_with("contains \"x\u{e4} y"));
     }
 
