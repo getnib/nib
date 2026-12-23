@@ -7640,6 +7640,34 @@ impl Agent {
         readable
     }
 
+    /// Messages sent to this agent since the file was last read. They are filed after the messages
+    /// not saved yet (the reply just received), because the model has not seen them. Returns how
+    /// many came from outside; an edit of older lines is left to `sync_transcript`.
+    fn take_arrived_messages(&mut self) -> usize {
+        if self.ephemeral {
+            return 0;
+        }
+        let _lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        let tpath = self.dir.join(TRANSCRIPT);
+        let raw = fs::read_to_string(&tpath).unwrap_or_default();
+        let Some(Ok(arrived)) = raw.strip_prefix(self.disk.as_str()).map(parse_transcript) else {
+            return 0;
+        };
+        let n = arrived.iter().filter(|m| m["role"] == "user").count();
+        if n == 0 {
+            return 0;
+        }
+        if !self.disk.is_empty() && !self.disk.ends_with('\n') {
+            self.disk.push('\n');
+        }
+        self.disk.push_str(&transcript_to_jsonl(&self.pending));
+        self.disk.push_str(&transcript_to_jsonl(&arrived));
+        self.pending.clear();
+        self.msgs.extend(arrived);
+        write_atomic(&tpath, &self.disk);
+        n
+    }
+
     /// Persist `self.disk` to `transcript.last_good.jsonl`, appending only newly
     /// added bytes whenever the existing snapshot is already an exact prefix.
     fn sync_last_good_transcript(&mut self) {
@@ -11609,6 +11637,28 @@ impl Agent {
                 let require_wake = !no_tools
                     && wake_enabled
                     && self.cfg["require_wake_decision"].as_bool() != Some(false);
+
+                // A message sent while the model wrote this last reply is still unanswered. Stopping
+                // now would leave it so for good: deliver the reply and go on with the message.
+                let used = self.turn.saturating_sub(start_turn);
+                let turn_left = (max_turns == 0 || used < max_turns)
+                    && step_turns.is_none_or(|st| used < st);
+                let arrived = if turn_left { self.take_arrived_messages() } else { 0 };
+                if arrived > 0 {
+                    emit_assistant_ev(self, &content);
+                    self.event("message_during_last_reply", json!({"n": arrived}));
+                    if !streamed && !content.trim().is_empty() {
+                        if self.acp_sink.is_some() {
+                            self.emit_acp(json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": format!("{content}\n\n")}
+                            }));
+                        } else {
+                            outln!("{content}");
+                        }
+                    }
+                    continue;
+                }
                 let wake_changed_on_disk = if !wake_enabled {
                     false
                 } else {
