@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Second attempt for one-shot runs (`second_attempt`, `NIB_SECOND_ATTEMPT`; off by default):** nib does the task a second time from the same start state, in a new session that knows nothing of the first, and a third session settles where the two results differ, by running both where that is possible. It costs two to three runs, and it is not shown yet that it beats spending the same money on plain runs. When a later session fails, the first result is put back. Event: `second_attempt` (state, why, seconds, cost of each session). Tests: `tests/second_attempt.rs`.
+
 ## v0.3.24 (not released)
 
 - **A message that arrives during a step stands after it:** it used to be filed in front of the step, and the model often took it as dealt with (six messages at once, first step a tool call: 100 of 144 unanswered in 0.3.22, now 0 of 144). One line per batch names the first message still unanswered; a finished order whose answer was cut out of the memory does not count as open. A call is no longer written down twice when a message comes while its command runs, and doubled calls in older transcripts are sent once (#12).

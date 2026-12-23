@@ -29,6 +29,7 @@ use std::{
 };
 
 mod mcp;
+mod second;
 mod tls;
 
 /// Like std's, but a line that cannot be written (full disk, closed output) does not end the turn.
@@ -2224,6 +2225,7 @@ const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
     "NIB_TAIL_EFFORT_TURN",
     "NIB_REQUIRE_WAKE_DECISION",
     "NIB_FINISH_CHECK",
+    "NIB_SECOND_ATTEMPT",
     "NIB_WAKE_FIRE",
     "NIB_WAKE_TOKEN",
     "NIB_EXTERNAL_WAKE_SCHEDULER",
@@ -3639,6 +3641,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         // One-shot runs only: when the model wants to end, send it back this many times with the
         // task text and the request to test the result against it (0 = off, `NIB_FINISH_CHECK`).
         "finish_check": 0,
+        // One-shot runs only: do the task twice from the same start state and let a third session
+        // settle where the results differ (`NIB_SECOND_ATTEMPT`). Costs two to three runs.
+        "second_attempt": false,
         "timeout_s": 120,
         "max_timeout_s": 3600,
         "output_max_chars": 32000,
@@ -3951,6 +3956,13 @@ fn load_config_env_in(
             if n.is_finite() && n >= 0.0 {
                 c["deadline_s"] = json!(n);
             }
+        }
+    }
+    if let Some(raw) = get_env("NIB_SECOND_ATTEMPT") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => c["second_attempt"] = json!(false),
+            "1" | "true" | "yes" | "on" => c["second_attempt"] = json!(true),
+            _ => {}
         }
     }
     if let Some(raw) = get_env("NIB_FINISH_CHECK") {
@@ -15647,6 +15659,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // crashed, and the reaper resumed it a minute later. Not before here: starting does not look at it.
     a.use_global_cancel = true;
     install_sigint_handler();
+    if a.single_shot && !no_tools && a.cfg["second_attempt"].as_bool() == Some(true) {
+        return second::run(a, &state_dir, &task_text);
+    }
     a.run()
 }
 
