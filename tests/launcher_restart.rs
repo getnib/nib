@@ -3,6 +3,7 @@
 //! That hop must happen at most once.
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::process::Command;
@@ -119,11 +120,17 @@ fn agent_finishes_its_turn_when_the_sender_is_killed() {
     assert!(nib(&root, &launcher, None, &["-n", "t", "first"]).status.success());
     let model = std::fs::read_to_string(root.join("model")).unwrap();
     std::fs::write(root.join("model"), model.replace("cat >/dev/null;", "cat >/dev/null; sleep 2;")).unwrap();
-    let mut c = Command::new("timeout");
-    c.args(["1", bin.to_str().unwrap(), "-n", "t", "long work"]).current_dir(&root);
+    // Like `timeout 1 nib -n t ...`, which macOS does not have: end the sender's whole process group.
+    let mut c = Command::new(bin);
+    c.args(["-n", "t", "long work"]).current_dir(&root).process_group(0);
     c.env("HOME", &root).env("NIB_ROOT", &root).env("NIB_MODEL", "mock");
     c.env("NIB_MODEL_CMD", root.join("model")).env_remove("NIB_WAKE_BIN").env_remove("NIB_STATE_DIR");
-    assert_eq!(c.output().unwrap().status.code(), Some(124), "the sender was killed");
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut sender = c.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let group = rustix::process::Pid::from_raw(sender.id() as i32).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::Term).unwrap();
+    assert!(!sender.wait().unwrap().success(), "the sender was killed");
     std::thread::sleep(Duration::from_secs(3));
     let ev = std::fs::read_to_string(root.join(".nib/agents/t/events.jsonl")).unwrap();
     assert_eq!(ev.lines().filter(|l| l.contains("\"kind\":\"stop\"")).count(), 2, "{ev}");
