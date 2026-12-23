@@ -1599,10 +1599,12 @@ impl Flock {
 /// `is_running` alone leaves a gap: a process shows in the registry only after its first save, so
 /// two messages at the same moment used to start two processes. Waits while another process holds
 /// the lock but is not (or no longer) registered. `Running` = that process is registered now;
-/// `Unusable` = the lock cannot be used, and the caller goes on by the registry.
+/// `Unusable` = the lock cannot be used, and the caller goes on by the registry. `Busy` = held for
+/// five minutes by a process that never registered (MCP servers may take a minute each to start).
 enum RunLock {
     Held(#[allow(dead_code)] Flock),
     Running,
+    Busy,
     Unusable,
 }
 
@@ -1616,7 +1618,7 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
     else {
         return RunLock::Unusable;
     };
-    for _ in 0..200 {
+    for _ in 0..6000 {
         match f.try_lock_exclusive() {
             Ok(()) => return RunLock::Held(Flock(f)),
             Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {}
@@ -1627,7 +1629,7 @@ fn acquire_run_lock(dir: &Path, running: &dyn Fn() -> bool) -> RunLock {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    RunLock::Unusable
+    RunLock::Busy
 }
 
 impl Drop for Flock {
@@ -7869,8 +7871,19 @@ impl Agent {
         n
     }
 
-    /// Give out a reply after which the run goes on, because a message arrived meanwhile.
-    fn deliver_and_go_on(&mut self, reply: &str, streamed: bool, arrived: usize) {
+    /// Give out a reply after which the run goes on, because a message arrived meanwhile. `waiting`
+    /// is the answer given before a reminder (stop line, before_close): it belongs to this reply, not
+    /// to the answer to the new message. The next answer gets its own reminders.
+    fn deliver_and_go_on(&mut self, reply: &str, waiting: &str, streamed: bool, arrived: usize) {
+        self.wake_decision_nudges = 0;
+        self.last_pre_wake_nudge_content.clear();
+        let waiting = waiting.trim();
+        let whole = if waiting.is_empty() || reply.contains(waiting) {
+            reply.to_string()
+        } else {
+            format!("{waiting}\n\n{}", reply.trim_start())
+        };
+        let reply = whole.as_str();
         self.event("message_during_last_reply", json!({"n": arrived}));
         // The run goes on, but what this reply says about the goal counts.
         self.apply_goal_marker(reply);
@@ -11587,7 +11600,7 @@ impl Agent {
         let max_turns = self.cfg["max_turns"].as_u64().unwrap_or(200);
         let max_cost = self.cfg["max_cost_usd"].as_f64().unwrap_or(0.0);
         let max_min = self.cfg["max_minutes"].as_f64().unwrap_or(0.0);
-        let start_turn = self.turn;
+        let mut start_turn = self.turn;
         let mut run_budget_spend = 0.0_f64;
         let step_turns = self.cfg["step_turns"].as_u64().filter(|&n| n > 0);
         let wake_enabled = self.self_wake_enabled();
@@ -11921,13 +11934,20 @@ impl Agent {
 
                 // A message sent while the model wrote this last reply is still unanswered. Stopping
                 // now would leave it so for good: deliver the reply and go on with the message.
+                // Like a run it had started itself, it gets all of `max_turns`; `step_turns` belongs to
+                // the host, which goes on by itself.
                 let used = self.turn.saturating_sub(start_turn);
-                let turn_left = (max_turns == 0 || used < max_turns)
-                    && step_turns.is_none_or(|st| used < st);
-                let arrived = if turn_left { self.take_arrived_messages() } else { 0 };
+                let may_go_on = step_turns.is_none_or(|st| used < st);
+                let arrived = if may_go_on { self.take_arrived_messages() } else { 0 };
                 if arrived > 0 {
                     emit_assistant_ev(self, &content);
-                    self.deliver_and_go_on(&content, streamed, arrived);
+                    let waiting = if closing_answer.trim().is_empty() {
+                        std::mem::take(&mut self.last_pre_wake_nudge_content)
+                    } else {
+                        std::mem::take(&mut closing_answer)
+                    };
+                    self.deliver_and_go_on(&content, &waiting, streamed, arrived);
+                    start_turn = self.turn;
                     continue;
                 }
                 let wake_changed_on_disk = if !wake_enabled {
@@ -12214,11 +12234,13 @@ impl Agent {
                 self.apply_goal_marker(&final_content);
                 // From here on a new message starts a new run. One that is already in the file is
                 // answered now, and it cancels the wake this reply has just armed.
-                if turn_left {
+                if may_go_on {
                     let arrived = self.stop_unless_message();
                     if arrived > 0 {
                         emit_assistant_ev(self, &final_content);
-                        self.deliver_and_go_on(&final_content, streamed, arrived);
+                        self.deliver_and_go_on(&final_content, "", streamed, arrived);
+                        closing_answer.clear();
+                        start_turn = self.turn;
                         if !explicit_wake && read_wake_state(&self.dir).is_some() {
                             let _ = clear_wake_state_in(&self.root, &self.state_dir, &self.name, "incoming_message");
                         }
@@ -16812,6 +16834,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 eprintln!("nib: sent to {name} (running)");
                 return 0;
             }
+        }
+        if matches!(lock, RunLock::Busy) {
+            die(&format!("another process has been starting agent {name} for five minutes; the message was not sent"));
         }
         // It stopped between the two looks: never start beside it without the lock.
         if !matches!(lock, RunLock::Running) {
