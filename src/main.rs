@@ -6632,6 +6632,17 @@ fn head_of(text: &str) -> String {
     truncate_head(&line, 100).to_string()
 }
 
+/// Beginning and end of a message, for one whose beginning fits other open messages too. Stands in
+/// the quotes of `unanswered_line` like `head_of`.
+fn head_and_end_of(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut from = line.len().saturating_sub(80);
+    while !line.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("{}\" and ends with \"{}", head_of(text), &line[from..])
+}
+
 /// The messages of others in `msgs`, oldest first. The whole text: many senders always begin alike.
 fn texts_of_others(msgs: &[Value]) -> Vec<String> {
     msgs.iter().filter(|m| is_from_others(m)).map(|m| first_text(m).to_string()).collect()
@@ -7199,7 +7210,10 @@ impl Agent {
         };
         let named = self.msgs[i..newest].iter().find_map(named_first_open);
         named
-            .and_then(|h| self.msgs[..i].iter().rposition(|m| is_from_others(m) && head_of(first_text(m)) == h))
+            .and_then(|h| self.msgs[..i].iter().rposition(|m| {
+                let text = first_text(m);
+                is_from_others(m) && (head_of(text) == h || head_and_end_of(text) == h)
+            }))
             .unwrap_or(i)
     }
 
@@ -7225,7 +7239,10 @@ impl Agent {
             }
         }
         if let Some(h) = first_open {
-            self.push_msg(json!({"role": "user", "content": unanswered_line(&head_of(&h))}));
+            let head = head_of(&h);
+            let alike = self.open.iter().filter(|t| head_of(t) == head).count() > 1;
+            let name = if alike { head_and_end_of(&h) } else { head };
+            self.push_msg(json!({"role": "user", "content": unanswered_line(&name)}));
         }
     }
 
@@ -27747,6 +27764,17 @@ Keep builds green.
         let (_d, mut a) = un_agent("un-same", m);
         a.note_open(); a.tell_unanswered();
         assert_eq!(un_lines(&a), 1, "build 1 is still open");
+        // The beginning fits both: the line has to say which one is meant.
+        let line = first_text(a.msgs.last().unwrap()).to_string();
+        assert!(line.contains("is build 1 right?") && !line.contains("is build 2 right?"), "{line}");
+        // A run that broke off here finds the same message again, also without any answer in the file.
+        a.msgs.insert(0, un_user(&format!("{long}is build 0 right?")));
+        a.msgs.extend(un_step("c2"));
+        a.event("assistant", json!({"calls": 0}));
+        a.event("assistant", json!({"calls": 1}));
+        a.note_open();
+        assert_eq!(a.open.len(), 2, "{:?}", a.open);
+        assert!(a.open[0].ends_with("is build 1 right?"), "{:?}", a.open);
     }
 
     #[test]
