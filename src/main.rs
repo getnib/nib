@@ -6538,8 +6538,31 @@ const COLD_WAKE_KEEP_TOKENS: usize = 60_000;
 /// Room for the dropped messages of others, and for each of them.
 const COLD_WAKE_MESSAGES_CHARS: usize = 32_000;
 const COLD_WAKE_MESSAGE_CHARS: usize = 1_500;
-const EARLIER_HEAD: &str = "[earlier messages to you, oldest first, shortened by nib; orders and rules in them still hold unless a later message changed them]";
+/// The newest of them is often the order still being worked on.
+const COLD_WAKE_NEWEST_CHARS: usize = 8_000;
+const EARLIER_HEAD: &str = "[earlier messages to you, oldest first, kept by nib; orders and rules in them still hold unless a later message changed them. Long ones are shortened and the oldest can be missing: look for them in transcript.pre_cold_*.jsonl in your agent folder]";
 const EARLIER_SEP: &str = "\n\n[--- next earlier message ---]\n";
+
+/// Like `truncate`, but a text that was cut before keeps the right number of missing bytes.
+fn shorten_again(t: &str, max: usize) -> String {
+    let cut_before = t.split_once("\n[... ").and_then(|(head, rest)| {
+        let (n, tail) = rest.split_once(" bytes cut by nib ...]\n")?;
+        Some((head, n.parse::<usize>().ok()?, tail))
+    });
+    let Some((head, missing, tail)) = cut_before else {
+        return truncate(t, max);
+    };
+    if head.len() + tail.len() <= max {
+        return t.to_string();
+    }
+    let h = truncate_head(head, max / 2);
+    let mut b = tail.len().saturating_sub(max / 2);
+    while !tail.is_char_boundary(b) {
+        b += 1;
+    }
+    let missing = missing + head.len() - h.len() + b;
+    format!("{h}\n[... {missing} bytes cut by nib ...]\n{}", &tail[b..])
+}
 
 /// Size of a message as the model reads it: an image is some 1,500 tokens, not its base64 text.
 fn read_chars(m: &Value) -> usize {
@@ -6566,18 +6589,20 @@ fn earlier_messages(dropped: &[Value]) -> Option<String> {
             Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
             None => m["content"].as_str().unwrap_or("").to_string(),
         };
-        let earlier = text.strip_prefix(EARLIER_HEAD);
-        let parts: Vec<&str> = match earlier {
+        let parts: Vec<&str> = match text.strip_prefix(EARLIER_HEAD) {
             Some(rest) => rest.split(EARLIER_SEP).collect(),
             None if OWN.iter().any(|p| text.trim_start().starts_with(p)) => continue,
             None => vec![&text],
         };
         for t in parts.into_iter().rev().map(str::trim).filter(|t| !t.is_empty()) {
-            let short = if earlier.is_some() { t.to_string() } else { truncate(t, COLD_WAKE_MESSAGE_CHARS) };
-            if !seen.insert(short.clone()) {
+            let max = if out.is_empty() { COLD_WAKE_NEWEST_CHARS } else { COLD_WAKE_MESSAGE_CHARS };
+            let short = shorten_again(t, max);
+            // A repeat is the same text, also when one of the two was shortened before.
+            if !seen.insert(shorten_again(t, COLD_WAKE_MESSAGE_CHARS)) {
                 continue;
             }
-            size += short.len();
+            // The extra length of the newest one takes no room from the others.
+            size += short.len().min(COLD_WAKE_MESSAGE_CHARS + 60);
             if size > COLD_WAKE_MESSAGES_CHARS {
                 break 'all;
             }
@@ -26871,9 +26896,20 @@ Keep builds green.
             assert!(!text.contains("look again") && !text.contains("view_image"), "{text}");
         }
         assert!(once.find("Box one") < once.find("Box two"), "oldest first");
-        // A long message is shortened once, not again at each cut.
+        // A long message is shortened once, not again at each cut. The newest keeps more; when it is
+        // the newest no longer, the number of missing bytes stays right.
         let long = earlier_messages(&[user(json!(format!("START {} END", "x".repeat(9_000))))]).unwrap();
-        assert_eq!(earlier_messages(&[user(json!(long))]).unwrap(), long);
+        assert_eq!(earlier_messages(&[user(json!(long.clone()))]).unwrap(), long);
+        assert!(long.contains("[... 1010 bytes cut by nib ...]"), "{long}");
+        let older = earlier_messages(&[user(json!(long)), user(json!("newer"))]).unwrap();
+        assert!(older.contains("[... 7510 bytes cut by nib ...]") && older.len() < 2_100, "{older}");
+        // The order being worked on is not cut in the middle, and takes no room from the others.
+        let order = format!("{} KEY-RULE {}", "a ".repeat(1_500), "b ".repeat(1_500));
+        let mut many: Vec<Value> = (0..40).map(|i| user(json!(format!("RULE-{i:02} {}", "r".repeat(1_400))))).collect();
+        many.push(user(json!(order)));
+        let text = earlier_messages(&many).unwrap();
+        assert!(text.contains("KEY-RULE") && text.contains("the oldest can be missing"));
+        assert_eq!(text.matches("RULE-").count(), 21);
     }
 
     #[test]
