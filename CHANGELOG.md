@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.3.22 (2026-12-23)
+
 - **Restart loop:** a message to a stopped or crashed agent whose launcher does not name itself in `NIB_WAKE_BIN` started that launcher again and again (hundreds of processes in seconds) and was never delivered. It is now handed over once (#153). The sender gets the reply and the exit code again, and `--fresh`, `-m`, `-p` and `key=value` reach the agent; before, they were dropped (#159). A launcher that still starts nib 0.3.18 to 0.3.21 can loop: replace every nib binary.
 - **Every message is answered once:** a message that arrives while the model writes its last reply is answered in the same run instead of never (#160). Messages that reach a stopped agent at the same moment start one process, not several; it holds `run.lock` in the agent's folder (#163). The agent stops only after a last look at its transcript under `transcript.lock`, and senders check under the same lock.
 - **Crashed agents come back:** the reaper also resumes an agent whose crash another agent saw first, up to one hour after the crash (#161). On Linux a dead agent no longer counts as running because another program got its process id (#162).
@@ -10,6 +12,8 @@
 - **Message text stays out of the process list:** `nib -n NAME --message-file PATH`, `--message-stdin` and `nib wake --reason-file PATH`. nib's own wakes pass a file in the agent's `inbox` (#133, #154). Wrappers and routers that read nib's arguments must know the new options before agents use them.
 - **`before_close` reminder:** the answer given before the reminder is delivered, also in the last allowed turn, and a full disk no longer repeats the reminder at every reply (#158).
 - **`install.sh`** tries the new binary beside the old one and keeps the old one when the new one cannot run (#152). `docs/TROUBLESHOOTING.md` has steps for upgrade and rollback (#141).
+- **Damaged files no longer cost an agent its memory:** one byte that is not UTF-8, or half a last line, in `transcript.jsonl` used to look like an empty transcript. nib now goes on with the readable messages, or with the last good copy when that has more, and keeps the damaged file as `transcript.corrupt-<ms>.jsonl` (#167). The same byte no longer wipes `agents.jsonl`, `meta.json`, the goal, the wake or `config.json` (#170).
+- **HTTP 400 keeps new messages:** going back to the last accepted transcript keeps the last reply and every message sent since, also one sent during the refused request (#168).
 - **Finish check for one-shot runs (`finish_check`, `NIB_FINISH_CHECK`; `0` = off, the default):** when a one-shot run that used tools wants to end, nib sends the model back this many times. The message repeats the task text and asks for a command per requirement that would show it if the requirement were not met, with the expected outcome taken from the task instead of from the model's own work. It is skipped when less than 5% of `deadline_s` (at least 60 s) is left. Events: `finish_check` (seconds left), and `finish_check` in the `stop` event (turns and seconds used after it). Tests: `finish_check_sends_a_one_shot_run_back_once_with_the_task`, `finish_check_stays_out_of_the_way`.
 - **A full disk no longer ends a run:** when a transcript write stopped halfway, nib kept half a line in `transcript.jsonl`, read it back as a broken edit and stopped with "transcript.jsonl does not parse", or went back to an older copy. The half line is now cut off again, the new messages wait, and the next save writes them. Test: `tests/full_disk_transcript.rs`.
 

@@ -7830,14 +7830,25 @@ impl Agent {
         if n == 0 {
             return 0;
         }
-        if !self.disk.is_empty() && !self.disk.ends_with('\n') {
-            self.disk.push('\n');
+        let mut all = self.disk.clone();
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
         }
-        self.disk.push_str(&transcript_to_jsonl(&self.pending));
-        self.disk.push_str(&transcript_to_jsonl(&arrived));
-        self.pending.clear();
-        self.msgs.extend(arrived);
-        write_atomic(&tpath, &self.disk);
+        all.push_str(&transcript_to_jsonl(&self.pending));
+        all.push_str(&transcript_to_jsonl(&arrived));
+        if write_atomic(&tpath, &all) {
+            self.disk = all;
+            self.pending.clear();
+            self.msgs.extend(arrived);
+        } else {
+            // A full disk: the messages stay where the sender put them, before the reply that did
+            // not know them. That reply stays to be saved, and the model is told what is open.
+            let base = self.msgs.len() - self.pending.len();
+            self.msgs.splice(base..base, arrived);
+            self.disk = raw;
+            self.push_msg(json!({"role": "user", "content": format!(
+                "[nib] {n} message(s) arrived while you wrote your last reply. They stand just before it and are not answered yet: answer them now.")}));
+        }
         n
     }
 
@@ -10064,6 +10075,58 @@ impl Agent {
         )
     }
 
+    /// The API refused the request: go back to the transcript it took last, and keep what was said
+    /// since. False, with nothing changed, when there is no such copy.
+    fn revert_to_last_good(&mut self, e: &str) -> bool {
+        let Ok(good_raw) = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)) else {
+            return false;
+        };
+        let Ok(good_msgs) = parse_transcript(&good_raw) else {
+            return false;
+        };
+        let lock = Flock::acquire(&self.dir.join("transcript.lock")).ok();
+        self.take_arrived_messages_locked(); // sent while the API looked at the request
+        // The last good file is the last request the API took: neither the reply to it nor what was
+        // sent since is in there, and that is no edit. Tool results and images are left out, they
+        // may be the cause.
+        let last = self.msgs.iter().rposition(|m| m["role"] == "assistant");
+        let grown = self.msgs.starts_with(&good_msgs); // nothing older was edited
+        let newer = grown || last.is_some_and(|i| !good_msgs.contains(&self.msgs[i]));
+        let from = match last {
+            _ if grown => good_msgs.len(),
+            Some(i) if newer && self.msgs[i]["tool_calls"].is_null() => i,
+            Some(i) => i + 1,
+            None => 0,
+        };
+        let since: Vec<Value> = self.msgs[from..]
+            .iter()
+            .filter(|m| m["role"] == "user" || (m["role"] == "assistant" && m["tool_calls"].is_null()))
+            .filter(|m| m["content"].is_string())
+            .filter(|m| newer || !good_msgs.contains(m))
+            .cloned()
+            .collect();
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &good_raw) {
+            return false;
+        }
+        drop(lock);
+        self.msgs = good_msgs;
+        self.disk = good_raw;
+        self.last_good_len = Some(self.disk.len());
+        self.pending.clear();
+        self.sub_session = None;
+        self.codex_turn_state = None;
+        self.codex_cookies.clear();
+        self.event("transcript_edit_reverted", json!({"error": truncate(e, 400)}));
+        self.push_msg(json!({
+            "role": "user",
+            "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(e, 400))
+        }));
+        for m in since {
+            self.push_msg(m);
+        }
+        true
+    }
+
     fn should_trigger_transcript_revert(&self) -> bool {
         if self.ephemeral {
             return false;
@@ -11064,9 +11127,13 @@ impl Agent {
                 }
             }
         }
+        let text = transcript_to_jsonl(&new_msgs);
+        if !write_atomic(&self.dir.join(TRANSCRIPT), &text) {
+            self.event("handoff_skipped", json!({"reason": "transcript cannot be written"}));
+            return;
+        }
         self.msgs = new_msgs;
-        self.disk = transcript_to_jsonl(&self.msgs);
-        write_atomic(&self.dir.join(TRANSCRIPT), &self.disk);
+        self.disk = text;
         // Messages not saved yet are in the new file already; saving them again would double them.
         self.pending.clear();
         self.last_good_len = None;
@@ -11646,56 +11713,11 @@ impl Agent {
                         && is_api_400
                         && reason != "context_overflow"
                         && self.should_trigger_transcript_revert()
+                        && self.revert_to_last_good(&e)
                     {
-                        if let Ok(good_raw) =
-                            fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT))
-                        {
-                            if let Ok(good_msgs) = parse_transcript(&good_raw) {
-                                reverted_edit = true;
-                                // The last good file is the last request the API took: neither the
-                                // reply to it nor what was sent since is in there, and that is no
-                                // edit. Tool results and images are left out, they may be the cause.
-                                let last = self.msgs.iter().rposition(|m| m["role"] == "assistant");
-                                let newer = last.is_some_and(|i| !good_msgs.contains(&self.msgs[i]));
-                                let from = match last {
-                                    Some(i) if newer && self.msgs[i]["tool_calls"].is_null() => i,
-                                    Some(i) => i + 1,
-                                    None => 0,
-                                };
-                                let since: Vec<Value> = self.msgs[from..]
-                                    .iter()
-                                    .filter(|m| m["role"] == "user" || m["role"] == "assistant")
-                                    .filter(|m| m["content"].is_string())
-                                    .filter(|m| newer || !good_msgs.contains(m))
-                                    .cloned()
-                                    .collect();
-                                {
-                                    let _lock =
-                                        Flock::acquire(&self.dir.join("transcript.lock")).ok();
-                                    write_atomic(&self.dir.join(TRANSCRIPT), &good_raw);
-                                }
-                                self.msgs = good_msgs;
-                                self.disk = good_raw;
-                                self.last_good_len = Some(self.disk.len());
-                                self.pending.clear();
-                                self.sub_session = None;
-                                self.codex_turn_state = None;
-                                self.codex_cookies.clear();
-                                self.turn = self.turn.saturating_sub(1);
-                                self.event(
-                                    "transcript_edit_reverted",
-                                    json!({"error": truncate(&e, 400)}),
-                                );
-                                self.push_msg(json!({
-                                    "role": "user",
-                                    "content": format!("[nib] reverted an external transcript.jsonl edit because the model API rejected it: {}", truncate(&e, 400))
-                                }));
-                                for m in since {
-                                    self.push_msg(m);
-                                }
-                                continue;
-                            }
-                        }
+                        reverted_edit = true;
+                        self.turn = self.turn.saturating_sub(1);
+                        continue;
                     }
                     self.last_error = truncate(&e, 500).to_string();
                     self.event("stop", json!({"reason": reason, "error": self.last_error}));
@@ -29528,6 +29550,85 @@ Keep builds green.
         assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "repaired at the next step, not lost");
         assert!(a.save("running", None));
         assert!(transcript_to_jsonl(&a.msgs).contains("message"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn contents(msgs: &[Value]) -> Vec<String> {
+        msgs.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// An agent whose last accepted request was the one question, with a run folder of its own.
+    fn agent_after(tag: &str) -> (TempDir, PathBuf, Agent) {
+        let tmp = TempDir::new(tag);
+        let dir = tmp.0.join(".nib/agents/t");
+        fs::create_dir_all(&dir).unwrap();
+        let mut a = open_agent(&tmp.0, dir.clone(), true, defaults(), None, false, false).unwrap();
+        a.push_msg(json!({"role": "user", "content": "question"}));
+        assert!(a.save("running", None));
+        a.sync_last_good_transcript();
+        (tmp, dir, a)
+    }
+
+    #[test]
+    fn a_message_sent_during_a_rejected_request_is_kept() {
+        let (_tmp, dir, mut a) = agent_after("rej-during");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        a.push_msg(json!({"role": "user", "content": "second"}));
+        assert!(a.save("running", None));
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the API looks at the request
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        assert!(a.save("running", None));
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!(said.len(), 5, "{said:?}");
+            assert_eq!((said[2].as_str(), said[3].as_str(), said[4].as_str()), ("answer", "second", "PING: wrong account"));
+        }
+    }
+
+    #[test]
+    fn a_message_filed_before_a_tool_call_survives_a_rejected_request() {
+        let (_tmp, dir, mut a) = agent_after("rej-tool");
+        send_ping(&dir, None, "PING: wrong account").unwrap(); // while the model decides on a tool
+        a.push_msg(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}));
+        assert!(a.save("running", None));
+        a.push_msg(json!({"role": "tool", "tool_call_id": "c1", "content": "what the API refuses"}));
+        assert!(a.save("running", None));
+        assert!(a.revert_to_last_good("HTTP 400: bad"));
+        let said = contents(&a.msgs);
+        assert_eq!(said.iter().filter(|c| *c == "PING: wrong account").count(), 1, "{said:?}");
+        assert!(!said.iter().any(|c| c.contains("what the API refuses")));
+    }
+
+    #[test]
+    fn a_full_disk_loses_neither_the_last_reply_nor_the_message_beside_it() {
+        let (_tmp, dir, mut a) = agent_after("full-last");
+        a.push_msg(json!({"role": "assistant", "content": "answer"}));
+        send_ping(&dir, None, "PING").unwrap();
+        // write_atomic writes this temporary file first: a folder in its place makes it fail.
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        assert_eq!(a.stop_unless_message(), 1);
+        fs::remove_dir(&block).unwrap(); // room again
+        assert!(a.save("running", None));
+        let count = |v: &[String], t: &str| v.iter().filter(|c| *c == t).count();
+        for said in [contents(&a.msgs), contents(&parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap())] {
+            assert_eq!((count(&said, "answer"), count(&said, "PING")), (1, 1), "{said:?}");
+        }
+        assert_eq!(a.msgs.last().unwrap()["role"], "user", "something is left to answer");
+    }
+
+    #[test]
+    fn a_cut_that_cannot_be_written_is_skipped() {
+        let (dir, mut a) = cold_agent("cut-full", json!({"context_window": 40_000}), 0);
+        a.push_msg(json!({"role": "user", "content": "[advise] not saved yet"}));
+        a.ctx = 50_000;
+        let block = dir.join(format!("transcript.tmp{}", process::id()));
+        fs::create_dir_all(&block).unwrap();
+        a.auto_handoff_if_over_cap();
+        fs::remove_dir(&block).unwrap();
+        assert!(a.sync_transcript());
+        let disk = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap();
+        assert_eq!(disk.matches("[advise] not saved yet").count(), 1);
+        assert_eq!(disk, transcript_to_jsonl(&a.msgs), "file and memory agree");
         let _ = fs::remove_dir_all(&dir);
     }
 
