@@ -66,16 +66,14 @@ parse `events.jsonl` for time.
 ## Removed in 0.2.15
 
 - Codex WebSocket transport (`src/ws.rs`, `codex_ws` setting, `NIB_CODEX_WS`).
-  `codex/*` uses the HTTP SSE path it already fell back to. The extra-CA
+  `codex/*` used the HTTP SSE path it already fell back to, until v0.3.6. The extra-CA
   support moved to `src/tls.rs`.
 
 ## Prune queue (arbitrary for the primitives; removal needs its callers migrated first)
 
 | Feature | Approx. lines | Why it can go | Blocker |
 |---|---|---|---|
-| Subscription CLI backends `claude/*`, `agy/*`, `codex/*` (CLI relay, persistent agy process, output parsing) | ~1,750 | Drivers use model APIs; subscriptions are advisors | orchestration advisor seats still run `nib -m agy/… / claude/… / codex/…` |
-| Codex direct ChatGPT backend | ~800 | same | same |
-| OpenCode Go auth and router | ~450 | same | box model routes still use `opencode-go/*` |
+| OpenCode Go auth and router | ~450 | Drivers use model APIs; subscriptions are advisors | box model routes still use `opencode-go/*` |
 | Provider auto-detection, Ollama probe, interactive model picker | ~460 | config file does this | interactive setup users |
 | Wake footer parsing (`next wake:` in the final reply) | part of ~1,180 wake code | `nib wake` does the same | orchestration chat view reads the footer |
 | MCP, Skills, advisor tool | ~1,400 / ~250 / ~360 | covered by bash, AGENTS.md, #1 | benchmark check |

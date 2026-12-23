@@ -15905,7 +15905,7 @@ mod tests {
 
     #[test]
     fn stock_manual_history_is_complete() {
-        const CURRENT: &str = "e2cc5c13ec841884f7f5eb2d00dadfa6f086fbfda058859c2494b2e843cad72a";
+        const CURRENT: &str = "3e966e68901655f1ca5eae7e33bb6ada5b8cf0174f925f972479b394c857df23";
         let now = sha256_hex(NIB_AGENTS_MD.replace("\r\n", "\n").trim().as_bytes());
         assert_eq!(
             now, CURRENT,
