@@ -1629,6 +1629,8 @@ fn update_goal_state_in(
     }))
 }
 
+/// The bash command nib waits for, while it waits (see `tell_cut_off_command`).
+const COMMAND_NOTE: &str = "command.json";
 const WAKE_FILE: &str = "wake.json";
 const WAKE_LOCK: &str = "wake.lock";
 
@@ -7046,6 +7048,34 @@ impl Agent {
         Ok((mime.to_string(), b64.to_string(), note))
     }
 
+    /// nib was killed while a bash command ran: the command went on, and its call has no result. Say
+    /// what became of it, or the agent starts the same command again beside the first one.
+    fn tell_cut_off_command(&mut self) {
+        let file = self.dir.join(COMMAND_NOTE);
+        let Some(n) = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+            return;
+        };
+        let runs = |pid: &str, start: &str| {
+            let p = n[pid].as_i64().unwrap_or(0);
+            alive(p) && pid_start(p) == n[start].as_u64()
+        };
+        if runs("nib", "nib_start") {
+            return; // another process of this agent waits for it
+        }
+        let _ = fs::remove_file(&file);
+        let state = if runs("pid", "start") {
+            format!("It is STILL RUNNING (pid {}). Do not start it again: wait for it, or end it first", n["pid"])
+        } else {
+            "It has ended since, its exit code is not known. Look at what it has done before you start it again".into()
+        };
+        let cmd = n["command"].as_str().unwrap_or_default();
+        self.event("command_cut_off", json!({"pid": n["pid"], "running": runs("pid", "start"), "command": truncate(cmd, 300)}));
+        self.push_msg(json!({"role": "user", "content": format!(
+            "[nib] nib was ended while this command of yours ran:\n{}\n{state}. Its output: {}",
+            truncate(cmd, 1000), n["output"].as_str().unwrap_or_default()
+        )}));
+    }
+
     fn bash(&mut self, args: &Value) -> String {
         let Some(cmd) = args["command"].as_str() else {
             return "error: bash needs a string 'command'".into();
@@ -7097,6 +7127,13 @@ impl Agent {
             }
             let _ = io::stdout().flush();
         }
+        let note = self.dir.join(COMMAND_NOTE);
+        if !background {
+            let me = process::id() as i64;
+            let doc = json!({"command": cmd, "pid": pid, "start": pid_start(pid as i64), "output": out_path,
+                "nib": me, "nib_start": pid_start(me)});
+            write_atomic(&note, &doc.to_string());
+        }
         if background {
             thread::spawn(move || {
                 let _ = child_wait(&mut child);
@@ -7142,6 +7179,7 @@ impl Agent {
                 }
             }
         });
+        let _ = fs::remove_file(&note);
         if interactive {
             flush_preview_lines(
                 &[],
@@ -9190,6 +9228,7 @@ impl Agent {
         let run_task = self.last_user_text();
         let mut cold_checked = false;
         let last_turn_ms = self.last_turn_ms();
+        self.tell_cut_off_command();
         loop {
             if self.handle_interrupt() {
                 return 130;
@@ -12864,7 +12903,7 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, "system_prompt.json"] {
+    for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, COMMAND_NOTE, "system_prompt.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("cannot clear {fname}: {e}"));
