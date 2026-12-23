@@ -6798,48 +6798,39 @@ fn earlier_messages(dropped: &[Value], room: usize) -> Option<String> {
 }
 const COLD_WAKE_NOTES_CHARS: usize = 12_000;
 
-/// Room for the copies nib saves before it cuts a memory; the newest ones stay whatever their size.
-const MEMORY_COPIES_MB: f64 = 200.0;
-const MEMORY_COPIES_KEPT: usize = 3;
+/// So many of the copies nib saves before it cuts a memory stay, the newest.
+const MEMORY_COPIES: usize = 5;
 
 /// When a copy saved before a cut was made, from its name; None for any other file.
 fn memory_copy_ms(name: &str) -> Option<u64> {
     name.strip_prefix("transcript.pre_cold_")?.strip_suffix(".jsonl")?.parse().ok()
 }
 
-/// Room for the copies in bytes, None = never delete. Not set = the built-in size. What nib cannot
-/// read may have meant "never", so then it deletes nothing and says why.
-fn memory_copies_limit(cfg: &Value) -> Result<Option<u64>, String> {
+/// How many of these copies to keep, None = all. Not set = the built-in number. What nib cannot read
+/// may have meant "all", so then it deletes nothing and says why.
+fn memory_copies_to_keep(cfg: &Value) -> Result<Option<usize>, String> {
     if cfg["_config_damaged"].as_bool() == Some(true) {
         return Err("a config.json cannot be read".into());
     }
-    let mb = match cfg.get("memory_copies_mb") {
-        None => MEMORY_COPIES_MB,
-        Some(v) => v.as_f64().ok_or_else(|| format!("memory_copies_mb is {v}, not a number"))?,
-    };
-    Ok((mb > 0.0).then_some((mb * 1e6) as u64))
+    match cfg.get("memory_copies") {
+        None => Ok(Some(MEMORY_COPIES)),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok((n > 0).then_some(n as usize)),
+            None => Err(format!("memory_copies is {v}, not a whole number")),
+        },
+    }
 }
 
-/// Remove the oldest of these copies beyond `max_bytes`. Gives their number and size.
-fn remove_old_memory_copies(dir: &Path, max_bytes: u64) -> (usize, u64) {
-    let mut copies: Vec<(u64, PathBuf, u64)> = fs::read_dir(dir)
+/// Remove all but the newest `keep` copies. Gives the number removed.
+fn remove_old_memory_copies(dir: &Path, keep: usize) -> usize {
+    let mut copies: Vec<(u64, PathBuf)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| {
-            let at = memory_copy_ms(&e.file_name().to_string_lossy())?;
-            Some((at, e.path(), e.metadata().ok()?.len()))
-        })
+        .filter_map(|e| Some((memory_copy_ms(&e.file_name().to_string_lossy())?, e.path())))
         .collect();
     copies.sort_unstable_by(|a, b| b.cmp(a));
-    let (mut total, mut removed) = (0u64, (0usize, 0u64));
-    for (i, (_, path, len)) in copies.iter().enumerate() {
-        total += len;
-        if i >= MEMORY_COPIES_KEPT && total > max_bytes && fs::remove_file(path).is_ok() {
-            removed = (removed.0 + 1, removed.1 + len);
-        }
-    }
-    removed
+    copies.iter().skip(keep).filter(|(_, path)| fs::remove_file(path).is_ok()).count()
 }
 
 /// The last event in events.jsonl that `is` wanted (reads the tail only).
@@ -10011,11 +10002,11 @@ impl Agent {
                 "backup": cold.as_ref().map(|c| c.1.clone()).or_else(|| (window_saved && window_backup.exists()).then(|| window_backup.display().to_string()))
             }),
         );
-        match memory_copies_limit(&self.cfg) {
-            Ok(Some(max)) => {
-                let (files, bytes) = remove_old_memory_copies(&self.dir, max);
+        match memory_copies_to_keep(&self.cfg) {
+            Ok(Some(keep)) => {
+                let files = remove_old_memory_copies(&self.dir, keep);
                 if files > 0 {
-                    self.event("memory_copies_removed", json!({"files": files, "bytes": bytes, "limit_bytes": max}));
+                    self.event("memory_copies_removed", json!({"files": files, "kept": keep}));
                 }
             }
             Ok(None) => {}
@@ -27535,61 +27526,48 @@ Keep builds green.
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn copies_of_the_memory_do_not_grow_without_end() {
-        for (tag, limit, want) in [("limit", json!(0.05), vec!["6", "7", "8"]), ("room", json!(0.6), vec!["4", "5", "6", "7", "8"]), ("never", json!(0), vec!["1", "2", "3", "4", "5", "6", "7", "8"]), ("default", Value::Null, vec!["1", "2", "3", "4", "5", "6", "7", "8"])] {
-            let (dir, mut a) = full_agent(&format!("copies-{tag}"), 40_000, "ORDER", 140);
-            if !limit.is_null() {
-                a.cfg["memory_copies_mb"] = limit;
-            }
-            for i in 1..9 {
-                fs::write(dir.join(format!("transcript.pre_cold_{i}.jsonl")), "x".repeat(80_000)).unwrap();
-            }
-            let others = ["transcript.pre_cold_mine.jsonl", "transcript.last_good.jsonl", "transcript.corrupt-1.jsonl", "transcript.pre_cold_1.jsonl.bak"];
-            for f in others {
-                fs::write(dir.join(f), "x".repeat(80_000)).unwrap();
-            }
-            assert!(a.auto_handoff_if_over_cap());
-            let mut old: Vec<String> = (1..9).filter(|i| dir.join(format!("transcript.pre_cold_{i}.jsonl")).exists()).map(|i| i.to_string()).collect();
-            let copies = fs::read_dir(&dir).unwrap().flatten().filter(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                n.strip_prefix("transcript.pre_cold_").and_then(|r| r.strip_suffix(".jsonl")).is_some_and(|t| t.parse::<u64>().is_ok())
-            }).count();
-            assert_eq!(copies, old.len() + 1, "{tag}: the copy of this cut stays");
-            old.sort();
-            let want = if tag == "limit" { &want[1..] } else { &want[..] };
-            assert_eq!(old, want, "{tag}");
-            assert!(others.iter().all(|f| dir.join(f).exists()), "{tag}: only its own copies");
-            let _ = fs::remove_dir_all(&dir);
+    /// Cuts once beside eight older copies. Gives the older ones left, by age, 8 the newest.
+    fn copies_left(tag: &str, set: &dyn Fn(&mut Agent)) -> Vec<usize> {
+        let (dir, mut a) = full_agent(&format!("copies-{tag}"), 40_000, "ORDER", 140);
+        // 10 is newer than 9 although "10" sorts before it.
+        for i in 1..9 {
+            fs::write(dir.join(format!("transcript.pre_cold_{}.jsonl", i + 5)), "old").unwrap();
         }
+        let others = ["transcript.pre_cold_mine.jsonl", "transcript.last_good.jsonl", "transcript.corrupt-1.jsonl", "transcript.pre_cold_1.jsonl.bak"];
+        for f in others {
+            fs::write(dir.join(f), "other").unwrap();
+        }
+        set(&mut a);
+        assert!(a.auto_handoff_if_over_cap());
+        let left: Vec<usize> = (1..9).filter(|i| dir.join(format!("transcript.pre_cold_{}.jsonl", i + 5)).exists()).collect();
+        let copies = fs::read_dir(&dir).unwrap().flatten().filter(|e| memory_copy_ms(&e.file_name().to_string_lossy()).is_some()).count();
+        assert_eq!(copies, left.len() + 1, "{tag}: the copy of this cut stays");
+        assert!(others.iter().all(|f| dir.join(f).exists()), "{tag}: only nib's own copies");
+        let _ = fs::remove_dir_all(&dir);
+        left
     }
 
     #[test]
-    fn a_limit_nib_cannot_read_deletes_no_copy() {
-        let left = |tag: &str, set: &dyn Fn(&mut Agent)| {
-            let (dir, mut a) = full_agent(&format!("copies-{tag}"), 40_000, "ORDER", 140);
-            for i in 1..9 {
-                // 240 MB together, as sparse files.
-                fs::File::create(dir.join(format!("transcript.pre_cold_{i}.jsonl"))).unwrap().set_len(30_000_000).unwrap();
-            }
-            set(&mut a);
-            assert!(a.auto_handoff_if_over_cap());
-            let left = (1..9).filter(|i| dir.join(format!("transcript.pre_cold_{i}.jsonl")).exists()).count();
-            let _ = fs::remove_dir_all(&dir);
-            left
-        };
-        assert_eq!(left("missing", &|_| ()), 6, "not set: 200 MB");
-        for (i, v) in [json!("0"), json!(false), Value::Null, json!("50 MB"), json!(-1), json!([])].into_iter().enumerate() {
-            assert_eq!(left(&format!("odd{i}"), &|a| a.cfg["memory_copies_mb"] = v.clone()), 8, "{v}");
+    fn copies_of_the_memory_do_not_grow_without_end() {
+        assert_eq!(copies_left("default", &|_| ()), [5, 6, 7, 8], "with the new one five");
+        assert_eq!(copies_left("two", &|a| a.cfg["memory_copies"] = json!(2)), [8]);
+        assert_eq!(copies_left("many", &|a| a.cfg["memory_copies"] = json!(100)).len(), 8);
+        assert_eq!(copies_left("all", &|a| a.cfg["memory_copies"] = json!(0)).len(), 8);
+    }
+
+    #[test]
+    fn a_number_of_copies_nib_cannot_read_deletes_none() {
+        for (i, v) in [json!("0"), json!(false), Value::Null, json!("all"), json!(-1), json!(0.5), json!([])].into_iter().enumerate() {
+            assert_eq!(copies_left(&format!("odd{i}"), &|a| a.cfg["memory_copies"] = v.clone()).len(), 8, "{v}");
         }
         // The whole file cannot be read: what it says about the copies is not known.
-        for (i, raw) in [&b"{\"memory_copies_mb\": 0,}"[..], b"\xff{\"memory_copies_mb\": 0}", b"[]"].into_iter().enumerate() {
+        for (i, raw) in [&b"{\"memory_copies\": 0,}"[..], b"\xff{\"memory_copies\": 0}", b"[]"].into_iter().enumerate() {
             let tmp = TempDir::new(&format!("copies-cfg{i}"));
             fs::create_dir_all(tmp.0.join(".nib")).unwrap();
             fs::write(tmp.0.join(".nib/config.json"), raw).unwrap();
             let loaded = load_config_env_in(&tmp.0, &tmp.0.join(".nib"), None, &[], &|_| None);
-            let win = json!(40_000);
-            assert_eq!(left(&format!("cfg{i}"), &|a| { a.cfg = loaded.clone(); a.cfg["context_window"] = win.clone(); }), 8, "{}", String::from_utf8_lossy(raw));
+            let left = copies_left(&format!("cfg{i}"), &|a| { a.cfg = loaded.clone(); a.cfg["context_window"] = json!(40_000); });
+            assert_eq!(left.len(), 8, "{}", String::from_utf8_lossy(raw));
         }
     }
 

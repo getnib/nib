@@ -12,7 +12,7 @@
 When the estimated context reaches `context_window` (`ctx >= window`), `nib` does not send a huge prompt and does not wait for `context_overflow`: before the next model call it runs an **automatic handoff**:
 - Keeps the system messages, the task (first message) and the newest turns that fit in half the window (~`context_window / 2` tokens), dropping older turns.
 - Keeps messages from people and other agents: those not answered yet whole, as far as there is room (a quarter of the window), older ones shortened in one block, as the cut after a long rest does.
-- Saves the full transcript as `transcript.pre_cold_<ms>.jsonl` first; the note tells the agent where. On a full disk it cuts without that copy and says so. Beyond 200 MB per agent (`memory_copies_mb`, `0` = never) the oldest copies are deleted; the newest three always stay.
+- Saves the full transcript as `transcript.pre_cold_<ms>.jsonl` first; the note tells the agent where. On a full disk it cuts without that copy and says so. The newest 5 copies per agent stay, older ones are deleted (`memory_copies`, `0` = keep all).
 - Writes `.nib/agents/<name>/handoff.md` with the goal (`goal.md`), the scheduled next-wake reason, and the tail of the last assistant message.
 - Inserts a `[nib] context auto-handoff` user note at the top of the kept turns pointing at `handoff.md`, and rewrites `transcript.jsonl` atomically.
 - Logs an `auto_handoff` event in `events.jsonl` (`from_pct`, `kept_tokens`, `window`, `backup`).
