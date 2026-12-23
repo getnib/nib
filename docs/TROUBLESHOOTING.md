@@ -59,7 +59,7 @@ nib --version
 
 ## `[nib] Stop reminder: end with one line: next wake: in 45m ...`
 
-By default (`require_wake_decision: true`) `nib` reminds an agent once if it stops without saying whether it is done or should be woken later. If the next reply still has no valid line, nib arms a wake in 45 minutes. A wake later than 45 minutes needs the word `appointment` in its reason. End the final reply with one visible line:
+With `require_wake_decision: true` (off by default) `nib` reminds an agent once if it stops without saying whether it is done or should be woken later. If the next reply still has no valid line, nib arms a wake in 45 minutes. A wake later than 45 minutes needs the word `appointment` in its reason. End the final reply with one visible line:
 
 ```text
 next wake: none (reason: task complete)
@@ -130,6 +130,6 @@ curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | NIB_VE
 nib --version   # expected: nib 0.3.13
 ```
 
-The installer exits non-zero on a checksum mismatch or when the downloaded binary cannot run on the host (for example glibc older than 2.35), and leaves the existing binary in place. To restore a backup you kept yourself, copy it back over `~/.local/bin/nib` (`install -m 0755 nib.v0.3.13.bak ~/.local/bin/nib`). Rollback does not touch `.nib/`; transcripts, goals, wakes and meters stay as they are, so agents resume where they stopped. New files written by a newer release (for example extra fields in `meta.json`) are ignored by older binaries.
+The installer exits non-zero on a checksum mismatch or when the downloaded binary cannot run on the host (for example glibc older than 2.35), and leaves the existing binary in place. To restore a backup you kept yourself, copy it back over `~/.local/bin/nib` (`install -m 0755 nib.v0.3.13.bak ~/.local/bin/nib`). Rollback does not touch `.nib/`; transcripts, goals, wakes and meters stay as they are, so agents resume where they stopped. A wake set by nib 0.3.22 or older is lost when the binary is replaced: set it again. New files written by a newer release (for example extra fields in `meta.json`) are ignored by older binaries.
 
 See also: [CLI reference](CLI.md) · [Context Editing & Swarms](context-and-swarms.md) · [Settings](../README.md#settings) · [FAQ](../README.md#faq).

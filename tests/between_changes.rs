@@ -44,6 +44,7 @@ impl Lab {
         }
         c.env("HOME", &self.0).env("NIB_ROOT", &self.0).env("NIB_WAKE_BIN", "/bin/true");
         c.env("NIB_MODEL", "mock").env("NIB_MODEL_CMD", self.0.join("model"));
+        c.env("NIB_REQUIRE_WAKE_DECISION", "1"); // the stop reminder is opt-in
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
     fn calls(&self) -> usize {

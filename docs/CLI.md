@@ -143,7 +143,7 @@ A message never decides how a named agent runs. `agents/NAME/start.json` holds i
 | `NIB_MODEL_CMD` | Command that receives the request JSON on stdin and writes the response JSON on stdout. |
 | `NIB_REASONING_EFFORT` | `low`, `medium`, `high` where the provider supports it. |
 | `NIB_AGENT` | The agent name stamped into registry entries and child processes. |
-| `NIB_REQUIRE_WAKE_DECISION` | `1` (default) blocks stopping without a wake decision; `0` disables. |
+| `NIB_REQUIRE_WAKE_DECISION` | `1` reminds an agent once that stops without a wake decision, then arms a wake in 45 minutes. Default `0`. |
 | `NIB_FINISH_CHECK` | One-shot runs: how many times nib sends the model back to test the result against the task text before the run ends (`0` = off, default). Same as the `finish_check` setting. |
 | `NIB_AUTO_REARM` | `1` (default) arms a wake after an abnormal stop when none is set; `0`/`false`/`off` disables. |
 | `NIB_AGENT_CODE` | `1` (default): on Sail, a fixed code of the agent's own in the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server; `0`/`false`/`off` disables. |
