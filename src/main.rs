@@ -249,6 +249,9 @@ After each turn nib appends one line: turn, context size, tokens, cost, elapsed 
 
 This is a single-shot run: once you reply without a tool call, nib exits immediately and nothing will wake you later. Finish all work, wait for any in-flight or background jobs to complete, and verify your results before returning your final answer. Do not stop early or emit a `next wake:` line. Say what was produced and where in your final reply.";
 
+/// Longest task text repeated in the finish check.
+const FINISH_CHECK_TASK_CHARS: usize = 24_000;
+
 const NO_TOOLS_PROMPT: &str =
     "You are a helpful assistant. Reply directly in clear plain text. Do not call tools.";
 
@@ -2314,6 +2317,7 @@ const ISOLATED_TEST_ENV_KEYS: &[&str] = &[
     "NIB_TAIL_EFFORT",
     "NIB_TAIL_EFFORT_TURN",
     "NIB_REQUIRE_WAKE_DECISION",
+    "NIB_FINISH_CHECK",
     "NIB_WAKE_FIRE",
     "NIB_EXTERNAL_WAKE_SCHEDULER",
     "NIB_QUIET",
@@ -3002,6 +3006,9 @@ fn defaults_with(get_env: &dyn Fn(&str) -> Option<String>) -> Value {
         // Soft deadline in seconds from process start (0 = off). The meter shows the seconds
         // left, bash timeouts clamp to remaining-20, and at 75% the agent gets one wrap-up nudge.
         "deadline_s": 0.0,
+        // One-shot runs only: when the model wants to end, send it back this many times with the
+        // task text and the request to test the result against it (0 = off, `NIB_FINISH_CHECK`).
+        "finish_check": 0,
         "timeout_s": 120,
         "max_timeout_s": 3600,
         "output_max_chars": 32000,
@@ -3314,6 +3321,17 @@ fn load_config_env_in(
             }
         }
     }
+    if let Some(raw) = get_env("NIB_FINISH_CHECK") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "false" | "no" | "off" => c["finish_check"] = json!(0),
+            "true" | "yes" | "on" => c["finish_check"] = json!(1),
+            n => {
+                if let Ok(n) = n.parse::<u64>() {
+                    c["finish_check"] = json!(n);
+                }
+            }
+        }
+    }
     if let Some(raw) = get_env("NIB_AUTO_REARM_DELAY_S") {
         if let Ok(n) = raw.trim().parse::<u64>() {
             c["auto_rearm_delay_s"] = json!(n);
@@ -3396,6 +3414,22 @@ fn deadline_reserve(deadline_s: f64, wrapped: bool) -> f64 {
     } else {
         20.0_f64.max(0.10 * deadline_s)
     }
+}
+
+/// The message that sends a one-shot run back once before it ends (`finish_check`).
+fn finish_check_message(task: &str, remaining: Option<f64>) -> String {
+    let left = remaining
+        .map(|r| format!(" ({r:.0} s left)"))
+        .unwrap_or_default();
+    format!(
+        "[nib] Final check before this run ends{left}. The task is repeated below.\n\
+1. List every requirement in it: files, paths, names, formats, numbers, limits, behaviour, things that must not change, and what the field or format normally demands even where the task only implies it.\n\
+2. For each one, run a command on the finished result that would show it if the requirement were NOT met. Take the expected outcome from the task text or the given data, not from your own code, notes or earlier tests: a test built on the same assumption as the work cannot find the mistake. For behaviour, try the hard cases: edge values, bad input, other orders, repetition, several at once.\n\
+3. Where you chose one of several readings or values, name the evidence in the task or data for it. If there is none, look again.\n\
+Fix what fails and check it again. Leave alone what is right. Then give your complete final answer.\n\n\
+The task:\n{}",
+        truncate(task, FINISH_CHECK_TASK_CHARS)
+    )
 }
 
 fn budget_request_timeout(base_s: f64, max_minutes: f64, elapsed_s: f64) -> Option<Duration> {
@@ -7053,6 +7087,9 @@ struct Agent {
     edit_history: Vec<Value>,
     start: Instant,
     deadline_wrap_sent: bool,
+    /// Finish checks sent in this run, and (turn, start) of the last one.
+    finish_checks: u64,
+    finish_check_at: Option<(u64, Instant)>,
     /// Cost summary of the last model call in this run (meta.json `last_turn`).
     last_turn: Value,
     bg: u64,
@@ -7888,6 +7925,18 @@ impl Agent {
         } else {
             None
         }
+    }
+
+    /// Send the model back for a final check instead of ending? Only in a one-shot run that did
+    /// work with tools, at most `finish_check` times, and only while enough time is left to use it.
+    fn finish_check_due(&self, had_tools: bool) -> bool {
+        let max = self.cfg["finish_check"].as_u64().unwrap_or(0);
+        if self.finish_checks >= max || !had_tools || !self.single_shot || self.acp_sink.is_some() {
+            return false;
+        }
+        let deadline_s = self.cfg["deadline_s"].as_f64().unwrap_or(0.0);
+        self.deadline_remaining()
+            .is_none_or(|rem| rem >= 60.0_f64.max(0.05 * deadline_s))
     }
 
     fn meter(&self) -> String {
@@ -11204,6 +11253,8 @@ impl Agent {
         };
         let mut reverted_edit = false;
         let mut run_had_tools = false;
+        // The task of this run, repeated by the finish check.
+        let run_task = self.last_user_text();
         let mut cold_checked = false;
         let last_turn_ms = self.last_turn_ms();
         loop {
@@ -11518,6 +11569,20 @@ impl Agent {
                     "Your last reply put a shell command in plain text instead of a bash tool call, so nothing ran. Call the bash tool to execute it, or reply briefly in plain text if the task is already finished."}));
                 continue;
             }
+            if calls.is_empty() && !no_tools && self.finish_check_due(run_had_tools) {
+                emit_assistant_ev(self, &content);
+                self.finish_checks += 1;
+                self.finish_check_at = Some((self.turn, Instant::now()));
+                let remaining = self.deadline_remaining();
+                self.event(
+                    "finish_check",
+                    json!({"n": self.finish_checks, "remaining_s": remaining.map(|r| r.round() as u64), "elapsed_s": self.start.elapsed().as_secs()}),
+                );
+                let task = run_task.as_deref().unwrap_or(&self.task);
+                let msg = finish_check_message(task, remaining);
+                self.push_msg(json!({"role": "user", "content": msg}));
+                continue;
+            }
             if calls.is_empty() {
                 let now_u64 = now_ms() as u64;
                 let wake_enabled = self.self_wake_enabled();
@@ -11796,6 +11861,9 @@ impl Agent {
                 self.apply_goal_marker(&final_content);
                 emit_assistant_ev(self, &final_content);
                 let mut stop_ev = json!({"reason": "done"});
+                if let Some((turn, at)) = self.finish_check_at.as_ref() {
+                    stop_ev["finish_check"] = json!({"n": self.finish_checks, "turns": self.turn - turn, "seconds": at.elapsed().as_secs()});
+                }
                 if content_enriched {
                     stop_ev["final_content"] = json!(final_content);
                 }
@@ -13299,6 +13367,8 @@ fn open_agent_with_state(
         edit_history,
         start: Instant::now(),
         deadline_wrap_sent: false,
+        finish_checks: 0,
+        finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
         quiet,
@@ -13418,6 +13488,8 @@ fn open_ephemeral_agent_with_state(
         edit_history: vec![],
         start: Instant::now(),
         deadline_wrap_sent: false,
+        finish_checks: 0,
+        finish_check_at: None,
         last_turn: Value::Null,
         bg: 0,
         quiet,
@@ -17036,6 +17108,8 @@ mod tests {
             edit_history: vec![],
             start: Instant::now(),
             deadline_wrap_sent: false,
+            finish_checks: 0,
+            finish_check_at: None,
             last_turn: Value::Null,
             bg: 0,
             quiet: true,
@@ -17980,6 +18054,125 @@ print(json.dumps(out))
             !transcript2.contains("write deliverables"),
             "no wrap-up before 75%: {transcript2}"
         );
+    }
+
+    /// Runs a scripted model: one bash call, then "first answer"; after a finish check one more
+    /// bash call, then "checked answer". Returns (final messages, events).
+    fn finish_check_run(
+        name: &str,
+        tweak: &dyn Fn(&mut Agent),
+        cfg_over: Value,
+        with_tool: bool,
+    ) -> (Vec<Value>, String) {
+        let tmp = TempDir::new(name);
+        let py = test_python();
+        let script = tmp.0.join("adapter.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+with_tool = sys.argv[1] == "1"
+msgs = json.load(sys.stdin)["messages"]
+tools = sum(1 for m in msgs if m.get("role") == "tool")
+checks = sum(1 for m in msgs if m.get("role") == "user" and "Final check before this run ends" in str(m.get("content")))
+want = checks + (1 if with_tool else 0)
+if tools < want:
+    msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c%d" % tools, "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo hi\"}"}}]}
+    fr = "tool_calls"
+else:
+    msg = {"role": "assistant", "content": "checked answer" if checks else "first answer"}
+    fr = "stop"
+print(json.dumps({"choices": [{"finish_reason": fr, "message": msg}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+"#,
+        )
+        .unwrap();
+        let dir = tmp.0.join("main");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let mut cfg = defaults();
+        for (k, v) in cfg_over.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        cfg["model_cmd"] = json!([py, script.to_string_lossy(), if with_tool { "1" } else { "0" }]);
+        let task = "write /out/a.txt with exactly 7 lines";
+        let mut agent = test_agent(dir.clone(), cfg, vec![json!({"role": "user", "content": task})]);
+        agent.single_shot = true;
+        tweak(&mut agent);
+        assert_eq!(agent.run(), 0);
+        let msgs = parse_transcript(&fs::read_to_string(dir.join(TRANSCRIPT)).unwrap()).unwrap();
+        let events = fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+        (msgs, events)
+    }
+
+    fn finish_check_count(msgs: &[Value]) -> usize {
+        msgs.iter()
+            .filter(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("[nib] Final check before this run ends"))
+            })
+            .count()
+    }
+
+    #[test]
+    fn finish_check_sends_a_one_shot_run_back_once_with_the_task() {
+        let (msgs, events) = finish_check_run("fc-on", &|_| {}, json!({"finish_check": 1}), true);
+        assert_eq!(finish_check_count(&msgs), 1);
+        let check = msgs
+            .iter()
+            .find(|m| m["content"].as_str().is_some_and(|c| c.starts_with("[nib] Final check")))
+            .unwrap();
+        assert!(check["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("The task:\nwrite /out/a.txt with exactly 7 lines"));
+        // The work after the check really ran, and the answer after it is the final one.
+        assert_eq!(msgs.iter().filter(|m| m["role"] == "tool").count(), 2);
+        assert_eq!(msgs.last().unwrap()["content"], "checked answer");
+        let evs: Vec<Value> = events
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(evs.iter().filter(|e| e["kind"] == "finish_check").count(), 1);
+        let stop = evs.iter().rfind(|e| e["kind"] == "stop").unwrap();
+        assert_eq!(stop["reason"], "done");
+        assert_eq!(stop["finish_check"]["n"], 1);
+        assert_eq!(stop["finish_check"]["turns"], 2);
+
+        let (msgs, _) = finish_check_run("fc-two", &|_| {}, json!({"finish_check": 2}), true);
+        assert_eq!(finish_check_count(&msgs), 2);
+    }
+
+    #[test]
+    fn finish_check_stays_out_of_the_way() {
+        // Off by default.
+        let (msgs, events) = finish_check_run("fc-off", &|_| {}, json!({}), true);
+        assert_eq!(finish_check_count(&msgs), 0);
+        assert_eq!(msgs.last().unwrap()["content"], "first answer");
+        assert!(!events.contains("finish_check"));
+        // A plain question answered without tools has no result to check.
+        let on = json!({"finish_check": 1});
+        let (msgs, _) = finish_check_run("fc-notool", &|_| {}, on.clone(), false);
+        assert_eq!(finish_check_count(&msgs), 0);
+        // Agents that can be woken again keep their own stop rule.
+        let (msgs, _) = finish_check_run("fc-chat", &|a| a.single_shot = false, on, true);
+        assert_eq!(finish_check_count(&msgs), 0);
+        // Too little time left: end with what is there. Enough time: check, and say how much.
+        let late = |used: u64| {
+            move |a: &mut Agent| {
+                a.start = Instant::now()
+                    .checked_sub(Duration::from_secs(used))
+                    .unwrap();
+            }
+        };
+        let cfg = json!({"finish_check": 1, "deadline_s": 1000.0});
+        let (msgs, _) = finish_check_run("fc-late", &late(950), cfg.clone(), true);
+        assert_eq!(finish_check_count(&msgs), 0);
+        let (msgs, _) = finish_check_run("fc-early", &late(500), cfg, true);
+        assert_eq!(finish_check_count(&msgs), 1);
+        assert!(msgs.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("[nib] Final check before this run ends (")
+                && c.contains(" s left)"))));
     }
 
     #[test]
