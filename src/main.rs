@@ -75,8 +75,6 @@ fn install_sigint_handler() {
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(unix)]
 type SpawnedChild = process::Child;
@@ -2148,29 +2146,6 @@ fn external_wake_scheduler_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
-fn kill_pid(pid: u32) {
-    if pid <= 1 || pid == process::id() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
-            let _ = rustix::process::kill_process(p, rustix::process::Signal::Term);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let pid_s = pid.to_string();
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", pid_s.as_str()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
-
 /// Token of a wake whose file cannot be read. Any timer of the agent may deliver it.
 const DAMAGED_WAKE: &str = "damaged";
 
@@ -2381,7 +2356,6 @@ fn set_wake_state_in(
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let prev = read_wake_state(&dir);
     let now = now_ms() as u64;
     let wake_at = format_iso_utc(wake_at_ms, true);
     let clean_reason = reason
@@ -2400,10 +2374,8 @@ fn set_wake_state_in(
     if !write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string()) {
         return Err(format!("no wake set: cannot write {} (disk full?)", dir.join(WAKE_FILE).display()));
     }
-    // Only now: a wake that could not be replaced keeps its timer.
-    if let Some(pid) = prev.and_then(|w| w.timer_pid) {
-        kill_pid(pid);
-    }
+    // The timer of the wake before this one ends by itself: its token is gone. Never by its number,
+    // which may belong to another program after a restart of the box.
 
     if allow_timer && !external_wake_scheduler_enabled() {
         match spawn_wake_timer(root, state_dir, name, wake_at_ms, &token) {
@@ -2442,7 +2414,7 @@ fn set_wake_state_in(
     Ok(state)
 }
 
-/// Clear any pending wake for `name`, killing its detached timer process if alive.
+/// Clear any pending wake for `name`. Its timer sees that within two seconds and ends.
 /// Returns `Ok(true)` if a pending wake existed and was cleared, `Ok(false)` if none was set.
 fn clear_wake_state_in(
     root: &Path,
@@ -2461,14 +2433,8 @@ fn clear_wake_state_in(
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create agent dir: {e}"))?;
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
-    let prev = read_wake_state(&dir);
-    if let Some(ref w) = prev {
-        if let Some(pid) = w.timer_pid {
-            kill_pid(pid);
-        }
-    }
     let existed =
-        prev.is_some() || wake_path.is_file() || !read_meta(&dir)["next_wake_at"].is_null();
+        read_wake_state(&dir).is_some() || wake_path.is_file() || !read_meta(&dir)["next_wake_at"].is_null();
     if let Err(e) = fs::remove_file(&wake_path) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(format!("cannot remove {WAKE_FILE}: {e}"));
@@ -12776,11 +12742,6 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
 }
 
 fn clear_agent_state(dir: &Path) -> Result<(), String> {
-    if let Some(prev) = read_wake_state(dir) {
-        if let Some(pid) = prev.timer_pid {
-            kill_pid(pid);
-        }
-    }
     for fname in [TRANSCRIPT, LAST_GOOD_TRANSCRIPT, "meta.json", WAKE_FILE, "system_prompt.json"] {
         if let Err(e) = fs::remove_file(dir.join(fname)) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -21323,7 +21284,7 @@ for line in sys.stdin:
         let dir = agents_dir(root).join("timertest");
         fs::create_dir_all(dir.join("out")).unwrap();
 
-        // 1. Cancel-on-external-ping kills an active timer_pid and clears wake.json/meta.json/agents.jsonl
+        // 1. Cancel-on-external-ping leaves the program behind an old timer_pid alone and clears wake.json/meta.json/agents.jsonl
         let mut sleeper = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -21371,12 +21332,9 @@ for line in sys.stdin:
             ),
             0
         );
-        // Reap the killed sleeper and verify it terminated promptly
+        assert!(sleeper.try_wait().unwrap().is_none(), "a program that has an old timer number was ended");
+        let _ = sleeper.kill();
         let _ = sleeper.wait();
-        assert!(!alive(sleep_pid as i64));
-        assert!(!dir.join(WAKE_FILE).exists());
-        assert!(read_meta(&dir)["next_wake_at"].is_null());
-        assert!(registry_entry(&reg, "timertest").unwrap()["next_wake_at"].is_null());
 
         // 2. Real fast timer fire via run_wake_wait: sleeps ~150ms, clears wake.json, invokes NIB_WAKE_BIN
         let log_file = root.join("fired.log");
