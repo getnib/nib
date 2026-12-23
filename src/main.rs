@@ -1874,6 +1874,8 @@ struct WakeState {
     set_at_ms: u64,
     token: String,
     timer_pid: Option<u32>,
+    /// How often it was fired without a start of the agent (0 = not fired yet).
+    tries: u64,
 }
 
 fn is_leap_year(y: i64) -> bool {
@@ -2426,6 +2428,7 @@ fn read_wake_state(dir: &Path) -> Option<WakeState> {
         set_at_ms,
         token,
         timer_pid,
+        tries: v["tries"].as_u64().unwrap_or(0),
     })
 }
 
@@ -2437,7 +2440,90 @@ fn wake_to_json_file(w: &WakeState) -> Value {
         "set_at_ms": w.set_at_ms,
         "token": w.token,
         "timer_pid": w.timer_pid,
+        "tries": w.tries,
     })
+}
+
+/// Pause after each firing that started nothing. None: it was the last one, give up.
+/// `NIB_WAKE_RETRY_S=1,1,1` shortens the pauses (tests).
+fn wake_retry_ms(tries: u64) -> Option<u64> {
+    let set = guard_env_var("NIB_WAKE_RETRY_S").unwrap_or_else(|| "300,900,2700".into());
+    let s = set.split(',').nth(usize::try_from(tries.checked_sub(1)?).ok()?)?;
+    s.trim().parse::<u64>().ok().map(|s| s * 1000)
+}
+
+fn append_event(dir: &Path, ev: &Value) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("events.jsonl"))
+    {
+        let _ = writeln!(f, "{ev}");
+    }
+}
+
+/// Fire the due wake `token` and return its text for the agent. The wake is not removed, only put
+/// off: the agent removes it when it has really started (`wake_answered`). A start program that
+/// fails, refuses or loses the message then costs minutes, not the wake.
+fn fire_wake(root: &Path, state_dir: &Path, name: &str, token: &str, source: &str) -> Option<String> {
+    let dir = agents_dir_in(state_dir).join(name);
+    let _lock = Flock::acquire(&dir.join(WAKE_LOCK)).ok()?;
+    let mut w = read_wake_state(&dir).filter(|w| w.token == token)?;
+    if w.tries > 0 && wake_retry_ms(w.tries).is_none() {
+        give_up_wake(root, state_dir, &dir, name, &w);
+        return None;
+    }
+    let msg = match w.reason.as_deref() {
+        Some(r) => format!("[self-wake] {r}"),
+        None => format!("[self-wake] scheduled wake reached ({})", w.wake_at),
+    };
+    let now = now_ms() as u64;
+    w.tries += 1;
+    append_event(
+        &dir,
+        &json!({
+            "t": now,
+            "kind": "wake_fire",
+            "source": source,
+            "wake_at": w.wake_at,
+            "wake_at_ms": w.wake_at_ms,
+            "reason": w.reason,
+            "token": token,
+            "try": w.tries,
+        }),
+    );
+    w.wake_at_ms = now + wake_retry_ms(w.tries).or_else(|| wake_retry_ms(1)).unwrap_or(300_000);
+    w.wake_at = format_iso_utc(w.wake_at_ms, true);
+    write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
+    sync_wake_to_meta_and_registry(root, state_dir, &dir, name, Some(&w), now);
+    Some(msg)
+}
+
+/// No start after the last try. Call with `WAKE_LOCK` held.
+fn give_up_wake(root: &Path, state_dir: &Path, dir: &Path, name: &str, w: &WakeState) {
+    let now = now_ms() as u64;
+    let _ = fs::remove_file(dir.join(WAKE_FILE));
+    sync_wake_to_meta_and_registry(root, state_dir, dir, name, None, now);
+    append_event(
+        dir,
+        &json!({"t": now, "kind": "wake_failed", "reason": w.reason, "tries": w.tries}),
+    );
+}
+
+/// The agent has the text of its fired wake: it started, or got it as a message while running, or
+/// the relay confirmed the delivery. A wake that was not fired yet stays.
+fn wake_answered(root: &Path, state_dir: &Path, name: &str) {
+    let dir = agents_dir_in(state_dir).join(name);
+    let fired = || read_wake_state(&dir).is_some_and(|w| w.tries > 0);
+    if !fired() {
+        return;
+    }
+    if let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) {
+        if fired() {
+            let _ = fs::remove_file(dir.join(WAKE_FILE));
+            sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now_ms() as u64);
+        }
+    }
 }
 
 fn apply_wake_fields_to_json(obj: &mut Value, wake: Option<&WakeState>) {
@@ -2594,9 +2680,14 @@ fn set_wake_state_in(
 
     let _lock = Flock::acquire(&dir.join(WAKE_LOCK))
         .map_err(|e| format!("cannot lock {}: {e}", dir.display()))?;
+    let mut tries = 0;
     if let Some(prev) = read_wake_state(&dir) {
         if let Some(pid) = prev.timer_pid {
             kill_pid(pid);
+        }
+        // The reaper only gives the same wake a new timer.
+        if source == "reap" && prev.wake_at_ms == wake_at_ms {
+            tries = prev.tries;
         }
     }
     let now = now_ms() as u64;
@@ -2613,6 +2704,7 @@ fn set_wake_state_in(
         set_at_ms: now,
         token: token.clone(),
         timer_pid: None,
+        tries,
     };
     write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&state).to_string());
 
@@ -12909,42 +13001,16 @@ fn reap_stale_agents_with(
             continue;
         }
         if wake.wake_at_ms <= now {
-            let msg = match wake.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(r) => format!("[self-wake] {r}"),
-                None => format!("[self-wake] scheduled wake reached ({})", wake.wake_at),
-            };
-            // Hold WAKE_LOCK across the clear + meta/registry sync (same as
-            // clear_wake_state_in) so a concurrent re-arm cannot slip between the
-            // file removal and the sync and get its new wake wiped from meta.
-            let mut cleared = false;
-            if let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) {
-                let same = read_wake_state(&dir).is_some_and(|cur| cur.token == wake.token);
-                if same && fs::remove_file(dir.join(WAKE_FILE)).is_ok() {
-                    sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
-                    if let Ok(mut ev) = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(dir.join("events.jsonl"))
-                    {
-                        let _ = writeln!(
-                            ev,
-                            "{}",
-                            json!({
-                                "t": now,
-                                "kind": "wake_fire",
-                                "source": "reap",
-                                "wake_at": wake.wake_at,
-                                "wake_at_ms": wake.wake_at_ms,
-                                "reason": wake.reason,
-                                "token": wake.token,
-                            })
-                        );
-                    }
-                    cleared = true;
-                }
-            }
-            if !cleared {
+            let Some(msg) = fire_wake(root, state_dir, name, &wake.token, "reap") else {
                 continue;
+            };
+            // A timer for the next try: nobody waits for the program started here. Before the
+            // start, so that the agent finds and removes this very wake.
+            if let Some(w) = read_wake_state(&dir).filter(|w| w.token == wake.token) {
+                let at = w.wake_at_ms;
+                if let Err(e) = set_wake_state_in(root, state_dir, name, at, w.reason.as_deref(), true, "reap") {
+                    eprintln!("nib: could not arm the next try of the wake for {name}: {e}");
+                }
             }
             deliver(name, &msg);
             report.delivered.push(name.to_string());
@@ -16407,6 +16473,9 @@ fn deliver_to_owner_box(
             outln!(
                 "nib: {name} lives on box {owner}, not this box ({this_box}); delivered the message to its home box via the ops relay [{fname}]: {txt}"
             );
+            if runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1") {
+                wake_answered(state_dir.parent().unwrap_or(state_dir), state_dir, name);
+            }
             0
         }
         Some((false, txt)) => {
@@ -16600,6 +16669,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 let _ = clear_wake_state_in(root, &state_dir, &name, "incoming_message");
             }
             if send_ping_if(&dir, parent.as_deref(), &task_text, &running).unwrap_or_else(|e| die(&e)) {
+                if is_self_wake {
+                    wake_answered(root, &state_dir, &name);
+                }
                 eprintln!("nib: sent to {name} (running)");
                 return 0;
             }
@@ -16650,6 +16722,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         "start",
         json!({"model": a.cfg["model"], "task": truncate(&task_text, 2000)}),
     );
+    if is_self_wake {
+        wake_answered(root, &state_dir, &name);
+    }
     a.push_msg(json!({"role": "user", "content": task_text}));
     a.run()
 }
@@ -17017,69 +17092,88 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         return 1;
     }
     let dir = agents_dir_in(state_dir).join(name);
+    let (events, log) = (dir.join("events.jsonl"), dir.join("out/nib.log"));
+    let size = |f: &Path| fs::metadata(f).map_or(0, |m| m.len());
+    let mut at_ms = at_ms;
     loop {
-        let now = now_ms() as u64;
-        if now >= at_ms {
-            break;
+        loop {
+            let now = now_ms() as u64;
+            if now >= at_ms {
+                break;
+            }
+            // Periodically verify our token is still active so cancelled timers exit promptly.
+            match read_wake_state(&dir) {
+                Some(w) if w.token == token => {}
+                _ => return 0,
+            }
+            let rem = at_ms.saturating_sub(now);
+            thread::sleep(Duration::from_millis(rem.min(2000)));
         }
-        // Periodically verify our token is still active so cancelled timers exit promptly.
-        match read_wake_state(&dir) {
-            Some(w) if w.token == token => {}
-            _ => return 0,
-        }
-        let rem = at_ms.saturating_sub(now);
-        thread::sleep(Duration::from_millis(rem.min(2000)));
-    }
+        let (events_len, log_len) = (size(&events), size(&log));
+        let Some(wake_msg) = fire_wake(root, state_dir, name, token, "timer") else {
+            return 0;
+        };
+        let code = start_for_wake(root, state_dir, name, &wake_msg);
 
-    let fired: Option<(String, Option<String>, Option<String>)> = {
+        // The exit code does not tell: a relay may take the message and refuse it later. Only the
+        // agent's own folder does. (An older nib behind a launcher leaves removing the wake to us.)
+        let woke = tail_from(&events, events_len)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["kind"] == "start" || e["kind"] == "ping");
+        if woke {
+            wake_answered(root, state_dir, name);
+            return code;
+        }
         let Ok(_lock) = Flock::acquire(&dir.join(WAKE_LOCK)) else {
             return 1;
         };
-        let Some(cur) = read_wake_state(&dir) else {
-            return 0;
+        let Some(w) = read_wake_state(&dir).filter(|w| w.token == token) else {
+            return code;
         };
-        if cur.token != token {
-            return 0;
+        let said = tail_from(&log, log_len);
+        let said = said.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        append_event(
+            &dir,
+            &json!({
+                "t": now_ms() as u64,
+                "kind": "wake_no_start",
+                "try": w.tries,
+                "code": code,
+                "said": truncate(said, 300),
+            }),
+        );
+        if wake_retry_ms(w.tries).is_none() {
+            give_up_wake(root, state_dir, &dir, name, &w);
+            return 1;
         }
-        let saved_model = read_meta(&dir)["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let _ = fs::remove_file(dir.join(WAKE_FILE));
-        let now = now_ms() as u64;
-        sync_wake_to_meta_and_registry(root, state_dir, &dir, name, None, now);
-        if let Ok(mut ev) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("events.jsonl"))
-        {
-            let _ = writeln!(
-                ev,
-                "{}",
-                json!({
-                    "t": now,
-                    "kind": "wake_fire",
-                    "wake_at": cur.wake_at,
-                    "wake_at_ms": cur.wake_at_ms,
-                    "reason": cur.reason,
-                    "token": token,
-                })
-            );
-        }
-        Some((cur.wake_at, cur.reason, saved_model))
-    };
+        at_ms = w.wake_at_ms;
+    }
+}
 
-    let Some((wake_at, reason, saved_model)) = fired else {
-        return 0;
-    };
-    let wake_msg = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => format!("[self-wake] {r}"),
-        None => format!("[self-wake] scheduled wake reached ({wake_at})"),
-    };
+/// What was added to `path` after its first `from` bytes.
+fn tail_from(path: &Path, from: u64) -> String {
+    use std::io::Seek;
+    let mut buf = Vec::new();
+    if let Ok(mut f) = fs::File::open(path) {
+        if f.seek(io::SeekFrom::Start(from)).is_ok() {
+            let _ = f.read_to_end(&mut buf);
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Run the agent's start program with the text of its wake and wait for it. Returns its exit code.
+fn start_for_wake(root: &Path, state_dir: &Path, name: &str, wake_msg: &str) -> i32 {
+    let dir = agents_dir_in(state_dir).join(name);
+    let saved_model = read_meta(&dir)["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let exe = resolve_wake_timer_exe().unwrap_or_else(|| PathBuf::from("nib"));
     let mut cmd = Command::new(&exe);
-    cmd.arg("-n").arg(name);
+    cmd.arg("-n").arg(name).stdin(Stdio::null());
     let cfg = load_config_in(root, state_dir, &[]);
     if cfg["model"].as_str().unwrap_or("").is_empty()
         && parse_model_cmd(&cfg["model_cmd"]).is_none()
@@ -17090,9 +17184,9 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     }
     // The wake text goes into the agent's inbox; argv carries only the file path
     // (or `-` with the text on stdin if the file cannot be written).
-    let inbox_msg = write_inbox_msg(&dir, &wake_msg).or_else(|| {
+    let inbox_msg = write_inbox_msg(&dir, wake_msg).or_else(|| {
         let p = env::temp_dir().join(format!("nib-wake-msg-{}.md", now_ms()));
-        fs::write(&p, &wake_msg).ok().map(|_| p)
+        fs::write(&p, wake_msg).ok().map(|_| p)
     });
     if let Some(p) = &inbox_msg {
         cmd.arg(format!("@{}", p.display()));
@@ -17103,8 +17197,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         .env("NIB_ROOT", root)
         .env("NIB_WAKE_FIRE", "1")
         .env_remove("NIB_AGENT")
-        .stdin(Stdio::null());
-    cmd.env("NIB_STATE_DIR", state_dir);
+        .env("NIB_STATE_DIR", state_dir);
     let _ = fs::create_dir_all(dir.join("out"));
     if let Ok(log) = fs::OpenOptions::new()
         .create(true)
@@ -17119,7 +17212,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     } else {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    let code = if inbox_msg.is_some() {
+    if inbox_msg.is_some() {
         match cmd.status() {
             Ok(st) => st.code().unwrap_or(0),
             Err(_) => 1,
@@ -17131,8 +17224,7 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
         child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
     } else {
         1
-    };
-    code
+    }
 }
 
 fn cmd_wake_wait(default_root: &Path, args: &[String]) -> i32 {
@@ -24883,6 +24975,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
             set_at_ms: ms_min,
             token: "tok".into(),
             timer_pid: None,
+            tries: 0,
         };
         assert_eq!(
             format_wake_line(&w, ms_min),
@@ -25375,8 +25468,9 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
                 // A parallel test that arms a wake while NIB_WAKE_BIN points here executes this
                 // script as a wake timer (no NIB_WAKE_FIRE); it must stay silent so section 3's
                 // "stale token never fires" assertion cannot race with that write.
-                "#!/bin/sh\nif [ \"$NIB_WAKE_FIRE\" = \"1\" ]; then printf 'FIRE=%s ARGS=%s\\n' \"$NIB_WAKE_FIRE\" \"$*\" >> \"{}\" ; fi\n",
-                log_file.display()
+                "#!/bin/sh\nif [ \"$NIB_WAKE_FIRE\" = \"1\" ]; then printf 'FIRE=%s ARGS=%s\\n' \"$NIB_WAKE_FIRE\" \"$*\" >> \"{}\"; echo '{{\"kind\":\"start\"}}' >> \"{}\"; fi\n",
+                log_file.display(),
+                dir.join("events.jsonl").display() // like nib, it notes that the agent started
             ),
         )
         .unwrap();
@@ -28245,6 +28339,7 @@ Keep builds green.
                 set_at_ms: 1,
                 token: "tok-old".into(),
                 timer_pid: None,
+                tries: 0,
             };
             write_atomic(&dir.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
         }
@@ -28282,8 +28377,11 @@ Keep builds green.
         assert_eq!(meta["status"], "crashed");
         assert_eq!(meta["reason"], "reaped");
         assert!(meta["pid"].is_null());
-        // The overdue wake (no __wake-wait timer) is cleared, logged, and delivered once.
-        assert!(!dir.join(WAKE_FILE).exists());
+        // The overdue wake (no __wake-wait timer) is logged, delivered once and put off to its
+        // next try: only the start of the agent removes it.
+        let w = read_wake_state(&dir).unwrap();
+        assert_eq!((w.tries, w.reason.as_deref()), (1, Some("check build")));
+        assert!(w.wake_at_ms >= now + 299_000, "{w:?}");
         assert_eq!(rep.delivered, vec!["stale".to_string()]);
         assert_eq!(
             delivered,
@@ -28302,14 +28400,14 @@ Keep builds green.
             .collect();
         assert!(kinds.contains(&("reaped".into(), "".into())), "{kinds:?}");
         assert!(kinds.contains(&("wake_fire".into(), "reap".into())), "{kinds:?}");
-        // A second pass is a no-op (no duplicate wake).
+        // A second pass is a no-op (no duplicate wake): the next try has its own timer.
         delivered.clear();
         let again = reap_stale_agents_with(
             &root,
             &state_dir,
             now,
             None,
-            &|_, _| false,
+            &|_, _| true,
             &mut |n: &str, m: &str| delivered.push((n.to_string(), m.to_string())),
         );
         assert!(again == ReapReport::default() && delivered.is_empty());
@@ -28418,6 +28516,11 @@ Keep builds green.
         );
         assert_eq!(rep.delivered, vec!["overdue".to_string()]);
         assert_eq!(delivered, vec!["overdue".to_string()]);
+        // Until the agent starts, everybody sees the next try; from then on no wake.
+        let next = read_wake_state(&dir).unwrap().wake_at;
+        assert_eq!(read_meta(&dir)["next_wake_at"], json!(next));
+        assert_eq!(registry_entry(&reg, "overdue").unwrap()["next_wake_at"], json!(next));
+        wake_answered(&root, &state_dir, "overdue");
         assert!(!dir.join(WAKE_FILE).exists());
         assert!(read_meta(&dir)["next_wake_at"].is_null(), "meta wake not cleared");
         assert!(
@@ -28454,6 +28557,7 @@ Keep builds green.
             set_at_ms: 1,
             token: "tok-live".into(),
             timer_pid: None,
+            tries: 0,
         };
         write_atomic(&dir2.join(WAKE_FILE), &wake_to_json_file(&w).to_string());
         let mut delivered: Vec<String> = Vec::new();
@@ -28966,8 +29070,10 @@ Keep builds green.
         assert_eq!(registry_entry(&reg, "woken").unwrap()["status"], "crashed");
         let mut fired = String::new();
         for _ in 0..100 {
+            // The launcher also starts the timer of the next try (`__wake-wait ...`).
             fired = fs::read_to_string(&args_file).unwrap_or_default();
-            if fired.contains(".md") {
+            fired = fired.lines().find(|l| l.ends_with(".md")).unwrap_or("").to_string();
+            if !fired.is_empty() {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
