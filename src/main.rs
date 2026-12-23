@@ -12752,13 +12752,18 @@ fn fmt_age(secs: u64) -> String {
     }
 }
 
+/// Settings without a default whose value may have spaces in it.
+const SPACED_SETTINGS: &[&str] = &["advisor", "editions", "mcp", "model_prices", "shell", "skills"];
+
 /// `key=value` on the command line. Settings are written in small letters. A message may begin the
 /// same way (`RESULT=ok, merged`): one with spaces counts as a setting only when nib knows the key.
 fn is_kv_override(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| {
         !k.is_empty()
             && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && (!s.contains(char::is_whitespace) || !defaults_with(&|_| None)[*k].is_null())
+            && (!s.contains(char::is_whitespace)
+                || SPACED_SETTINGS.contains(k)
+                || !defaults_with(&|_| None)[*k].is_null())
     })
 }
 
@@ -17138,8 +17143,8 @@ print(json.dumps(out))
             assert_eq!((p.task.as_deref(), p.over.len()), (Some(text), 0));
             assert_eq!(resolve_task_text(text, &mut io::empty()).unwrap(), text);
         }
-        let known = parse_run_args(&s(&["stream=true", "sail_max_attempts=2", "model=my local model", "go"])).unwrap();
-        assert_eq!(known.over.len(), 3, "settings are still settings");
+        let known = parse_run_args(&s(&["stream=true", "sail_max_attempts=2", "model=my local model", "model_prices={\"m\": {\"in\": 1}}", "go"])).unwrap();
+        assert_eq!(known.over.len(), 4, "settings are still settings");
         for path in ["@no-such-file.md", "@/no such/file.md", "@./no such file.md"] {
             assert!(resolve_task_text(path, &mut io::empty()).is_err(), "{path}");
         }
