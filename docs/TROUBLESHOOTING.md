@@ -102,9 +102,9 @@ Small local models often lack reliable tool calling. Either pick a tool-capable 
 
 ## `invalid_transcript`: `transcript.jsonl` does not parse
 
-When `transcript.jsonl` fails to parse (a bad hand-edit or a torn write), `nib` first tries to recover: it copies the broken file aside as `transcript.corrupt-<ms>.jsonl`, restores `transcript.last_good.jsonl` (the snapshot updated after every successful model call; older snapshots are also used to revert a transcript after an HTTP 400), rewrites the transcript and logs `transcript_autorecovered` in `events.jsonl`. The agent stays live.
+When `transcript.jsonl` cannot be read (a bad hand-edit, a byte that is not UTF-8, a line cut off by a full disk), `nib` repairs it, both while the agent runs and when it starts: it keeps the damaged file as `transcript.corrupt-<ms>.jsonl` and goes on with the lines that can still be read, or with `transcript.last_good.jsonl` (the snapshot updated after every successful model call; also used to revert a transcript after an HTTP 400) when that has more messages. It says so on stderr and logs `transcript_autorecovered` in `events.jsonl`. A damaged transcript is never taken for an empty one.
 
-If `transcript.last_good.jsonl` is missing or also does not parse, `nib` falls back to the old behaviour: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
+If neither file has a readable message, or there is no room for the repaired file, nothing is changed: the agent is recorded as `errored` with reason `invalid_transcript`, the broken `transcript.jsonl` is preserved and a `transcript.nib.jsonl` with nib's in-memory view is written next to it.
 
 Fixes when that happens:
 

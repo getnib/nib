@@ -2748,11 +2748,90 @@ fn parse_transcript(s: &str) -> Result<Vec<Value>, String> {
     Ok(msgs)
 }
 
+/// The messages of a damaged transcript that can still be read, each with its line as it stands,
+/// and how many lines could not be read. A line with a bad byte is kept when it is still a message
+/// (the byte becomes U+FFFD).
+fn readable_messages(raw: &[u8]) -> (Vec<(String, Value)>, usize) {
+    let mut msgs = Vec::new();
+    let mut lost = 0;
+    for line in raw.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        if text.is_empty() {
+            continue;
+        }
+        match parse_transcript(text) {
+            Ok(m) => msgs.extend(m.into_iter().map(|m| (text.to_string(), m))),
+            Err(_) => lost += 1,
+        }
+    }
+    (msgs, lost)
+}
+
+/// Go on after `transcript.jsonl` turned out to be damaged (a bad byte, a line cut off by a full
+/// disk, a bad edit) or unreadable. The caller holds the transcript lock. The damaged file is moved
+/// to `transcript.corrupt-<ms>.jsonl`; the new one gets the messages that can still be read, or
+/// those of the last good copy when it has more. Says so in events.jsonl and on stderr. When there
+/// is nothing to go on from, or the new file cannot be written, the old file stays and this fails:
+/// a damaged transcript is never taken for an empty one.
+fn repair_transcript(dir: &Path, why: &str) -> Result<(String, Vec<Value>), String> {
+    let tpath = dir.join(TRANSCRIPT);
+    let (mut msgs, lost) = fs::read(&tpath).map_or((Vec::new(), 0), |raw| readable_messages(&raw));
+    let good = fs::read(dir.join(LAST_GOOD_TRANSCRIPT))
+        .map_or(Vec::new(), |raw| readable_messages(&raw).0);
+    let mut from = "readable lines";
+    if good.len() > msgs.len() {
+        from = LAST_GOOD_TRANSCRIPT;
+        // What was sent since the last reply is not in the older copy: it is still to be answered.
+        let last_reply = msgs.iter().rposition(|(_, m)| m["role"] == "assistant");
+        let waiting: Vec<(String, Value)> = msgs[last_reply.map_or(0, |i| i + 1)..]
+            .iter()
+            .filter(|(_, m)| m["role"] == "user" && !good.iter().any(|(_, g)| g == m))
+            .cloned()
+            .collect();
+        msgs = good;
+        msgs.extend(waiting);
+    }
+    if msgs.is_empty() {
+        return Err(why.to_string());
+    }
+    let (lines, msgs): (Vec<String>, Vec<Value>) = msgs.into_iter().unzip();
+    let text = lines.join("\n") + "\n";
+    let kept = format!("transcript.corrupt-{}.jsonl", now_ms());
+    fs::rename(&tpath, dir.join(&kept)).map_err(|e| format!("{why}; cannot keep it: {e}"))?;
+    write_atomic(&tpath, &text);
+    if !fs::read_to_string(&tpath).is_ok_and(|now| now == text) {
+        let _ = fs::rename(dir.join(&kept), &tpath);
+        return Err(format!("{why}; no room to repair it"));
+    }
+    eprintln!(
+        "nib: {} was damaged ({why}). Going on with {} messages from the {from}, {lost} unreadable lines left out; the damaged file is {kept}",
+        tpath.display(),
+        msgs.len()
+    );
+    if let Ok(mut ev) = fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")) {
+        let _ = writeln!(ev, "{}", json!({"t": now_ms() as u64, "kind": "transcript_autorecovered", "error": why, "corrupt": kept, "from": from, "msgs": msgs.len(), "lost_lines": lost}));
+    }
+    Ok((text, msgs))
+}
+
 /// Read the transcript file under a lock held by the caller. `Ok(None)` means it
 /// still matches `expected`. A file that does not parse is read once more after
 /// 50 ms, because an editor may be mid-write.
 fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Value>)>, String> {
-    let s = fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file is an empty transcript. A bad byte or a read error must not look like one:
+    // the agent would start without its memory and write over the file.
+    let read = || match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| e.to_string()),
+    };
+    let s = match read() {
+        Ok(s) => s,
+        Err(_) => {
+            thread::sleep(Duration::from_millis(50));
+            read()?
+        }
+    };
     if s == expected {
         return Ok(None);
     }
@@ -2760,7 +2839,7 @@ fn read_transcript(path: &Path, expected: &str) -> Result<Option<(String, Vec<Va
         Ok(msgs) => Ok(Some((s, msgs))),
         Err(why) => {
             thread::sleep(Duration::from_millis(50));
-            let s = fs::read_to_string(path).unwrap_or_default();
+            let s = read()?;
             if s == expected {
                 return Ok(None);
             }
@@ -7553,26 +7632,16 @@ impl Agent {
                 self.event("transcript_edit_rejected", json!({"error": why}));
                 let own = transcript_to_jsonl(&self.msgs);
                 write_atomic(&self.dir.join("transcript.nib.jsonl"), &own);
-                // Auto-recover instead of staying dead: keep the broken file as
-                // transcript.corrupt-<ms>.jsonl and restore the last-known-good
-                // snapshot. A bad hand-edit (or a torn write) no longer leaves
-                // the agent stopped until a human repairs the transcript.
-                let corrupt_name = format!("transcript.corrupt-{}.jsonl", now_ms());
-                let _ = fs::copy(&tpath, self.dir.join(&corrupt_name));
-                let lg_raw = fs::read_to_string(self.dir.join(LAST_GOOD_TRANSCRIPT)).unwrap_or_default();
-                match parse_transcript(&lg_raw) {
-                    Ok(disk) if !disk.is_empty() => {
-                        write_atomic(&tpath, &lg_raw);
+                // Auto-recover instead of staying dead: a bad hand-edit (or a torn write) no longer
+                // leaves the agent stopped until a human repairs the transcript.
+                match repair_transcript(&self.dir, &why) {
+                    Ok((raw, disk)) => {
                         self.msgs.splice(..base, disk);
-                        self.disk = lg_raw;
-                        self.last_good_len = Some(self.disk.len());
-                        self.event(
-                            "transcript_autorecovered",
-                            json!({"error": why, "corrupt": corrupt_name, "msgs": self.msgs.len()}),
-                        );
+                        self.disk = raw;
+                        self.last_good_len = None;
                         true
                     }
-                    _ => false,
+                    Err(_) => false,
                 }
             }
         };
@@ -13118,7 +13187,18 @@ fn open_agent_with_state(
         .unwrap_or("")
         .to_string();
     let tpath = dir.join(TRANSCRIPT);
-    let (disk, msgs) = match read_transcript(&tpath, "") {
+    let read = match read_transcript(&tpath, "") {
+        Err(_) => {
+            // Once more under the lock: the damage may have been an edit in progress.
+            let _lock = Flock::acquire(&dir.join("transcript.lock")).ok();
+            match read_transcript(&tpath, "") {
+                Err(why) => repair_transcript(&dir, &why).map(Some),
+                whole => whole,
+            }
+        }
+        whole => whole,
+    };
+    let (disk, msgs) = match read {
         Ok(None) => {
             let legacy = dir.join("transcript.json");
             if legacy.is_file() {
@@ -15654,7 +15734,8 @@ fn send_ping(dir: &Path, from: Option<&str>, text: &str) -> Result<(), String> {
         .open(&tpath)
         .map_err(why)?;
     let mut line = String::new();
-    if fs::read_to_string(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with('\n')) {
+    // By bytes: after a line cut off inside a character the file is no text any more.
+    if fs::read(&tpath).is_ok_and(|t| !t.is_empty() && !t.ends_with(b"\n")) {
         line.push('\n');
     }
     line.push_str(&json!({"role": "user", "content": text}).to_string());
@@ -23124,6 +23205,125 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "cach
             evs.contains("\"kind\":\"transcript_edit_reverted\""),
             "evs={evs}"
         );
+    }
+
+    /// An agent folder with these files, and a way to start the agent in it.
+    fn damaged_agent(tag: &str, transcript: &[u8], last_good: &[u8]) -> (TempDir, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let dir = agents_dir(&tmp.0).join("dmg");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TRANSCRIPT), transcript).unwrap();
+        if !last_good.is_empty() {
+            fs::write(dir.join(LAST_GOOD_TRANSCRIPT), last_good).unwrap();
+        }
+        (tmp, dir)
+    }
+
+    fn start_damaged(tmp: &TempDir, dir: &Path) -> Result<Vec<String>, String> {
+        let ag = open_agent(&tmp.0, dir.to_path_buf(), false, defaults(), None, false, false)?;
+        assert_eq!(
+            fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(),
+            transcript_to_jsonl(&ag.msgs),
+            "file and memory agree"
+        );
+        Ok(ag.msgs.iter().map(|m| m["content"].as_str().unwrap().to_string()).collect())
+    }
+
+    fn kept_damaged(dir: &Path) -> Vec<Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("transcript.corrupt-"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect()
+    }
+
+    fn said(texts: &[&str]) -> Vec<u8> {
+        let role = |i: usize| if i.is_multiple_of(2) { "user" } else { "assistant" };
+        let msgs: Vec<Value> = texts.iter().enumerate().map(|(i, t)| json!({"role": role(i), "content": t})).collect();
+        transcript_to_jsonl(&msgs).into_bytes()
+    }
+
+    #[test]
+    fn damaged_transcript_with_a_bad_byte_is_not_an_empty_memory() {
+        let mut raw = said(&["TASK", "on it", "and?", "done"]);
+        let at = raw.windows(5).position(|w| w == b"on it").unwrap();
+        raw[at] = 0xff;
+        let (tmp, dir) = damaged_agent("dmg-byte", &raw, &said(&["TASK"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "\u{fffd}n it", "and?", "done"]);
+        assert_eq!(kept_damaged(&dir), [raw], "the damaged file is kept");
+        let ev = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(ev.contains("transcript_autorecovered"), "{ev}");
+    }
+
+    #[test]
+    fn damaged_transcript_with_half_a_last_line_loses_only_that_line() {
+        let whole = said(&["TASK", "on it"]);
+        // Cut inside a character, as a full disk does.
+        let half = "{\"role\":\"user\",\"content\":\"caf\u{e9}".as_bytes();
+        let raw = [&whole[..], &half[..half.len() - 1]].concat();
+        let (tmp, dir) = damaged_agent("dmg-half", &raw, b"");
+        // A message sent before the agent starts again stands on its own line.
+        send_ping(&dir, None, "are you there?").unwrap();
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "are you there?"]);
+        assert_eq!(kept_damaged(&dir).len(), 1);
+    }
+
+    #[test]
+    fn damaged_transcript_falls_back_to_a_last_good_copy_that_has_more() {
+        let raw = [b"{garbage\n\xff\xfe\n".as_slice(), &said(&["NEW QUESTION"])].concat();
+        let (tmp, dir) = damaged_agent("dmg-good", &raw, &said(&["TASK", "on it", "and?"]));
+        assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it", "and?", "NEW QUESTION"]);
+        assert_eq!(kept_damaged(&dir), [raw]);
+    }
+
+    #[test]
+    fn damaged_transcript_without_anything_to_read_is_left_alone() {
+        for raw in [b"\xff\xfe\n".as_slice(), b"{\"role\":\"us"] {
+            let (tmp, dir) = damaged_agent("dmg-none", raw, b"");
+            assert!(start_damaged(&tmp, &dir).unwrap_err().contains("does not parse"));
+            assert_eq!(fs::read(dir.join(TRANSCRIPT)).unwrap(), raw, "not overwritten");
+        }
+        // No file at all is still a new agent.
+        let (tmp, dir) = damaged_agent("dmg-new", b"", b"");
+        fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+        assert!(open_agent(&tmp.0, dir, false, defaults(), None, false, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_transcript_that_cannot_be_read_is_not_an_empty_memory() {
+        // A link in a circle: it exists, and every read fails, also for root.
+        for good in [said(&["TASK", "on it"]), vec![]] {
+            let (tmp, dir) = damaged_agent("dmg-loop", b"", &good);
+            fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+            std::os::unix::fs::symlink(TRANSCRIPT, dir.join(TRANSCRIPT)).unwrap();
+            if good.is_empty() {
+                assert!(start_damaged(&tmp, &dir).is_err(), "nothing to go on from");
+                assert!(fs::symlink_metadata(dir.join(TRANSCRIPT)).unwrap().is_symlink(), "left alone");
+            } else {
+                assert_eq!(start_damaged(&tmp, &dir).unwrap(), ["TASK", "on it"]);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_transcript_of_a_running_agent_keeps_newer_messages() {
+        let tmp = TempDir::new("dmg-run");
+        let dir = tmp.0.join("agent");
+        let msgs = vec![json!({"role": "user", "content": "TASK"}), json!({"role": "assistant", "content": "on it"})];
+        let mut ag = test_agent(dir.clone(), defaults(), msgs);
+        fs::write(dir.join(LAST_GOOD_TRANSCRIPT), said(&["TASK"])).unwrap();
+        assert!(ag.save("running", None));
+        let mut raw = said(&["TASK", "on it", "NEW QUESTION"]);
+        raw.extend(b"\xff{half");
+        fs::write(dir.join(TRANSCRIPT), &raw).unwrap();
+        ag.push_msg(json!({"role": "assistant", "content": "not saved yet"}));
+        assert!(ag.save("running", None));
+        let texts: Vec<&str> = ag.msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(texts, ["TASK", "on it", "NEW QUESTION", "not saved yet"]);
+        assert_eq!(fs::read_to_string(dir.join(TRANSCRIPT)).unwrap(), transcript_to_jsonl(&ag.msgs));
+        assert_eq!(kept_damaged(&dir), [raw]);
     }
 
     #[test]
