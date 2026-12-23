@@ -3332,9 +3332,11 @@ fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value, over:
         }
         start_config(&s, state_dir)
     };
+    // `http://host/v1/` is the same server as `http://host/v1`.
+    let server = |s: Value| s["api_base"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
     let agent = with_over(start.clone());
     agent["api_key_env"] == DEFAULT_API_KEY_ENV
-        && agent["api_base"] != with_over(sender_start(root, state_dir))["api_base"]
+        && server(agent) != server(with_over(sender_start(root, state_dir)))
 }
 
 /// Replace the sender's setup by the agent's in this process and in what it starts.

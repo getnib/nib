@@ -817,6 +817,19 @@ fn y4_the_same_command_twice_keeps_its_key() {
 }
 
 #[test]
+fn z1_a_slash_at_the_end_of_the_server_is_no_other_server() {
+    let b = Box_::new("z1");
+    let (mine, seen) = server();
+    for base in [mine.clone(), format!("{mine}/")] {
+        let mut c = b.nib(&b.home(), None, &["-n", "w", "text"]);
+        c.env("NIB_MODEL", "m").env("NIB_API_BASE", base).env("NIB_API_FORMAT", "openai").env("NIB_API_KEY", "my-key");
+        c.output().unwrap();
+    }
+    let with_key: Vec<bool> = seen.lock().unwrap().iter().map(|r| r.contains("my-key")).collect();
+    assert_eq!(with_key, [true, true], "key sent with each request");
+}
+
+#[test]
 fn y5_a_typing_error_in_the_projects_config_does_not_change_the_model() {
     let b = Box_::new("y5");
     let (root, _) = advisor(&b);
