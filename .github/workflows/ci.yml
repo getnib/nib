@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [macos-14, macos-15, macos-26, macos-latest, macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -36,3 +36,14 @@ jobs:
       - if: runner.os == 'Linux'
         run: sh -n bench/compare.sh
       - run: ./target/release/nib --version
+      - name: The Intel and the Apple program, each built, looked at and started
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers; uname -m
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          for t in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --locked --target "$t"
+            f="target/$t/release/nib"
+            file "$f"; otool -l "$f" | grep -A4 -e LC_BUILD_VERSION -e LC_VERSION_MIN | grep -e minos -e version -e sdk
+          done
+          arch -x86_64 target/x86_64-apple-darwin/release/nib --version
