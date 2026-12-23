@@ -1,8 +1,13 @@
 //! Four small faults that nobody owned after 0.3.22.
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(any(unix, windows))]
+use std::process::{Command, Output};
+#[cfg(unix)]
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
