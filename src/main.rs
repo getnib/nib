@@ -14097,6 +14097,11 @@ fn run_turn_apart(
             .env("NIB_WAKE_BIN", program)
             .env_remove("NIB_AGENT");
     }
+    // Under the name this nib was called by: supervisors look for `nib.harness -n NAME`.
+    #[cfg(unix)]
+    if let Some(called) = env::args_os().next().filter(|_| recorded.is_none()) {
+        cmd.arg0(called);
+    }
     // Files, not the sender's own output: that closes when the sender ends.
     let output = |p: &Path| fs::File::create(p).map_or_else(|_| Stdio::null(), Stdio::from);
     cmd.stdout(output(&reply_file)).stderr(output(&log_file));

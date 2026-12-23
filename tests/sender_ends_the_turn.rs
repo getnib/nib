@@ -282,3 +282,19 @@ fn a_message_that_was_not_taken_is_kept_and_the_sender_hears_where() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), "SECOND");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_turn_keeps_the_name_nib_was_called_by() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("name", 2);
+    let mut sender = cmd(&root, BIN).arg0("/somewhere/nib.harness").args(["-n", "b", "work"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    assert!(until(20, || root.join("model.calls").exists()), "the model was asked");
+    let meta = std::fs::read_to_string(root.join(".nib/agents/b/meta.json")).unwrap();
+    let pid = serde_json::from_str::<serde_json::Value>(&meta).unwrap()["pid"].as_u64().unwrap();
+    assert_ne!(pid, u64::from(sender.id()), "a process of its own");
+    let called = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap().replace('\0', " ");
+    assert!(called.starts_with("/somewhere/nib.harness -n b "), "{called}");
+    assert!(sender.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
+}
