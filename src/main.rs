@@ -3287,9 +3287,8 @@ fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) 
     if name == "main" || dir.join(SERVER_FILE).exists() || !has_conversation(&dir) {
         return (start, known);
     }
-    // An agent of an older nib: its server is on no record, so the shell may name it. The shell of
-    // another agent names that agent's server.
-    let of_another = runtime_env_var("NIB_AGENT").is_some_and(|a| !a.trim().is_empty() && a != name);
+    // An agent of an older nib: its server is on no record, so its own shell may name it.
+    let of_another = foreign_shell(name);
     let recorded = fs::read_to_string(dir.join(START_FILE)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let recorded = recorded.is_some_and(|v| v["env"]["NIB_API_BASE"].is_string());
     for k in ["NIB_API_BASE", "NIB_API_FORMAT"] {
@@ -3439,15 +3438,31 @@ fn opencode_server_of_shell(cfg: &Value) -> bool {
         && !same_server(&server_of(cfg), DEFAULT_OPENCODE_GO_API_BASE)
 }
 
-/// A config file names a server for new agents and for those that got theirs from one. An agent with
-/// another origin does not move because of a line written for new work.
-fn named_for(cfg: &Value, rec: Option<&Value>) -> bool {
-    let in_file = cfg["_named_in_file"].as_bool() == Some(true) && server_of(cfg) != SERVER_CMD;
-    server_is_named(cfg) && !(in_file && rec.is_some_and(|r| r["in_file"].as_bool() != Some(true)))
+/// Does the shell this nib runs in speak for somebody else? Another agent's shell names that agent's
+/// server, and a wake comes from whatever shell its timer or the reaper has. (A wake fired by a nib
+/// up to 0.3.22 has no token and comes in the shell the agent itself ran in.)
+fn foreign_shell(name: &str) -> bool {
+    let set = |k: &str| runtime_env_var(k).filter(|v| !v.trim().is_empty());
+    set("NIB_AGENT").is_some_and(|a| a != name) || (set("NIB_WAKE_FIRE").as_deref() == Some("1") && set("NIB_WAKE_TOKEN").is_some())
+}
+
+/// A config file names a server for new agents and for those that got theirs from this very file, not
+/// for one with another origin. A foreign shell names nothing for the unnamed agent, which else
+/// follows its shell.
+fn named_for(cfg: &Value, name: &str, rec: Option<&Value>) -> bool {
+    if !server_is_named(cfg) || server_of(cfg) == SERVER_CMD {
+        return server_is_named(cfg);
+    }
+    match cfg["_named_in"].as_str() {
+        Some("shell") => !(name == "main" && cfg["_foreign_shell"].as_bool() == Some(true)),
+        Some("line") | None => true,
+        Some(file) => rec.is_none_or(|r| r["file"].as_str() == Some(file)),
+    }
 }
 
 fn server_record(cfg: &Value) -> Value {
-    json!({"in_file": cfg["_named_in_file"].as_bool() == Some(true) && server_is_named(cfg), "server": server_of(cfg), "api_base": cfg["api_base"], "api_format": cfg["api_format"], "api_key_env": cfg["api_key_env"]})
+    let file = cfg["_named_in"].as_str().filter(|f| server_is_named(cfg) && !matches!(*f, "shell" | "line"));
+    json!({"server": server_of(cfg), "api_base": cfg["api_base"], "api_format": cfg["api_format"], "api_key_env": cfg["api_key_env"], "file": file})
 }
 
 /// The server on record. A nib up to 0.3.24 wrote none down, but each turn on Sail says so.
@@ -3486,9 +3501,14 @@ fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool, as
     if other_wire {
         return Err(model_runs_elsewhere(name, asked.unwrap_or(""), DEFAULT_SAIL_API_BASE, &own));
     }
-    if named_for(cfg, rec.as_ref()) {
+    if named_for(cfg, name, rec.as_ref()) {
         if conversation && !own.is_empty() && !same_server(&own, &server_of(cfg)) {
-            eprintln!("nib: {name} moves with its conversation from {own} to {}", server_of(cfg));
+            let why = match cfg["_named_in"].as_str() {
+                Some("shell") => ", because NIB_API_BASE names it".into(),
+                Some("line") | None => String::new(),
+                Some(f) => format!(", because {f} names it"),
+            };
+            eprintln!("nib: {name} moves with its conversation from {own} to {}{why}", server_of(cfg));
         }
         return Ok(());
     }
@@ -3496,7 +3516,7 @@ fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool, as
     let Some(rec) = rec else {
         return if conversation && !opencode_server_of_shell(cfg) { Err(server_not_named(cfg, name, None)) } else { Ok(()) };
     };
-    if same_server(&own, &now) || (name == "main" && opencode_server_of_shell(cfg)) {
+    if same_server(&own, &now) || (name == "main" && cfg["_foreign_shell"].as_bool() != Some(true) && opencode_server_of_shell(cfg)) {
         return Ok(());
     }
     // Other routes than `api_base` lead to these two.
@@ -4179,7 +4199,7 @@ fn load_config_env_in(
     let mut ctx_win_explicit = false;
     let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
     let mut damaged = false;
-    let mut named_server: Option<(String, bool)> = None; // and: in a file?
+    let mut named_server: Option<(String, String)> = None; // and where: a file, "shell" or "line"
     for f in files {
         let read = fs::read_to_string(&f);
         damaged |= match &read {
@@ -4204,7 +4224,7 @@ fn load_config_env_in(
                         }
                         if let Some(b) = o.get("api_base").and_then(|b| b.as_str()).filter(|b| !b.trim().is_empty()) {
                             if !(is_init && defs["api_base"] == b) {
-                                named_server = Some((b.to_string(), true));
+                                named_server = Some((b.to_string(), f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string()));
                             }
                         }
                     }
@@ -4225,7 +4245,7 @@ fn load_config_env_in(
             c[cfg_k] = json!(val);
             if cfg_k == "api_base" {
                 c["_explicit_api_base"] = json!(true);
-                named_server = Some((val, false));
+                named_server = Some((val, "shell".into()));
             }
         }
     }
@@ -4289,17 +4309,17 @@ fn load_config_env_in(
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         if k == "api_base" && !v.trim().is_empty() {
             c["_explicit_api_base"] = json!(true);
-            named_server = val.as_str().map(|v| (v.to_string(), false));
+            named_server = val.as_str().map(|v| (v.to_string(), "line".into()));
         }
         c[k.as_str()] = val;
     }
-    if let Some((b, in_file)) = named_server {
+    if let Some((b, place)) = named_server {
         // `opencode-go/...` finds its server by its name; naming that server is no proxy.
         if same_server(&b, DEFAULT_OPENCODE_GO_API_BASE) && parse_opencode_go_model(c["model"].as_str().unwrap_or("")).is_some() {
             c["_explicit_api_base"] = json!(false);
         }
         c["_named_server"] = json!(b);
-        c["_named_in_file"] = json!(in_file);
+        c["_named_in"] = json!(place);
     }
     if max_turns_explicit {
         c["_explicit_max_turns"] = json!(true);
@@ -10364,7 +10384,7 @@ impl Agent {
             let found = damaged_config(&self.root, &self.state_dir);
             return Err(found.map_or_else(|| "a config.json could not be read at the start".into(), |(f, why)| config_damaged(&self.name, &f, &why)));
         }
-        if !self.ephemeral && !named_for(&self.cfg, rec.as_ref()) {
+        if !self.ephemeral && !named_for(&self.cfg, &self.name, rec.as_ref()) {
             let shell = opencode_server_of_shell(&self.cfg) && (own.is_none() || self.name == "main");
             if !known && !shell && (own.is_some() || self.msgs.iter().any(|m| m["role"] == "assistant")) {
                 return Err(server_not_named(&self.cfg, &self.name, own.as_deref()));
@@ -14693,6 +14713,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             _ => "-".to_string(),
         });
     }
+    // `api_base=$MYSERVER` with the variable not set names nobody.
+    parsed.over.retain(|(k, v)| k != "api_base" || !v.trim().trim_matches('"').trim().is_empty());
     Ok(parsed)
 }
 
@@ -15262,6 +15284,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     if let Some((f, why)) = damaged_config(root, &state_dir) {
         die(&config_damaged(&name, &f, &why));
     }
+    cfg["_foreign_shell"] = json!(foreign_shell(&name));
     if no_model(&cfg).is_none() {
         if let Some(why) = refusal(&mut cfg, (root, &state_dir, &dir), &name, !parsed.fresh && has_conversation(&dir), choice) {
             die(&why);
@@ -16041,6 +16064,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
     let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    let foreign = foreign_shell(&name);
     let mut restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
     let ours = |f: &Path| f.parent() == Some(&dir.join("out")) && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("restart-"));
@@ -16130,18 +16154,24 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     env::remove_var("NIB_WAKE_TOKEN");
     let not_started = |why: String, handover: Handover| -> ! {
         if is_self_wake {
-            // The wake is not used up by a shell that cannot start the agent.
-            if read_wake_state(&dir).is_none() {
+            // The wake is not used up by a shell that cannot start the agent. This start would count as
+            // a try, and after the last one the wake would be gone: so it is set anew.
+            if read_wake_state(&dir).is_none_or(|w| w.token == wake_token) {
                 let reason = task_text.trim_start_matches("[self-wake]").trim();
                 let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
                 let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
             }
-            die(&format!("{why}\nIts wake stays set"));
+            die(&format!("{why}\nIts wake stays set and comes again in 45 minutes"));
         }
         if !has_conversation(&dir) {
             die(&format!("{why}\nThe message was not sent"));
         }
-        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        // Whoever tries the same line again does not ask twice.
+        let raw = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap_or_default();
+        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok());
+        if !last.is_some_and(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c == task_text)) {
+            send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        }
         drop(handover);
         die(&format!("{why}\nThe message is kept and is read at the next start"));
     };
@@ -16151,6 +16181,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
+    cfg["_foreign_shell"] = json!(foreign);
     if let Some(why) = refusal(&mut cfg, (root, &state_dir, &dir), &name, !parsed.fresh && has_conversation(&dir), choice) {
         not_started(why, handover);
     }
@@ -16377,6 +16408,7 @@ fn start_answer(root: &Path, state_dir: &Path, name: &str, shell: bool) -> Value
     let own_root = start_root(&start, root);
     let mut cfg = load_config_in(&own_root, state_dir, &start_set(&start));
     let on_record = recorded_server(&dir);
+    cfg["_foreign_shell"] = json!(foreign_shell(name));
     if !shell && why.is_none() {
         why = refusal(&mut cfg, (&own_root, state_dir, &dir), name, has_conversation(&dir), None);
     }

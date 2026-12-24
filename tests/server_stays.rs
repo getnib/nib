@@ -141,6 +141,71 @@ fn the_shell_of_another_agent_names_no_server_for_an_old_one_and_a_wake_stays_se
     let o = h.nib(&[("NIB_MODEL", "m1"), ("NIB_WAKE_FIRE", "1")], &["-n", "w", "[self-wake] look"]);
     assert!(said(&o).contains("Its wake stays set"), "{}", said(&o));
     assert!(h.agent("wake.json").exists());
+    // Refused at its last try: set anew, not counted as used up.
+    let wake = |tries: u64| {
+        let mut w: Value = serde_json::from_str(&fs::read_to_string(h.agent("wake.json")).unwrap()).unwrap();
+        w["tries"] = json!(tries);
+        fs::write(h.agent("wake.json"), w.to_string()).unwrap();
+        w
+    };
+    let before = wake(4);
+    h.nib(&[("NIB_MODEL", "m1"), ("NIB_WAKE_FIRE", "1"), ("NIB_WAKE_TOKEN", before["token"].as_str().unwrap())], &["-n", "w", "[self-wake] look"]);
+    let after: Value = serde_json::from_str(&fs::read_to_string(h.agent("wake.json")).unwrap()).unwrap();
+    assert!(after["tries"].as_u64().unwrap_or(0) == 0 && after["token"] != before["token"], "{after}");
+    assert_eq!(after["reason"], "look");
+}
+
+#[test]
+fn a_foreign_shell_names_nothing_for_the_unnamed_agent() {
+    let (a, b, h) = (Server::new(), Server::new(), Home::new("foreign"));
+    h.nib(&[("NIB_API_BASE", &a.url), ("NIB_MODEL", "m1")], &["PRIVATE one"]);
+    a.took("");
+    let b_shell = [("NIB_API_BASE", b.url.as_str()), ("NIB_MODEL", "m1"), ("NIB_API_KEY", "key-of-b")];
+    for more in [vec![("NIB_AGENT", "boss")], vec![("NIB_WAKE_FIRE", "1"), ("NIB_WAKE_TOKEN", "t")]] {
+        let o = h.nib(&[&b_shell[..], &more].concat(), &["-n", "main", "PRIVATE next"]);
+        assert!(!a.got.lock().unwrap().join("").contains("key-of-b"));
+        assert_eq!((a.took("PRIVATE next"), b.took("")), (1, 0), "{more:?}: {}", said(&o));
+    }
+    // Its own shell moves it, and nib says so.
+    let o = h.nib(&b_shell, &["PRIVATE moved"]);
+    assert_eq!((a.took(""), b.took("PRIVATE moved")), (0, 1));
+    assert!(said(&o).contains("moves with its conversation from") && said(&o).contains("because NIB_API_BASE names it"), "{}", said(&o));
+}
+
+#[test]
+fn only_the_file_an_agent_got_its_server_from_moves_it() {
+    let (a, b, h) = (Server::new(), Server::new(), Home::new("files"));
+    let home_config = |url: &str| {
+        fs::create_dir_all(h.0.join(".config/nib")).unwrap();
+        fs::write(h.0.join(".config/nib/config.json"), json!({"api_base": url}).to_string()).unwrap();
+    };
+    h.config(&json!({"api_base": a.url}).to_string());
+    h.nib(&[], &["-n", "w", "-m", "m1", "PRIVATE one"]);
+    a.took("");
+    home_config(&b.url);
+    fs::remove_file(h.0.join(".nib/config.json")).unwrap();
+    let o = h.nib(&[], &["-n", "w", "PRIVATE two"]);
+    assert_eq!((a.took("PRIVATE two"), b.took("")), (1, 0), "{}", said(&o));
+    h.config(&json!({"api_base": b.url}).to_string());
+    let o = h.nib(&[], &["-n", "w", "PRIVATE three"]);
+    assert_eq!((a.took(""), b.took("PRIVATE three")), (0, 1), "{}", said(&o));
+    assert!(said(&o).contains(".nib/config.json names it"), "{}", said(&o));
+    // An empty address, as in `api_base=$UNSET`, names nobody and stays nowhere.
+    for _ in 0..2 {
+        let o = h.nib(&[], &["-n", "w", "api_base=", "PRIVATE four"]);
+        assert_eq!(b.took("PRIVATE four"), 1, "{}", said(&o));
+    }
+}
+
+#[test]
+fn a_refused_message_is_kept_once() {
+    let (a, h) = (Server::new(), Home::new("once"));
+    h.nib(&[("NIB_API_BASE", &a.url)], &["-n", "w", "-m", "m1", "PRIVATE one"]);
+    h.as_left_by_an_older_nib();
+    for _ in 0..3 {
+        h.nib(&[], &["-n", "w", "PRIVATE again"]);
+    }
+    assert_eq!(fs::read_to_string(h.agent("transcript.jsonl")).unwrap().matches("PRIVATE again").count(), 1);
 }
 
 #[test]
