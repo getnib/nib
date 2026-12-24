@@ -3117,6 +3117,23 @@ fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathB
     }
 }
 
+/// One run in the home folder makes `~/.nib`, and every project below it then shares that agent and
+/// its commands run in the home folder. Said at the start, because nothing else shows it.
+fn home_root_notice(root: &Path, cwd: &Path, home: Option<&Path>, chosen: bool) -> Option<String> {
+    if chosen || !home.is_some_and(|h| same_path(h, root)) || same_path(cwd, root) {
+        return None;
+    }
+    let (r, c) = (root.display(), cwd.display());
+    Some(format!("nib: using {r}/.nib, so commands run in {r}, not in {c}. For an agent of its own here: mkdir {c}/.nib"))
+}
+
+fn say_home_root(root: &Path, cwd: &Path) {
+    let chosen = ["NIB_ROOT", "AGENTS_ROOT", "NIB_STATE_DIR"].iter().any(|k| runtime_env_var(k).is_some_and(|v| !v.trim().is_empty()));
+    if let Some(s) = home_root_notice(root, cwd, home_dir().as_deref(), chosen) {
+        eprintln!("{s}");
+    }
+}
+
 fn find_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_root_with(&cwd, &runtime_env_var)
@@ -14858,6 +14875,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    say_home_root(root, &launch_cwd);
     // Issue #85 + 2026-12-23: interactive mode creates the agent dir too, so it needs the same
     // name guards as a task (foreign box, foreign effort home, copied dir).
     let dir = agents_dir_in(&state_dir).join(&name);
@@ -15596,6 +15614,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    say_home_root(root, &launch_cwd);
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
@@ -19308,6 +19327,17 @@ print(json.dumps(out))
         let ant_req = rx.recv().unwrap();
         assert!(oai_req.1.get("tools").is_none());
         assert!(ant_req.1.get("tools").is_none());
+    }
+
+    #[test]
+    fn a_project_below_the_home_folder_is_told_where_commands_run() {
+        let (home, shop) = (Path::new("/home/ana"), Path::new("/home/ana/shop"));
+        let said = home_root_notice(home, shop, Some(home), false).unwrap();
+        assert!(said.contains("commands run in /home/ana, not in /home/ana/shop"), "{said}");
+        assert_eq!(home_root_notice(home, home, Some(home), false), None, "started in the home folder itself");
+        assert_eq!(home_root_notice(shop, &shop.join("src"), Some(home), false), None, "a project with its own .nib");
+        assert_eq!(home_root_notice(home, shop, Some(home), true), None, "NIB_ROOT was chosen on purpose");
+        assert_eq!(home_root_notice(home, shop, None, false), None);
     }
 
     #[test]
