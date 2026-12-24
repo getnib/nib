@@ -15,6 +15,7 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with an entry made during the run about full memory, marked 01:40Z in the file (a try that ends because the tool's own programs filled the memory counts, for all three tools): `ffb435a1f05101ebe7da7f1d43cb5bbee395da8e88554162bfad810858edaa88`
 - the rule with an entry about another pause of new starts, 01:20 to 01:35 UTC, because the machine was overloaded: `185afc3cffdc36c44aef6dc20419ee48b318d1e4ff610f657eb7912acf5cf8ed`
 - the rule with an entry about a short stop of new starts, 05:57 to 05:58 UTC on 2026-12-24, and one try of OpenCode that is run again because OpenCode was killed before it had written 1,000 tokens (the rule said so before the start): `4f77db6db4a002d397711693188fa2508ae9ea7a2ea64dd6bb3ff0c4bec6c258`
+- the rule with four entries of 2026-12-24, marked 06:11Z in the file (a tool killed at the start in all three starts has not solved the task; whether a try is void never depends on its result; who saw results early; the program that repeats tries prints no grades): `d142a071b7b9617485b965b15ec002a9fe56c307acff79c393070412a07de0cb`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
