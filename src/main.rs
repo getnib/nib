@@ -3439,8 +3439,15 @@ fn opencode_server_of_shell(cfg: &Value) -> bool {
         && !same_server(&server_of(cfg), DEFAULT_OPENCODE_GO_API_BASE)
 }
 
+/// A config file names a server for new agents and for those that got theirs from one. An agent with
+/// another origin does not move because of a line written for new work.
+fn named_for(cfg: &Value, rec: Option<&Value>) -> bool {
+    let in_file = cfg["_named_in_file"].as_bool() == Some(true) && server_of(cfg) != SERVER_CMD;
+    server_is_named(cfg) && !(in_file && rec.is_some_and(|r| r["in_file"].as_bool() != Some(true)))
+}
+
 fn server_record(cfg: &Value) -> Value {
-    json!({"server": server_of(cfg), "api_base": cfg["api_base"], "api_format": cfg["api_format"], "api_key_env": cfg["api_key_env"]})
+    json!({"in_file": cfg["_named_in_file"].as_bool() == Some(true) && server_is_named(cfg), "server": server_of(cfg), "api_base": cfg["api_base"], "api_format": cfg["api_format"], "api_key_env": cfg["api_key_env"]})
 }
 
 /// The server on record. A nib up to 0.3.24 wrote none down, but each turn on Sail says so.
@@ -3469,11 +3476,12 @@ fn has_conversation(dir: &Path) -> bool {
 /// Keep the agent in `dir` on its server. An `Err` says why it must not start: its conversation would
 /// go to a server nobody named.
 fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool) -> Result<(), String> {
-    if server_is_named(cfg) {
+    let rec = recorded_server(dir);
+    if named_for(cfg, rec.as_ref()) {
         return Ok(());
     }
     let now = server_of(cfg);
-    let Some(rec) = recorded_server(dir) else {
+    let Some(rec) = rec else {
         return if conversation && !opencode_server_of_shell(cfg) { Err(server_not_named(cfg, name, None)) } else { Ok(()) };
     };
     let own = rec["server"].as_str().unwrap_or("").to_string();
@@ -4070,7 +4078,7 @@ fn load_config_env_in(
     let mut ctx_win_explicit = false;
     let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
     let mut damaged = false;
-    let mut named_server: Option<String> = None;
+    let mut named_server: Option<(String, bool)> = None; // and: in a file?
     for f in files {
         let read = fs::read_to_string(&f);
         damaged |= match &read {
@@ -4095,7 +4103,7 @@ fn load_config_env_in(
                         }
                         if let Some(b) = o.get("api_base").and_then(|b| b.as_str()).filter(|b| !b.trim().is_empty()) {
                             if !(is_init && defs["api_base"] == b) {
-                                named_server = Some(b.to_string());
+                                named_server = Some((b.to_string(), true));
                             }
                         }
                     }
@@ -4116,7 +4124,7 @@ fn load_config_env_in(
             c[cfg_k] = json!(val);
             if cfg_k == "api_base" {
                 c["_explicit_api_base"] = json!(true);
-                named_server = Some(val);
+                named_server = Some((val, false));
             }
         }
     }
@@ -4180,16 +4188,17 @@ fn load_config_env_in(
         let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         if k == "api_base" && !v.trim().is_empty() {
             c["_explicit_api_base"] = json!(true);
-            named_server = val.as_str().map(String::from);
+            named_server = val.as_str().map(|v| (v.to_string(), false));
         }
         c[k.as_str()] = val;
     }
-    if let Some(b) = named_server {
+    if let Some((b, in_file)) = named_server {
         // `opencode-go/...` finds its server by its name; naming that server is no proxy.
         if same_server(&b, DEFAULT_OPENCODE_GO_API_BASE) && parse_opencode_go_model(c["model"].as_str().unwrap_or("")).is_some() {
             c["_explicit_api_base"] = json!(false);
         }
         c["_named_server"] = json!(b);
+        c["_named_in_file"] = json!(in_file);
     }
     if max_turns_explicit {
         c["_explicit_max_turns"] = json!(true);
@@ -10247,15 +10256,16 @@ impl Agent {
         if self.server.as_deref().is_some_and(|s| same_server(s, &now)) {
             return Ok(());
         }
-        if !self.ephemeral && !server_is_named(&self.cfg) {
-            let own = self.server.clone().or_else(|| recorded_server(&self.dir)?["server"].as_str().map(String::from));
-            let known = own.as_deref().is_some_and(|s| same_server(s, &now));
+        let rec = recorded_server(&self.dir).filter(|_| !self.ephemeral);
+        let own = self.server.clone().or_else(|| rec.as_ref()?["server"].as_str().map(String::from));
+        let known = own.as_deref().is_some_and(|s| same_server(s, &now));
+        if !self.ephemeral && !named_for(&self.cfg, rec.as_ref()) {
             let shell = opencode_server_of_shell(&self.cfg) && (own.is_none() || self.name == "main");
             if !known && !shell && (own.is_some() || self.msgs.iter().any(|m| m["role"] == "assistant")) {
                 return Err(server_not_named(&self.cfg, &self.name, own.as_deref()));
             }
         }
-        if !self.ephemeral {
+        if !self.ephemeral && !(known && self.dir.join(SERVER_FILE).exists()) {
             write_atomic(&self.dir.join(SERVER_FILE), &server_record(&self.cfg).to_string());
         }
         self.server = Some(now);

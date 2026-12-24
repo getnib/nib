@@ -203,4 +203,14 @@ fn a_server_in_providers_txt_gets_its_own_models_also_without_its_key() {
         assert!(!a.got.lock().unwrap().join("").contains("other-key"), "{env:?}");
         assert_eq!(a.took("PRIVATE"), 1, "{env:?}: {}", said(&o));
     }
+    // A server in a config file, written for new work, does not move an agent that never had one from there.
+    let b = Server::new();
+    h.config(&json!({"api_base": b.url}).to_string());
+    for _ in 0..2 {
+        let o = h.nib(&[("MYLAB_KEY", "k")], &["-n", "w0", "PRIVATE again"]);
+        assert_eq!((a.took("PRIVATE again"), b.took("")), (1, 0), "{}", said(&o));
+        assert!(said(&o).contains("stays on its server"), "{}", said(&o));
+    }
+    h.nib(&[], &["-n", "new", "-m", "m1", "PRIVATE new"]);
+    assert_eq!((a.took(""), b.took("PRIVATE new")), (0, 1));
 }
