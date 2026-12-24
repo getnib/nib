@@ -12896,7 +12896,34 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
     open_ephemeral_agent_with_state(root, &root.join(".nib"), dir, cfg)
 }
 
+/// No key for this model: nib would call api.openai.com, whose answer names the wrong key and account.
+fn missing_key(cfg: &Value, has_env: &dyn Fn(&str) -> bool) -> Option<String> {
+    let key_env = cfg["api_key_env"].as_str().unwrap_or("");
+    let by_default = cfg["api_base"].as_str() == Some(DEFAULT_API_BASE)
+        && cfg["_explicit_api_base"].as_bool() != Some(true)
+        && parse_model_cmd(&cfg["model_cmd"]).is_none();
+    let model = cfg["model"].as_str().unwrap_or("");
+    if !by_default || parse_opencode_go_model(model).is_some() {
+        return None;
+    }
+    // A key under a name of the user's own may belong to any model.
+    let of_a_provider = PROVIDER_ENVS.iter().any(|(e, _, _)| *e == key_env);
+    let hint = provider_hint_env(model);
+    if has_env(key_env) && (!of_a_provider || hint.is_none() || hint == Some(key_env)) {
+        return None;
+    }
+    Some(match hint {
+        Some(h) => format!("model {model} needs {h}, which is not set: export {h}=..."),
+        None => format!("no API key is set for model {model}. For a local model set its address, for example NIB_API_BASE=http://localhost:11434/v1"),
+    })
+}
+
 fn check_model_configured(cfg: &Value) {
+    if let Some(why) = missing_key(cfg, &|k| runtime_env_var(k).is_some_and(|v| !v.is_empty())) {
+        if !cfg["model"].as_str().unwrap_or("").is_empty() {
+            die(&why);
+        }
+    }
     if cfg["model"].as_str().unwrap_or("").is_empty()
         && parse_model_cmd(&cfg["model_cmd"]).is_none()
     {
@@ -18220,6 +18247,38 @@ print(json.dumps(out))
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_model_without_its_key_names_the_key() {
+        let ask = |model: &str, set: &[&str], more: Value| {
+            let mut cfg = json!({"model": model, "api_base": DEFAULT_API_BASE, "api_key_env": DEFAULT_API_KEY_ENV, "api_format": ""});
+            for (k, v) in more.as_object().unwrap() {
+                cfg[k] = v.clone();
+            }
+            let has = |k: &str| set.contains(&k);
+            resolve_provider_with(&mut cfg, &has, &[]);
+            missing_key(&cfg, &has)
+        };
+        let none = json!({});
+        assert!(ask("claude-sonnet-5-5", &[], none.clone()).unwrap().contains("needs ANTHROPIC_API_KEY"));
+        assert!(ask("claude-sonnet-5-5", &["OPENAI_API_KEY"], none.clone()).unwrap().contains("needs ANTHROPIC_API_KEY"));
+        assert!(ask("gpt-6.2-astra", &[], none.clone()).unwrap().contains("needs OPENAI_API_KEY"));
+        assert!(ask("qwen3:8b", &[], none.clone()).unwrap().contains("NIB_API_BASE"));
+        for (model, set) in [
+            ("claude-sonnet-5-5", "ANTHROPIC_API_KEY"),
+            ("gpt-6.2-astra", "OPENAI_API_KEY"),
+            ("claude-sonnet-5-5", "OPENROUTER_API_KEY"),
+            ("my-model", "OPENAI_API_KEY"),
+            ("gpt-6.2-astra", "NIB_API_KEY"),
+        ] {
+            assert_eq!(ask(model, &[set], none.clone()), None, "{model} {set}");
+        }
+        assert_eq!(ask("gpt-6.2-astra", &["MINE"], json!({"api_key_env": "MINE"})), None);
+        assert_eq!(ask("qwen3:8b", &[], json!({"api_base": "http://localhost:11434/v1"})), None);
+        assert_eq!(ask("gpt-6.2-astra", &[], json!({"_explicit_api_base": true})), None);
+        assert_eq!(ask("deepseek-ai/DeepSeek-V4.1-Flash-1214", &[], none.clone()), None);
+        assert_eq!(ask("opencode-go/deepseek-v4.1-flash", &[], none), None);
     }
 
     #[test]
