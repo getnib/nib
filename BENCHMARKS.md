@@ -25,6 +25,7 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with three entries of 2026-12-24, 09:18 UTC (the cause of a standstill that OpenCode has at its first start; one try of OpenCode that was silent until its time limit counts as it is, and the page will also give the verdict as if it had been solved): `36e117bc3d3d976ec74ac97ece1a8b9293e2f9185b83cdf1749c50da502d224e`
 - the rule with three entries of 2026-12-24, 09:22 UTC (five of our agents had read the interim totals of all three tools, with 44 tries still open; from then on one agent that does not know them decides alone whether a try is void; how the time limits work): `dd9d546aaab2996698db370c6c82b907f9371a235e5f2aeaaf6351f919bde7be`
 - the rule with two entries of 2026-12-24, 09:28 UTC (one more early look at results; the agent that now decides alone on void tries also checks the numbers, so for each try it declares void the page will also give the verdict with that try counted): `b1bc4ee0b7990bab4a9a1fdafa0a3c825a625405727d2b71a87f63f0d80ef17e`
+- the rule with two entries of 2026-12-24, 10:03 UTC (one more try of Claude Code is void and is repeated, because the tool could not be installed on the machine and never started; the repeat of the try voided at 08:15 counts): `2c372e7e177fa20844a3248b30d81a1820f012f9e60694b3d3c6fdac8973ee75`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
