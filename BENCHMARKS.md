@@ -4,12 +4,12 @@
 
 A comparison of `nib`, OpenCode and Claude Code is being run: the same 29 Terminal-Bench 4.1 tasks, the same model, two tries each. The rule that decides it was written down before the start. The result will be published here whatever it says.
 
-So that you can check later that the rule was not changed to fit the result, here are SHA-256 checksums, published on 2026-12-23 while the run was going and before anybody counted its result:
+So that you can check later that the rule was not changed to fit the result, here are SHA-256 checksums, published from 2026-12-23 on, while the run was going and before anybody counted its result:
 
 - the rule as it was before the start: `9cd6de06a69880f086e00bea6df57c3a4cdb62c7d241fc798087f262912a34a9`
 - the rule with the entries made during the run, 23:31 UTC: `59db052e81cbf4a17112c374f648d367380692a96b4400d2098058f66c91832d`
 - the script that counts and decides: `ca9e65139b8b1a91f66d1ca9df1a1ac2f68112588cbd5c956e53b8d6bb4971c6`
-- the rule with further entries, 23:52 UTC (when our Claude Code result counts as near its published one, and a correction about the order of the tries): `e52f5030227a1c9e9cdc853ded74f192c1e94a0dc8a3e92dd4cf9615ff596ec4`
+- the rule with further entries, 23:49 UTC (when our Claude Code result counts as near its published one, and a correction about the order of the tries): `e52f5030227a1c9e9cdc853ded74f192c1e94a0dc8a3e92dd4cf9615ff596ec4`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
