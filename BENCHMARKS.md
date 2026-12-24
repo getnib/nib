@@ -22,6 +22,7 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with a corrected time in those two entries, 07:57 UTC: `2acf56eb9838c7cf5cdbb0ad6b644c5d85f9d3565b2c3173887bf1dae491c42b`
 - the rule with four entries of 2026-12-24, 08:15 UTC (a fifth fault of our translators; one more try of Claude Code is void because of it and is repeated. Two of our agents knew the result of that try before they decided, so the page will also give the verdict with it counted): `35c709bbef3c322bee6175e09d93b2beb64b108db3a496cfbb884467b84f2c7c`
 - the rule with a correction of those entries, 08:20 UTC (what `nib` does when it meets the same refusal; an agent who did not know the result checked the decision): `cf25ca67212ea61a778d8315f36b4a57704634cec523b07ddbcde716f9d5f81d`
+- the rule with three entries of 2026-12-24, 09:18 UTC (the cause of a standstill that OpenCode has at its first start; one try of OpenCode that was silent until its time limit counts as it is, and the page will also give the verdict as if it had been solved): `36e117bc3d3d976ec74ac97ece1a8b9293e2f9185b83cdf1749c50da502d224e`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
