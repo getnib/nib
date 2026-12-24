@@ -60,6 +60,18 @@ pub(crate) fn http_agent() -> ureq::AgentBuilder {
     }
 }
 
+/// For requests that carry a conversation or a key: a redirect is an answer, never followed.
+fn model_http(timeout: Duration) -> ureq::Agent {
+    http_agent().timeout(timeout).redirects(0).build()
+}
+
+fn redirected(r: &ureq::Response) -> Option<String> {
+    (300..400).contains(&r.status()).then(|| {
+        let to = r.header("location").unwrap_or("another address");
+        format!("HTTP {}: {} redirects to {to}; nib does not follow. If that is the right server, name it: api_base=URL", r.status(), r.get_url())
+    })
+}
+
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 fn is_global_cancelled() -> bool {
@@ -3270,6 +3282,28 @@ fn sender_start(root: &Path, state_dir: &Path) -> Value {
 /// (`NIB_AGENT`) never gives its project or launcher away: they describe that agent.
 /// The unnamed agent `main` always follows the shell it is used from.
 fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) -> (Value, Known) {
+    let (mut start, known) = agent_start_by_model(root, state_dir, name, choice);
+    let dir = agents_dir_in(state_dir).join(name);
+    if name == "main" || dir.join(SERVER_FILE).exists() || !has_conversation(&dir) {
+        return (start, known);
+    }
+    // An agent of an older nib: its server is on no record, so its own shell may name it.
+    let of_another = foreign_shell(name);
+    let recorded = fs::read_to_string(dir.join(START_FILE)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let recorded = recorded.is_some_and(|v| v["env"]["NIB_API_BASE"].is_string());
+    for k in ["NIB_API_BASE", "NIB_API_FORMAT"] {
+        if recorded {
+            break;
+        }
+        match runtime_env_var(k).filter(|v| !v.trim().is_empty() && !of_another) {
+            Some(v) if k == "NIB_API_BASE" || start["env"]["NIB_API_BASE"].is_string() => start["env"][k] = json!(v),
+            _ => drop(start["env"].as_object_mut().map(|e| e.remove(k))),
+        }
+    }
+    (start, known)
+}
+
+fn agent_start_by_model(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) -> (Value, Known) {
     let dir = agents_dir_in(state_dir).join(name);
     let model_of = |s: &Value| start_config(s, state_dir)["model"].as_str().unwrap_or("").to_string();
     let parent_root = || {
@@ -3284,8 +3318,13 @@ fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) 
         let bare = load_config_env_in(Path::new(""), Path::new(""), None, &[("model".into(), json!(last).to_string())], &|k| {
             (!START_ENV.contains(&k)).then(|| runtime_env_var(k)).flatten().filter(|v| !v.is_empty())
         });
-        for k in START_SET {
-            own["set"][k] = bare[k].clone();
+        // A Sail name on a server of one's own says nothing: only the record does.
+        if !by_name || recorded_server(&dir).is_some_and(|r| r["server"].as_str().is_some_and(|s| same_server(s, &server_of(&bare)))) {
+            for k in START_SET {
+                own["set"][k] = bare[k].clone();
+            }
+        } else {
+            own["set"] = json!({"model": last});
         }
         (own, if by_name { Known::ByName } else { Known::Unknown })
     };
@@ -3358,12 +3397,260 @@ fn agent_start(root: &Path, state_dir: &Path, name: &str, choice: Option<&str>) 
     not_known(own)
 }
 
-/// The first config file of this project that exists and does not parse.
-fn damaged_config(root: &Path, state_dir: &Path) -> Option<PathBuf> {
+/// The server an agent talks to, in its own folder, written before its first request. Its conversation
+/// goes there until somebody names another one: `api_base=` on the command line, `NIB_API_BASE` in the
+/// setup it was created with, or a config file. A provider key, a model name or nib's default name none.
+const SERVER_FILE: &str = "server.json";
+/// Instead of a server: the requests go to the program in `model_cmd`.
+const SERVER_CMD: &str = "model_cmd";
+
+fn same_server(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    plain(a) == plain(b)
+}
+
+/// Where a request with this config goes.
+fn server_of(cfg: &Value) -> String {
+    if parse_model_cmd(&cfg["model_cmd"]).is_some() {
+        return SERVER_CMD.into();
+    }
+    let proxy = cfg["_explicit_api_base"].as_bool() == Some(true)
+        || runtime_env_var("NIB_API_BASE").is_some_and(|s| !s.trim().is_empty());
+    let by_name = parse_opencode_go_model(cfg["model"].as_str().unwrap_or("")).is_some();
+    if cfg["api_format"].as_str() != Some("sail") && !proxy && by_name {
+        return resolve_opencode_go_target().map_or_else(|_| DEFAULT_OPENCODE_GO_API_BASE.into(), |t| t.0);
+    }
+    cfg["api_base"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string()
+}
+
+/// Has somebody named the server this config leads to? A program in `model_cmd` is always somebody's
+/// choice.
+fn server_is_named(cfg: &Value) -> bool {
+    let now = server_of(cfg);
+    now == SERVER_CMD || cfg["_named_server"].as_str().is_some_and(|n| same_server(n, &now))
+}
+
+/// A router or another server for OpenCode Go than its own, named in this shell. Like `NIB_API_BASE`
+/// there, it counts for an agent whose server is on no record.
+fn opencode_server_of_shell(cfg: &Value) -> bool {
+    parse_opencode_go_model(cfg["model"].as_str().unwrap_or("")).is_some()
+        && cfg["_explicit_api_base"].as_bool() != Some(true)
+        && !same_server(&server_of(cfg), DEFAULT_OPENCODE_GO_API_BASE)
+}
+
+/// Does the shell this nib runs in speak for somebody else? Another agent's shell names that agent's
+/// server, and a wake comes from whatever shell its timer or the reaper has. (A wake fired by a nib
+/// up to 0.3.22 has no token and comes in the shell the agent itself ran in.)
+fn foreign_shell(name: &str) -> bool {
+    let set = |k: &str| runtime_env_var(k).filter(|v| !v.trim().is_empty());
+    set("NIB_AGENT").is_some_and(|a| a != name) || (set("NIB_WAKE_FIRE").as_deref() == Some("1") && set("NIB_WAKE_TOKEN").is_some())
+}
+
+/// A config file names a server for new agents and for those that got theirs from this very file, not
+/// for one with another origin. A foreign shell names nothing for the unnamed agent, which else
+/// follows its shell.
+fn named_for(cfg: &Value, name: &str, rec: Option<&Value>) -> bool {
+    if !server_is_named(cfg) || server_of(cfg) == SERVER_CMD {
+        return server_is_named(cfg);
+    }
+    match cfg["_named_in"].as_str() {
+        Some("shell") => !(name == "main" && cfg["_foreign_shell"].as_bool() == Some(true)),
+        Some("line") | None => true,
+        Some(file) => rec.is_none_or(|r| r["file"].as_str() == Some(file)),
+    }
+}
+
+fn server_record(cfg: &Value) -> Value {
+    let file = cfg["_named_in"].as_str().filter(|f| server_is_named(cfg) && !matches!(*f, "shell" | "line"));
+    json!({"server": server_of(cfg), "api_base": cfg["api_base"], "api_format": cfg["api_format"], "api_key_env": cfg["api_key_env"], "file": file})
+}
+
+/// The server on record. A nib up to 0.3.24 wrote none down, but each turn on Sail says so.
+fn recorded_server(dir: &Path) -> Option<Value> {
+    let file = fs::read_to_string(dir.join(SERVER_FILE)).ok();
+    if let Some(r) = file.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|r| r["server"].is_string()) {
+        return Some(r);
+    }
+    let last = last_event(dir, |e| e["kind"] == "assistant")?;
+    (last["cost_basis"] == "sail_flex").then(|| {
+        json!({"server": DEFAULT_SAIL_API_BASE, "api_base": DEFAULT_SAIL_API_BASE, "api_format": "sail", "api_key_env": SAIL_API_KEY_ENV})
+    })
+}
+
+/// Is there something in this folder that must not go to just any server? A file that cannot be read
+/// counts, nib's own lines do not.
+fn has_conversation(dir: &Path) -> bool {
+    match fs::read(dir.join(TRANSCRIPT)) {
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+        Ok(raw) => String::from_utf8_lossy(&raw).lines().filter(|l| !l.trim().is_empty()).any(|l| {
+            serde_json::from_str::<Value>(l).map_or(true, |m| m["role"] != "system" && (m["role"] != "user" || is_from_others(&m)))
+        }),
+    }
+}
+
+/// Keep the agent in `dir` on its server. An `Err` says why it must not start: its conversation would
+/// go to a server nobody named.
+fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool, asked: Option<&str>) -> Result<(), String> {
+    let rec = recorded_server(dir);
+    let own = rec.as_ref().and_then(|r| r["server"].as_str()).unwrap_or("").to_string();
+    // `-m sail/...` on a server that so far spoke another language.
+    let other_wire = asked.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("sail/"))
+        && rec.as_ref().is_some_and(|r| r["api_format"] != "sail")
+        && !same_server(&own, DEFAULT_SAIL_API_BASE)
+        && same_server(&own, &server_of(cfg));
+    if other_wire {
+        return Err(model_runs_elsewhere(name, asked.unwrap_or(""), DEFAULT_SAIL_API_BASE, &own));
+    }
+    if named_for(cfg, name, rec.as_ref()) {
+        if conversation && !own.is_empty() && !same_server(&own, &server_of(cfg)) {
+            let why = match cfg["_named_in"].as_str() {
+                Some("shell") => ", because NIB_API_BASE names it".into(),
+                Some("line") | None => String::new(),
+                Some(f) => format!(", because {f} names it"),
+            };
+            eprintln!("nib: {name} moves with its conversation from {own} to {}{why}", server_of(cfg));
+        }
+        return Ok(());
+    }
+    let now = server_of(cfg);
+    let Some(rec) = rec else {
+        return if conversation && !opencode_server_of_shell(cfg) { Err(server_not_named(cfg, name, None)) } else { Ok(()) };
+    };
+    if same_server(&own, &now) || (name == "main" && cfg["_foreign_shell"].as_bool() != Some(true) && opencode_server_of_shell(cfg)) {
+        return Ok(());
+    }
+    // Other routes than `api_base` lead to these two.
+    if own == SERVER_CMD || !rec["api_base"].as_str().is_some_and(|b| same_server(b, &own)) {
+        return Err(server_not_named(cfg, name, Some(&own)));
+    }
+    // The agent stays on its server; a model that only another provider has would fail there.
+    if let Some((m, home)) = asked.and_then(|m| Some((m, home_of_model(m)?))).filter(|(_, h)| !same_server(h, &own)) {
+        let provider = |s: &str| PROVIDER_ENVS.iter().any(|(e, b, _)| *e != "OPENROUTER_API_KEY" && same_server(b, s)) || same_server(s, DEFAULT_SAIL_API_BASE);
+        if provider(&own) || parse_opencode_go_model(m).is_some() || m.trim().to_ascii_lowercase().starts_with("sail/") {
+            return Err(model_runs_elsewhere(name, m, home, &own));
+        }
+    }
+    if rec["api_key_env"] == DEFAULT_API_KEY_ENV && runtime_env_var(DEFAULT_API_KEY_ENV).is_some_and(|k| !k.is_empty()) {
+        eprintln!("nib: the {DEFAULT_API_KEY_ENV} here is not sent to {own} (if it is the right key, name the server: api_base={own})");
+        env::remove_var(DEFAULT_API_KEY_ENV);
+    }
+    if same_server(&now, DEFAULT_API_BASE) {
+        eprintln!("nib: {name} stays on its server {own}"); // nib's default is no advice
+    } else {
+        eprintln!("nib: {name} stays on its server {own}; to move it with its conversation to {now}, add api_base={now}");
+    }
+    for k in ["api_base", "api_format", "api_key_env"] {
+        cfg[k] = rec[k].clone();
+    }
+    cfg["_explicit_api_base"] = json!(true);
+    Ok(())
+}
+
+/// The provider that alone runs a model of this name.
+fn home_of_model(model: &str) -> Option<&'static str> {
+    if parse_opencode_go_model(model).is_some() {
+        return Some(DEFAULT_OPENCODE_GO_API_BASE);
+    }
+    if sail_route(model).is_some() {
+        return Some(DEFAULT_SAIL_API_BASE);
+    }
+    let hint = provider_hint_env(model).filter(|h| *h != "OPENROUTER_API_KEY")?;
+    PROVIDER_ENVS.iter().find(|(e, _, _)| *e == hint).map(|(_, b, _)| *b)
+}
+
+/// Every reason not to start this agent, in one place: a config file that cannot be read, no model, a
+/// server nobody named, no key. `asked` is the model on this command line. Settles the server in `cfg`.
+fn refusal(cfg: &mut Value, dirs: (&Path, &Path, &Path), name: &str, conversation: bool, asked: Option<&str>) -> Option<String> {
+    let (root, state_dir, dir) = dirs;
+    if let Some((f, why)) = damaged_config(root, state_dir) {
+        return Some(config_damaged(name, &f, &why));
+    }
+    if let Some(why) = no_model(cfg) {
+        return Some(why.into());
+    }
+    if let Err(why) = settle_server(cfg, dir, name, conversation, asked) {
+        return Some(why);
+    }
+    missing_key(cfg, &|k| runtime_env_var(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// No key for this model: the answer of a provider would name the wrong key and account.
+fn missing_key(cfg: &Value, has_env: &dyn Fn(&str) -> bool) -> Option<String> {
+    if parse_model_cmd(&cfg["model_cmd"]).is_some() {
+        return None;
+    }
+    let model = cfg["model"].as_str().unwrap_or("");
+    let server = server_of(cfg);
+    let key_env = cfg["api_key_env"].as_str().unwrap_or("");
+    let needs = |k: &str| Some(format!("model {model} needs {k}, which is not set: export {k}=..."));
+    if PROVIDER_ENVS.iter().any(|(e, b, _)| *e == key_env && same_server(b, &server)) {
+        return if has_env(key_env) { None } else { needs(key_env) };
+    }
+    // nib's default server, and nobody named it.
+    if !same_server(&server, DEFAULT_API_BASE) || server_is_named(cfg) || !matches!(key_env, "" | DEFAULT_API_KEY_ENV) {
+        return None;
+    }
+    match provider_hint_env(model) {
+        Some("OPENAI_API_KEY") if has_env(DEFAULT_API_KEY_ENV) => None,
+        Some(h) => needs(h),
+        None if has_env(DEFAULT_API_KEY_ENV) => None,
+        None => Some(format!("no API key is set for model {model}. For a local model name its address, for example NIB_API_BASE=http://localhost:11434/v1")),
+    }
+}
+
+/// What this agent's tools start works with the same server, also when it was named on the command line.
+fn hand_down_server(cfg: &Value) {
+    if cfg["_explicit_api_base"].as_bool() != Some(true) || runtime_env_var("NIB_API_BASE").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    for (var, key) in [("NIB_API_BASE", "api_base"), ("NIB_API_FORMAT", "api_format")] {
+        if let Some(v) = cfg[key].as_str().filter(|v| !v.is_empty()) {
+            env::set_var(var, v);
+        }
+    }
+}
+
+fn called(name: &str) -> String {
+    if name == "main" { "nib".into() } else { format!("nib -n {name}") }
+}
+
+fn model_runs_elsewhere(name: &str, model: &str, home: &str, own: &str) -> String {
+    format!("agent {name} is not started: model {model} runs at {home}, and this conversation went to {own} so far. To move it there with its conversation:\n  {} -m {model} api_base={home} \"go on\"\n", called(name))
+}
+
+/// Shows the agent, its server so far, the server it would take now, and the line that settles it.
+fn server_not_named(cfg: &Value, name: &str, before: Option<&str>) -> String {
+    let now = server_of(cfg);
+    let so_far = match before {
+        Some(SERVER_CMD) => "so far a program (model_cmd) answered it".into(),
+        Some(b) => format!("so far it went to {b}"),
+        None => "the older nib did not write down where it went so far".to_string(),
+    };
+    let key = cfg["api_key_env"].as_str().unwrap_or("");
+    let why = if key != DEFAULT_API_KEY_ENV && runtime_env_var(key).is_some_and(|k| !k.is_empty()) {
+        format!("because {key} is set")
+    } else {
+        "by default".into()
+    };
+    let model = cfg["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("MODEL");
+    format!("agent {name} is not started: its conversation would go to {now} ({why}), and nobody has named that server for it; {so_far}. Name the right one once, then it stays. If {now} is right:\n  {} -m {model} api_base={now} \"go on\"\nIf not, put the right address there", called(name))
+}
+
+/// The first config file of this project that is there and cannot be used, and why.
+fn damaged_config(root: &Path, state_dir: &Path) -> Option<(PathBuf, String)> {
     let home = home_dir().map(|h| h.join(".config/nib/config.json"));
     let files = [home, Some(root.join(".nib/config.json")), Some(state_dir.join("config.json"))];
-    files.into_iter().flatten().find(|f| {
-        fs::read(f).is_ok_and(|raw| serde_json::from_slice::<Value>(&raw).is_err())
+    files.into_iter().flatten().find_map(|f| {
+        let why = match fs::read(&f) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => e.to_string(),
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+                Ok(v) if v.is_object() => return None,
+                Ok(_) => "it is no JSON object".into(),
+                Err(e) => e.to_string(),
+            },
+        };
+        Some((f, why))
     })
 }
 
@@ -3381,27 +3668,29 @@ fn key_is_for_another_server(root: &Path, state_dir: &Path, start: &Value, over:
     if runtime_env_var(DEFAULT_API_KEY_ENV).is_none_or(|k| k.is_empty()) {
         return false;
     }
-    let with_over = |mut s: Value| {
-        for (k, v) in over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())) {
+    let with_over = |mut s: Value, but: &str| {
+        for (k, v) in over.iter().filter(|(k, _)| START_SET.contains(&k.as_str()) && k != but) {
             s["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
         }
         start_config(&s, state_dir)
     };
     // `http://host/v1/` is the same server as `http://host/v1`.
     let server = |s: Value| s["api_base"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
-    let agent = with_over(start.clone());
-    agent["api_key_env"] == DEFAULT_API_KEY_ENV
-        && server(agent) != server(with_over(sender_start(root, state_dir)))
+    let agent = with_over(start.clone(), "");
+    let sender = sender_start(root, state_dir);
+    // The key beside `NIB_API_BASE` is for that server, whatever this command line says.
+    let but = if sender["env"]["NIB_API_BASE"].is_string() { "api_base" } else { "" };
+    agent["api_key_env"] == DEFAULT_API_KEY_ENV && server(agent) != server(with_over(sender, but))
 }
 
 /// Replace the sender's setup by the agent's in this process and in what it starts.
 fn adopt_env(root: &Path, start: &Value, state_dir: &Path, name: &str, over: &[(String, String)]) {
-    if name == "main" {
-        return;
-    }
     if key_is_for_another_server(root, state_dir, start, over) {
         eprintln!("nib: {name} works with another server than this shell; the {DEFAULT_API_KEY_ENV} here is not used for it (if it is the right key, name the server: NIB_API_BASE)");
         env::remove_var(DEFAULT_API_KEY_ENV);
+    }
+    if name == "main" {
+        return;
     }
     for k in START_ENV {
         match start["env"][k].as_str() {
@@ -3432,12 +3721,16 @@ fn save_start(start: Value, stays: (Value, Known), state_dir: &Path, name: &str,
 
 /// Why this shell cannot start `name`. Calling a guessed server would send it the whole conversation.
 fn setup_unknown(name: &str, state_dir: &Path, root: &Path) -> String {
-    if let Some(f) = damaged_config(root, state_dir) {
-        return format!("agent {name} is not started: {} does not parse, so its model is not certain; repair that file, or choose a model with -m", f.display());
+    if let Some((f, why)) = damaged_config(root, state_dir) {
+        return config_damaged(name, &f, &why);
     }
     let last = last_model(&agents_dir_in(state_dir).join(name)).filter(|m| !m.is_empty());
-    let last = last.unwrap_or_else(|| "a model that is not on record".into());
-    format!("agent {name} last ran on {last}, and this shell does not know how to run that; start it once with its own launcher, or choose a model with -m")
+    let (ran, model) = last.map_or(("a model that is not on record".into(), "MODEL".into()), |m| (m.clone(), m));
+    format!("agent {name} last ran on {ran}, and this shell does not know how to run that. Start it once with its own launcher, or name model and server in one line, which it then keeps:\n  nib -n {name} -m {model} api_base=URL \"go on\"\n")
+}
+
+fn config_damaged(name: &str, file: &Path, why: &str) -> String {
+    format!("agent {name} is not started: {} does not parse ({why}). nib does not go on without it, because it may name the server and the limits. Repair that file", file.display())
 }
 
 /// `/model` in a session changes the agent's own model, like `-m`.
@@ -3789,36 +4082,47 @@ fn resolve_provider_with(
     let explicit_base = !matches!(base, DEFAULT_API_BASE | DEFAULT_SAIL_API_BASE)
         || cfg["_explicit_api_base"].as_bool() == Some(true)
         || has_env("NIB_API_BASE");
+    let explicit_base = explicit_base && !same_server(base, DEFAULT_SAIL_API_BASE);
     if is_sail_model && (forced_sail || !explicit_base) {
         let keep_key_env = !matches!(key_env, "" | DEFAULT_API_KEY_ENV) && has_env(key_env);
         if !explicit_base {
             cfg["api_base"] = json!(DEFAULT_SAIL_API_BASE);
         }
-        if !keep_key_env {
+        // A proxy of one's own gets this key only when `api_key_env` says so.
+        if !keep_key_env && (!explicit_base || same_server(cfg["api_base"].as_str().unwrap_or(""), DEFAULT_SAIL_API_BASE)) {
             cfg["api_key_env"] = json!(SAIL_API_KEY_ENV);
         }
         cfg["api_format"] = json!("sail");
         return;
     }
-    if base == DEFAULT_API_BASE
+    let prefix = model.split_once('/').map_or(model.as_str(), |(p, _)| p);
+    let by_name = custom.iter().find(|p| p.name.eq_ignore_ascii_case(prefix));
+    let named = cfg["_named_server"].as_str().filter(|n| same_server(n, base));
+    if let Some(p) = by_name.filter(|_| named.is_none() && base == DEFAULT_API_BASE && !has_env("NIB_API_BASE")) {
+        // Without its key too: the server says so, and nobody else gets the text.
+        cfg["api_base"] = json!(p.base_url);
+        cfg["api_key_env"] = json!(p.api_key_env);
+        if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+            cfg["api_format"] = json!(p.api_format);
+        }
+    } else if let Some(named) = named {
+        if key_env == DEFAULT_API_KEY_ENV && !has_env(DEFAULT_API_KEY_ENV) {
+            let known = PROVIDER_ENVS.iter().map(|(e, b, f)| (e.to_string(), b.to_string(), f.to_string()));
+            let own = custom.iter().map(|p| (p.api_key_env.clone(), p.base_url.clone(), p.api_format.clone()));
+            let key = known.chain(own).find(|(e, b, _)| same_server(b, named) && !e.is_empty() && has_env(e));
+            if let Some((env_name, _, fmt)) = key {
+                cfg["api_key_env"] = json!(env_name);
+                if cfg["api_format"].as_str().unwrap_or("").is_empty() {
+                    cfg["api_format"] = json!(fmt);
+                }
+            }
+        }
+    } else if base == DEFAULT_API_BASE
         && key_env == DEFAULT_API_KEY_ENV
         && !has_env("NIB_API_BASE")
-        && !has_env(DEFAULT_API_KEY_ENV)
+        && (!has_env(DEFAULT_API_KEY_ENV) || provider_hint_env(&model).is_some_and(|h| h != "OPENAI_API_KEY" && has_env(h)))
     {
         let mut matched = false;
-        let model_prefix = model.split_once('/').map(|(p, _)| p);
-        if let Some(p) = custom.iter().find(|p| {
-            let matches_model = model_prefix.is_some_and(|pref| pref.eq_ignore_ascii_case(&p.name))
-                || model.eq_ignore_ascii_case(&p.name);
-            matches_model && (p.api_key_env.is_empty() || has_env(&p.api_key_env))
-        }) {
-            cfg["api_base"] = json!(p.base_url);
-            cfg["api_key_env"] = json!(p.api_key_env);
-            if cfg["api_format"].as_str().unwrap_or("").is_empty() {
-                cfg["api_format"] = json!(p.api_format);
-            }
-            matched = true;
-        }
         if !matched {
             if let Some(hint) = provider_hint_env(&model) {
                 if has_env(hint) {
@@ -3836,8 +4140,10 @@ fn resolve_provider_with(
             }
         }
         if !matched {
+            // A name that belongs to one provider goes there, or to OpenRouter, which has them all.
+            let one = provider_hint_env(&model).is_some();
             for (env_name, provider_base, fmt) in PROVIDER_ENVS {
-                if has_env(env_name) {
+                if has_env(env_name) && (!one || *env_name == "OPENROUTER_API_KEY") {
                     cfg["api_base"] = json!(provider_base);
                     cfg["api_key_env"] = json!(env_name);
                     if cfg["api_format"].as_str().unwrap_or("").is_empty() {
@@ -3893,6 +4199,7 @@ fn load_config_env_in(
     let mut ctx_win_explicit = false;
     let mut max_turns_explicit = overrides.iter().any(|(k, _)| k == "max_turns");
     let mut damaged = false;
+    let mut named_server: Option<(String, String)> = None; // and where: a file, "shell" or "line"
     for f in files {
         let read = fs::read_to_string(&f);
         damaged |= match &read {
@@ -3915,6 +4222,11 @@ fn load_config_env_in(
                         if o.contains_key("max_turns") && !(is_init && defs["max_turns"] == o["max_turns"]) {
                             max_turns_explicit = true;
                         }
+                        if let Some(b) = o.get("api_base").and_then(|b| b.as_str()).filter(|b| !b.trim().is_empty()) {
+                            if !(is_init && defs["api_base"] == b) {
+                                named_server = Some((b.to_string(), f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string()));
+                            }
+                        }
                     }
                     merge_config(&mut c, &v, &defs);
                 }
@@ -3933,6 +4245,7 @@ fn load_config_env_in(
             c[cfg_k] = json!(val);
             if cfg_k == "api_base" {
                 c["_explicit_api_base"] = json!(true);
+                named_server = Some((val, "shell".into()));
             }
         }
     }
@@ -3993,11 +4306,20 @@ fn load_config_env_in(
         if k == "context_window" {
             ctx_win_explicit = true;
         }
+        let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         if k == "api_base" && !v.trim().is_empty() {
             c["_explicit_api_base"] = json!(true);
+            named_server = val.as_str().map(|v| (v.to_string(), "line".into()));
         }
-        let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
         c[k.as_str()] = val;
+    }
+    if let Some((b, place)) = named_server {
+        // `opencode-go/...` finds its server by its name; naming that server is no proxy.
+        if same_server(&b, DEFAULT_OPENCODE_GO_API_BASE) && parse_opencode_go_model(c["model"].as_str().unwrap_or("")).is_some() {
+            c["_explicit_api_base"] = json!(false);
+        }
+        c["_named_server"] = json!(b);
+        c["_named_in"] = json!(place);
     }
     if max_turns_explicit {
         c["_explicit_max_turns"] = json!(true);
@@ -7004,6 +7326,8 @@ struct Agent {
     deadline_wrap_sent: bool,
     /// The start record with the model of this command line, written when it has answered.
     start_when_answered: Option<(PathBuf, String)>,
+    /// The server the requests of this process go to.
+    server: Option<String>,
     /// The messages that nobody has answered yet in this run, oldest first.
     open: Vec<String>,
     /// Finish checks sent in this run, and (turn, start) of the last one.
@@ -9432,9 +9756,7 @@ impl Agent {
             let Some(req_timeout) = self.request_timeout_for_budget() else {
                 return Err("max_minutes budget exhausted during model request".into());
             };
-            let http = http_agent()
-                .timeout(req_timeout.min(Duration::from_secs(120)))
-                .build();
+            let http = model_http(req_timeout.min(Duration::from_secs(120)));
             let mut req = http
                 .post(&format!("{base}/responses"))
                 .set("Idempotency-Key", &idem)
@@ -9443,6 +9765,7 @@ impl Agent {
                 req = req.set("Authorization", &format!("Bearer {key}"));
             }
             let mut obj: Value = match req.send_json(&body) {
+                Ok(r) if redirected(&r).is_some() => return Err(redirected(&r).unwrap_or_default()),
                 Ok(r) => match r.into_json::<Value>() {
                     Ok(v) => v,
                     Err(e) => {
@@ -9572,12 +9895,13 @@ impl Agent {
                     return Err("interrupted by user".into());
                 }
                 delay = (delay * 3 / 2).min(poll_max_ms);
-                let http = http_agent().timeout(Duration::from_secs(60)).build();
+                let http = model_http(Duration::from_secs(60));
                 let mut get = http.get(&format!("{base}/responses/{id}"));
                 if !key.is_empty() {
                     get = get.set("Authorization", &format!("Bearer {key}"));
                 }
                 match get.call() {
+                    Ok(r) if redirected(&r).is_some() => return Err(redirected(&r).unwrap_or_default()),
                     Ok(r) => match r.into_json::<Value>() {
                         Ok(v) => {
                             obj = v;
@@ -10047,7 +10371,34 @@ impl Agent {
         self.adopt_current_system_prompt();
     }
 
+    /// The last look before a request, whatever way led here: a session's `/model`, an editor, a wake.
+    fn check_server(&mut self) -> Result<(), String> {
+        let now = server_of(&self.cfg);
+        if self.server.as_deref().is_some_and(|s| same_server(s, &now)) {
+            return Ok(());
+        }
+        let rec = recorded_server(&self.dir).filter(|_| !self.ephemeral);
+        let own = self.server.clone().or_else(|| rec.as_ref()?["server"].as_str().map(String::from));
+        let known = own.as_deref().is_some_and(|s| same_server(s, &now));
+        if self.cfg["_config_damaged"].as_bool() == Some(true) {
+            let found = damaged_config(&self.root, &self.state_dir);
+            return Err(found.map_or_else(|| "a config.json could not be read at the start".into(), |(f, why)| config_damaged(&self.name, &f, &why)));
+        }
+        if !self.ephemeral && !named_for(&self.cfg, &self.name, rec.as_ref()) {
+            let shell = opencode_server_of_shell(&self.cfg) && (own.is_none() || self.name == "main");
+            if !known && !shell && (own.is_some() || self.msgs.iter().any(|m| m["role"] == "assistant")) {
+                return Err(server_not_named(&self.cfg, &self.name, own.as_deref()));
+            }
+        }
+        if !self.ephemeral && !(known && self.dir.join(SERVER_FILE).exists()) {
+            write_atomic(&self.dir.join(SERVER_FILE), &server_record(&self.cfg).to_string());
+        }
+        self.server = Some(now);
+        Ok(())
+    }
+
     fn call_model(&mut self) -> Result<(Value, bool), String> {
+        self.check_server()?;
         self.auto_handoff_if_over_cap();
         self.last_opencode_meta = None;
         let mut indicator =
@@ -10215,7 +10566,7 @@ impl Agent {
                     break;
                 }
             };
-            let agent = http_agent().timeout(req_timeout).build();
+            let agent = model_http(req_timeout);
             let mut req = agent.post(&url);
             if is_anthropic {
                 req = req.set("anthropic-version", "2023-06-01");
@@ -10237,6 +10588,10 @@ impl Agent {
                 }
             }
             match req.send_json(&body) {
+                Ok(r) if redirected(&r).is_some() => {
+                    indicator.clear();
+                    return Err(redirected(&r).unwrap_or_default());
+                }
                 Ok(r) => {
                     let oc_meta = extract_opencode_resp_meta(&r);
                     let is_sse = r
@@ -11539,6 +11894,9 @@ fn crash_not_handled(entry: &Value, now: u64) -> bool {
 /// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
 /// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
 fn registry_repair(registry: &Path) -> bool {
+    if LOOK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     let Ok(text) = read_state_text(registry) else {
         return false;
     };
@@ -12753,6 +13111,7 @@ fn open_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         start_when_answered: None,
+        server: None,
         open: Vec::new(),
         finish_check_at: None,
         last_turn: Value::Null,
@@ -12870,6 +13229,7 @@ fn open_ephemeral_agent_with_state(
         deadline_wrap_sent: false,
         finish_checks: 0,
         start_when_answered: None,
+        server: None,
         open: Vec::new(),
         finish_check_at: None,
         last_turn: Value::Null,
@@ -12897,11 +13257,14 @@ fn open_ephemeral_agent(root: &Path, dir: PathBuf, cfg: Value) -> Agent {
 }
 
 fn check_model_configured(cfg: &Value) {
-    if cfg["model"].as_str().unwrap_or("").is_empty()
-        && parse_model_cmd(&cfg["model_cmd"]).is_none()
-    {
-        die("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m opencode-go/deepseek-v4.1-flash \"fix tests\" (OpenCode Go)\n  SAIL_API_KEY=...       NIB_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 nib \"fix tests\" (Sail flex)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"\n  (Claude Code, Codex and Antigravity subscription prefixes claude/*, agy/*, codex/* are refused since v0.3.6; see README Providers.)");
+    if let Some(why) = no_model(cfg) {
+        die(why);
     }
+}
+
+fn no_model(cfg: &Value) -> Option<&'static str> {
+    (cfg["model"].as_str().unwrap_or("").is_empty() && parse_model_cmd(&cfg["model_cmd"]).is_none())
+        .then_some("no model set. Pass -m MODEL, set NIB_MODEL, or set an API key:\n  nib -m opencode-go/deepseek-v4.1-flash \"fix tests\" (OpenCode Go)\n  SAIL_API_KEY=...       NIB_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 nib \"fix tests\" (Sail flex)\n  ANTHROPIC_API_KEY=...  NIB_MODEL=claude-sonnet-5-5 nib \"fix tests\"\n  OPENAI_API_KEY=...     NIB_MODEL=gpt-6.2-astra nib \"fix tests\"\n  OPENROUTER_API_KEY=... NIB_MODEL=anthropic/claude-opus-5-5 nib \"fix tests\"\n  ZAI_API_KEY=...        NIB_MODEL=glm-5.4 nib \"fix tests\"\n  NIB_API_BASE=http://127.0.0.1:11434/v1 NIB_MODEL=qwen3 nib \"fix tests\"\n  (Claude Code, Codex and Antigravity subscription prefixes claude/*, agy/*, codex/* are refused since v0.3.6; see README Providers.)")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13529,6 +13892,8 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(
                     }
                 }
                 let dir = agents_dir_in(&state_dir).join(&sid);
+                // A refusal comes at the first request, where the editor shows it.
+                let _ = settle_server(&mut cfg, &dir, &sid, has_conversation(&dir), None);
                 let _ = fs::create_dir_all(dir.join("inbox"));
                 let _ = fs::create_dir_all(dir.join("out"));
                 if !is_load {
@@ -14348,6 +14713,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             _ => "-".to_string(),
         });
     }
+    // `api_base=$MYSERVER` with the variable not set names nobody.
+    parsed.over.retain(|(k, v)| k != "api_base" || !v.trim().trim_matches('"').trim().is_empty());
     Ok(parsed)
 }
 
@@ -14474,6 +14841,11 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                 }
             } else {
                 let prev_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
+                // `/model NAME api_base=URL` moves the conversation to another server.
+                let (rest, to) = match rest.split_once(" api_base=") {
+                    Some((m, url)) => (m.trim(), Some(url.trim().to_string())),
+                    None => (rest, None),
+                };
                 let providers = detect_providers();
                 let models = ready_models(&providers);
                 let picked =
@@ -14496,8 +14868,24 @@ fn handle_slash(agent: &mut Agent, root: &Path, line: &str) -> SlashAction {
                             },
                         ))
                     };
-                if let Some(choice) = picked {
-                    apply_model_choice(&mut agent.cfg, &choice);
+                if let Some(mut choice) = picked {
+                    let mut cfg = agent.cfg.clone();
+                    if let Some(url) = to {
+                        if !choice.api_base.as_deref().is_some_and(|b| same_server(b, &url)) {
+                            (choice.api_key_env, choice.api_format) = (Some(String::new()), Some(String::new()));
+                        }
+                        cfg["_named_server"] = json!(url);
+                        cfg["_explicit_api_base"] = json!(true);
+                        choice.api_base = Some(url);
+                    }
+                    apply_model_choice(&mut cfg, &choice);
+                    let (now, own) = (server_of(&cfg), server_of(&agent.cfg));
+                    let spoken = agent.msgs.iter().any(|m| m["role"] == "assistant");
+                    if spoken && !same_server(&now, &own) && !server_is_named(&cfg) {
+                        println!("model not changed: {} runs at {now}, and this conversation went to {own} so far. To move it there: /model {} api_base={now}", choice.id, choice.id);
+                        return SlashAction::Continue;
+                    }
+                    agent.cfg = cfg;
                     let new_model = agent.cfg["model"].as_str().unwrap_or("").to_string();
                     keep_model_choice(agent);
                     if prev_model != new_model {
@@ -14893,6 +15281,16 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
+    if let Some((f, why)) = damaged_config(root, &state_dir) {
+        die(&config_damaged(&name, &f, &why));
+    }
+    cfg["_foreign_shell"] = json!(foreign_shell(&name));
+    if no_model(&cfg).is_none() {
+        if let Some(why) = refusal(&mut cfg, (root, &state_dir, &dir), &name, !parsed.fresh && has_conversation(&dir), choice) {
+            die(&why);
+        }
+    }
+    hand_down_server(&cfg);
     keep_limits(&mut cfg, &parsed.over, &dir, false);
     let chosen = if cfg["model"].as_str().unwrap_or("").is_empty() {
         None
@@ -15592,7 +15990,7 @@ fn own_program() -> Option<PathBuf> {
 
 fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
+    let mut parsed = parse_run_args(args).unwrap_or_else(|e| die(&e));
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
@@ -15656,9 +16054,17 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // Missed-wake reaper on start: mark dead-pid `running` entries `crashed` and deliver
     // overdue wakes for other agents before deciding whether `name` is running.
     let _ = reap_stale_agents(root, &state_dir, now_ms() as u64, Some(&name));
+    // `api_base=URL` alone settles where an older agent goes: its model is the one it last ran on.
+    let given = |k: &str| parsed.over.iter().any(|(n, _)| n == k);
+    if given("api_base") && !given("model") && agent_start(root, &state_dir, &name, None).1 == Known::Unknown {
+        if let Some(m) = last_model(&agents_dir_in(&state_dir).join(&name)).filter(|m| !m.is_empty()) {
+            parsed.over.push(("model".into(), m));
+        }
+    }
     let choice = parsed.over.iter().rev().find(|(k, _)| k == "model").map(|(_, v)| v.as_str());
     let (sent_launcher, sent_model) = (env::var_os("NIB_WAKE_BIN"), runtime_env_var("NIB_MODEL"));
     let is_self_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    let foreign = foreign_shell(&name);
     let mut restarted = env::var("NIB_RESTARTED").is_ok_and(|n| n == name);
     env::remove_var("NIB_RESTARTED");
     let ours = |f: &Path| f.parent() == Some(&dir.join("out")) && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("restart-"));
@@ -15746,24 +16152,40 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     // They say how this agent was started, not the agents its tools send messages to.
     env::remove_var("NIB_WAKE_FIRE");
     env::remove_var("NIB_WAKE_TOKEN");
-    if known == Known::Unknown {
-        let why = setup_unknown(&name, &state_dir, root);
+    let not_started = |why: String, handover: Handover| -> ! {
         if is_self_wake {
-            // The wake is not used up by a shell that cannot start the agent.
-            if read_wake_state(&dir).is_none() {
+            // The wake is not used up by a shell that cannot start the agent. This start would count as
+            // a try, and after the last one the wake would be gone: so it is set anew.
+            if read_wake_state(&dir).is_none_or(|w| w.token == wake_token) {
                 let reason = task_text.trim_start_matches("[self-wake]").trim();
                 let at = now_ms() as u64 + START_REFUSED_WAKE_MS;
                 let _ = set_wake_state_in(root, &state_dir, &name, at, Some(reason), true, "start_refused");
             }
-            die(&format!("{why}. Its wake stays set"));
+            die(&format!("{why}\nIts wake stays set and comes again in 45 minutes"));
         }
-        send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        if !has_conversation(&dir) {
+            die(&format!("{why}\nThe message was not sent"));
+        }
+        // Whoever tries the same line again does not ask twice.
+        let raw = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap_or_default();
+        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok());
+        if !last.is_some_and(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c == task_text)) {
+            send_ping(&dir, parent.as_deref(), &task_text).unwrap_or_else(|e| die(&e));
+        }
         drop(handover);
-        die(&format!("{why}. The message is kept and is read at that start"));
+        die(&format!("{why}\nThe message is kept and is read at the next start"));
+    };
+    if known == Known::Unknown {
+        not_started(setup_unknown(&name, &state_dir, root), handover);
     }
     let mut over = start_set(&start);
     over.extend(parsed.over.iter().cloned());
     let mut cfg = load_config_in(root, &state_dir, &over);
+    cfg["_foreign_shell"] = json!(foreign);
+    if let Some(why) = refusal(&mut cfg, (root, &state_dir, &dir), &name, !parsed.fresh && has_conversation(&dir), choice) {
+        not_started(why, handover);
+    }
+    hand_down_server(&cfg);
     keep_limits(&mut cfg, &parsed.over, &dir, is_self_wake);
     let model = cfg["model"].as_str().unwrap_or("").to_string();
     if let Some(sent) = sent_model.filter(|m| choice.is_none() && name != "main" && !m.is_empty() && *m != model) {
@@ -15964,6 +16386,56 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     0
 }
 
+/// Set by a call that only looks: reading the registry then repairs nothing.
+static LOOK_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `nib wake -n NAME --start`: what the next start of this agent from this shell would use, and why it
+/// would not start. Works it out like `cmd_task` does, but writes, starts and sends nothing: it is asked
+/// before a home changes its nib version. With `shell` the agent's own record does not count: that is
+/// what nib up to 0.3.22 does.
+fn start_answer(root: &Path, state_dir: &Path, name: &str, shell: bool) -> Value {
+    LOOK_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = agents_dir_in(state_dir).join(name);
+    let (start, known) = if shell {
+        (sender_start(root, state_dir), Known::Found)
+    } else {
+        agent_start(root, state_dir, name, None)
+    };
+    let mut why = (known == Known::Unknown).then(|| setup_unknown(name, state_dir, root));
+    if !shell {
+        adopt_env(root, &start, state_dir, name, &[]);
+    }
+    let own_root = start_root(&start, root);
+    let mut cfg = load_config_in(&own_root, state_dir, &start_set(&start));
+    let on_record = recorded_server(&dir);
+    cfg["_foreign_shell"] = json!(foreign_shell(name));
+    if !shell && why.is_none() {
+        why = refusal(&mut cfg, (&own_root, state_dir, &dir), name, has_conversation(&dir), None);
+    }
+    let program = parse_model_cmd(&cfg["model_cmd"]).and_then(|c| c.into_iter().next());
+    // An address may carry a password.
+    let plain = |s: &str| match s.split_once("://").and_then(|(p, rest)| Some((p, rest.split('/').next()?, rest))) {
+        Some((p, host, rest)) if host.contains('@') => format!("{p}://{}", rest.rsplit_once('@').map_or(rest, |(_, h)| h)),
+        _ => s.to_string(),
+    };
+    let key = cfg["api_key_env"].as_str().unwrap_or("");
+    json!({
+        "name": name,
+        "model": cfg["model"],
+        "server": program.is_none().then(|| plain(&server_of(&cfg))),
+        "model_cmd": program,
+        "format": cfg["api_format"],
+        "key_env": key,
+        "key_is_set": runtime_env_var(key).is_some_and(|k| !k.is_empty()),
+        "named": server_is_named(&cfg),
+        "server_on_record": on_record.and_then(|r| r["server"].as_str().map(plain)),
+        "launcher": start_launcher(&start),
+        "root": own_root,
+        "starts": why.is_none(),
+        "why_not": why,
+    })
+}
+
 fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let fail = |msg: &str| -> i32 {
         eprintln!("nib: {msg}");
@@ -15978,6 +16450,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut clear = false;
     let mut no_timer = false;
     let mut json_out = false;
+    let (mut ask_start, mut shell_only) = (false, false);
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -16015,6 +16488,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 outln!();
                 outln!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
                 outln!("Any incoming external message cancels a pending wake automatically.");
+                outln!("nib wake -n NAME --start [--shell]: only shows model, server and launcher of the next start (JSON); --shell without the agent's own record.");
                 return 0;
             }
             "-n" | "--name" => {
@@ -16058,6 +16532,14 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             }
             "--no-timer" => {
                 no_timer = true;
+                i += 1;
+            }
+            "--start" => {
+                ask_start = true;
+                i += 1;
+            }
+            "--shell" => {
+                shell_only = true;
                 i += 1;
             }
             "--json" => {
@@ -16114,6 +16596,16 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
     let dir = agents_dir_in(&state_dir).join(&name);
+    if ask_start {
+        if clear || at_arg.is_some() || in_arg.is_some() || reason.is_some() {
+            return fail("--start only looks; it cannot be combined with another option of wake");
+        }
+        outln!("{}", start_answer(root, &state_dir, &name, shell_only));
+        return 0;
+    }
+    if shell_only {
+        return fail("--shell belongs to --start");
+    }
     // Issue #85: never arm/clear a wake on a stray local copy of another box's agent.
     if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
         return fail(&msg);
@@ -16724,6 +17216,7 @@ mod tests {
             deadline_wrap_sent: false,
             finish_checks: 0,
         start_when_answered: None,
+        server: None,
         open: Vec::new(),
             finish_check_at: None,
             last_turn: Value::Null,
@@ -20072,6 +20565,7 @@ print(json.dumps(out))
         let mut ds_cfg = defaults();
         ds_cfg["model"] = json!("deepseek-v4.1");
         ds_cfg["api_base"] = json!(base.clone());
+        ds_cfg["_named_server"] = ds_cfg["api_base"].clone();
         ds_cfg["api_format"] = json!("openai");
         ds_cfg["step_turns"] = json!(1);
         let mut ds_agent =
@@ -20091,6 +20585,7 @@ print(json.dumps(out))
         let mut carb_cfg = defaults();
         carb_cfg["model"] = json!("gemini-4-carbon");
         carb_cfg["api_base"] = json!(base.clone());
+        carb_cfg["_named_server"] = carb_cfg["api_base"].clone();
         carb_cfg["api_format"] = json!("openai");
         carb_cfg["step_turns"] = json!(1);
         let mut carb_agent =
@@ -20111,6 +20606,7 @@ print(json.dumps(out))
         let mut qw_cfg = defaults();
         qw_cfg["model"] = json!("qwen3.5");
         qw_cfg["api_base"] = json!(base);
+        qw_cfg["_named_server"] = qw_cfg["api_base"].clone();
         qw_cfg["api_format"] = json!("openai");
         qw_cfg["model_prices"] = json!({"qwen3.5": {"in": 1.0, "out": 2.0}});
         let mut qw_agent =
@@ -20227,6 +20723,7 @@ print(json.dumps(out))
         let mut cfg = defaults();
         cfg["model"] = json!("model-a");
         cfg["api_base"] = json!(base.clone());
+        cfg["_named_server"] = cfg["api_base"].clone();
         cfg["api_format"] = json!("openai");
         let mut main_agent =
             open_agent(root, main_dir.clone(), false, cfg, None, true, false).unwrap();
@@ -20276,6 +20773,7 @@ print(json.dumps(out))
         let mut child_cfg = defaults();
         child_cfg["model"] = json!("model-c");
         child_cfg["api_base"] = json!(base);
+        child_cfg["_named_server"] = child_cfg["api_base"].clone();
         child_cfg["api_format"] = json!("openai");
         let mut child_agent = open_agent(
             root,
@@ -27001,6 +27499,87 @@ Keep builds green.
     }
 
     #[test]
+    fn a_model_without_its_key_names_the_key() {
+        let ask = |model: &str, set: &[&str], more: Value| {
+            let mut cfg = json!({"model": model, "api_base": DEFAULT_API_BASE, "api_key_env": DEFAULT_API_KEY_ENV, "api_format": ""});
+            for (k, v) in more.as_object().unwrap() {
+                cfg[k] = v.clone();
+            }
+            let has = |k: &str| set.contains(&k);
+            resolve_provider_with(&mut cfg, &has, &[]);
+            missing_key(&cfg, &has)
+        };
+        let none = json!({});
+        // Neither no key at all nor the key of another provider.
+        for other in ["", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "ZAI_API_KEY", "ANTHROPIC_API_KEY", "NIB_API_KEY"] {
+            for (model, key) in [("claude-sonnet-5-5", "ANTHROPIC_API_KEY"), ("gpt-6.2-astra", "OPENAI_API_KEY"), ("gemini-4-neon", "GEMINI_API_KEY"), ("glm-5.4", "ZAI_API_KEY"), ("deepseek-chat", "DEEPSEEK_API_KEY")] {
+                let said = ask(model, &[other], none.clone());
+                if key == other || (other, key) == ("NIB_API_KEY", "OPENAI_API_KEY") {
+                    assert_eq!(said, None, "{model} {other}");
+                } else {
+                    assert!(said.as_deref().is_some_and(|s| s.contains(&format!("needs {key}"))), "{model} {other}: {said:?}");
+                }
+                assert_eq!(ask(model, &[key, "NIB_API_KEY", "OPENAI_API_KEY"], none.clone()), None, "{model}");
+                assert_eq!(ask(model, &["OPENROUTER_API_KEY"], none.clone()), None, "{model}");
+            }
+        }
+        assert!(ask("qwen3:8b", &[], none.clone()).unwrap().contains("NIB_API_BASE=http://localhost:11434/v1"));
+        assert_eq!(ask("my-model", &["OPENAI_API_KEY"], none.clone()), None);
+        assert_eq!(ask("gpt-6.2-astra", &["MINE"], json!({"api_key_env": "MINE"})), None);
+        assert_eq!(ask("qwen3:8b", &[], json!({"api_base": "http://localhost:11434/v1"})), None);
+        assert_eq!(ask("gpt-6.2-astra", &[], json!({"_named_server": DEFAULT_API_BASE})), None);
+        assert_eq!(ask(SAIL_DEFAULT_MODEL, &[], none.clone()), None);
+        assert_eq!(ask("opencode-go/deepseek-v4.1-flash", &[], none), None);
+    }
+
+    #[test]
+    fn a_provider_key_does_not_lead_away_from_a_named_server() {
+        let tmp = TempDir::new("named-server");
+        fs::create_dir_all(tmp.0.join(".nib")).unwrap();
+        let load = |config: &str, set: &[(&str, &str)], keys: &[&str]| {
+            fs::write(tmp.0.join(".nib/config.json"), config).unwrap();
+            let over: Vec<_> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            load_config_env_in(&tmp.0, &tmp.0.join(".nib"), None, &over, &|k| keys.contains(&k).then(|| "x".to_string()))
+        };
+        let c = load(r#"{"api_base": "https://api.openai.com/v1", "model": "m"}"#, &[], &["ANTHROPIC_API_KEY"]);
+        assert_eq!((c["api_base"].as_str(), c["api_key_env"].as_str()), (Some("https://api.openai.com/v1"), Some("NIB_API_KEY")));
+        assert!(server_is_named(&c));
+        // A named provider is used with its own key.
+        let c = load("{}", &[("api_base", "https://api.anthropic.com/v1/"), ("model", "m")], &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+        assert_eq!((c["api_key_env"].as_str(), c["api_format"].as_str()), (Some("ANTHROPIC_API_KEY"), Some("anthropic")));
+        assert!(server_is_named(&c));
+        // A key or a model name alone names nobody.
+        for (model, keys) in [("m", vec!["OPENAI_API_KEY"]), ("m", vec![]), (SAIL_DEFAULT_MODEL, vec!["SAIL_API_KEY"]), ("opencode-go/x", vec![])] {
+            assert!(!server_is_named(&load("{}", &[("model", model)], &keys)), "{model} {keys:?}");
+        }
+        // The key for Sail is for Sail only.
+        let c = load("{}", &[("api_base", "http://127.0.0.1:1/v1"), ("model", "sail/zai-org/GLM-5")], &["SAIL_API_KEY"]);
+        assert_eq!((c["api_format"].as_str(), c["api_key_env"].as_str()), (Some("sail"), Some("NIB_API_KEY")));
+    }
+
+    #[test]
+    fn an_agent_of_an_older_nib_goes_on_without_a_question_only_on_sail() {
+        let tmp = TempDir::new("old-sail");
+        let dir = agents_dir(&tmp.0).join("w");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TRANSCRIPT), transcript_to_jsonl(&[json!({"role": "user", "content": "hello"}), json!({"role": "assistant", "content": "hi"})])).unwrap();
+        let event = |basis: &str| fs::write(dir.join("events.jsonl"), transcript_to_jsonl(&[json!({"kind": "assistant", "cost_basis": basis})])).unwrap();
+        let cfg = |base: &str, format: &str| json!({"model": SAIL_DEFAULT_MODEL, "api_base": base, "api_format": format, "api_key_env": SAIL_API_KEY_ENV});
+        event("sail_flex");
+        assert!(settle_server(&mut cfg(DEFAULT_SAIL_API_BASE, "sail"), &dir, "w", true, None).is_ok());
+        let mut other = cfg(DEFAULT_API_BASE, "openai");
+        assert!(settle_server(&mut other, &dir, "w", true, None).is_ok());
+        assert_eq!(other["api_base"], DEFAULT_SAIL_API_BASE, "it stays where it was");
+        event("unknown");
+        let why = settle_server(&mut cfg(DEFAULT_SAIL_API_BASE, "sail"), &dir, "w", true, None).unwrap_err();
+        assert!(why.contains("would go to https://api.sailresearch.com/v1") && why.contains("nib -n w -m "), "{why}");
+        // Nobody has said anything yet: a new agent.
+        fs::remove_file(dir.join(TRANSCRIPT)).unwrap();
+        assert!(!has_conversation(&dir));
+        assert!(settle_server(&mut cfg(DEFAULT_SAIL_API_BASE, "sail"), &dir, "w", false, None).is_ok());
+    }
+
+    #[test]
     fn damaged_config_is_not_replaced_when_a_model_is_picked() {
         let tmp = TempDir::new("cfg-typo");
         let path = tmp.0.join("config.json");
@@ -27675,6 +28254,7 @@ Keep builds green.
         for (k, v) in [("model", json!("local")), ("api_base", json!(base)), ("api_format", json!("openai"))] {
             a.cfg[k] = v;
         }
+        a.cfg["_named_server"] = a.cfg["api_base"].clone();
         a.ctx = 62_000;
         a.retry_base_ms = 1;
         assert!(a.sync_transcript() || a.save("running", None));
