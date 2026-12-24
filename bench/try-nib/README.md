@@ -1,8 +1,8 @@
-# try-nib — one real reason for a stranger to install nib, shown in ~1 minute
+# try-nib — one real reason for a stranger to install nib, shown in 1–2 minutes
 
 **One line:** Same cheap model, same tiny public task: nib keeps the model's step-by-step reasoning in the transcript, never re-sends a reply that is still running, and prints the exact cost of the task with one JSONL transcript to inspect.
 
-## Run it (one line, under a minute, about $0.002)
+## Run it (one line, about 1–2 minutes, about $0.002–0.005)
 ```sh
 SAIL_API_KEY=... sh -c "$(curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/bench/try-nib/try-nib.sh)"
 ```
@@ -21,6 +21,7 @@ Recorded 2026-12-24 22:38Z on nib **0.3.25** (`/home/nib/bin/nib-0.3.25-14f9ad1a
 - **Reasoning kept:** 4 of 5 assistant messages in `transcript.jsonl` have `reasoning_content` (the 5th had empty reasoning from the model).
 - **One reply per turn:** 5 of 5 turns had exactly one `sail_status queued → in_progress → completed` + one `sail_response`; 0 re-queued after `in_progress` (never re-sends a still-running reply).
 - Output: `output/transcript.jsonl` (JSONL transcript), `output/events.jsonl`, `output/result.json`, `output/run.log`, `output/check.log`.
+- Second run through the published one-line command (same script self-fetching task/ from raw): PASS in 128 s, $0.0045, 12 turns, reasoning kept 11/12, one reply per turn 12/12 — same task, model took more steps; still under 3 minutes and under $0.01.
 
 The install command currently installs the latest public release (v0.3.15 at 2026-12-24 22:38Z); the recorded numbers above are from the 0.3.25/0.3.26 program. Re-run after 0.3.26 is published so the page shows the current release's numbers; cost is about $0.0015 per run.
 
