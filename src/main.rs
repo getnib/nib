@@ -3530,6 +3530,9 @@ fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool, as
                 Some(f) => format!(", because {f} names it"),
             };
             eprintln!("nib: {name} moves with its conversation from {own} to {}{why}", server_of(cfg));
+            if !LOOK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+                append_event(dir, &json!({"t": now_ms() as u64, "kind": "server_moved", "from": own, "to": server_of(cfg), "because": cfg["_named_in"]}));
+            }
         }
         return Ok(());
     }
@@ -3589,10 +3592,17 @@ fn refusal(cfg: &mut Value, dirs: (&Path, &Path, &Path), name: &str, conversatio
     if let Some(why) = no_model(cfg) {
         return Some(why.into());
     }
+    let (shells, key) = (server_of(cfg), cfg["api_key_env"].as_str().unwrap_or("").to_string());
     if let Err(why) = settle_server(cfg, dir, name, conversation, asked) {
         return Some(why);
     }
-    missing_key(cfg, &|k| runtime_env_var(k).is_some_and(|v| !v.is_empty()))
+    let has = |k: &str| runtime_env_var(k).is_some_and(|v| !v.is_empty());
+    let mut why = missing_key(cfg, &has)?;
+    // Whoever has gone over to another provider reads how the agent follows.
+    if conversation && !same_server(&shells, &server_of(cfg)) && key != DEFAULT_API_KEY_ENV && has(&key) {
+        why += &format!("\nOr move {name} with its conversation to {shells}, with a model of that server:\n  {} -m MODEL api_base={shells} \"go on\"", called(name));
+    }
+    Some(why)
 }
 
 /// No key for this model: the answer of a provider would name the wrong key and account.
