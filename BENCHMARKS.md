@@ -28,6 +28,8 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with two entries of 2026-12-24, 10:03 UTC (one more try of Claude Code is void and is repeated, because the tool could not be installed on the machine and never started; the repeat of the try voided at 08:15 counts): `2c372e7e177fa20844a3248b30d81a1820f012f9e60694b3d3c6fdac8973ee75`
 - the rule with an entry of 2026-12-24, 10:10 UTC (the last two stops of new starts, and the start of the sixth repeat): `115bd975d2600ecb22f599543e0c7b4b1fbbdd0963b4009a4c2208250fe0494c`
 - the rule with two entries of 2026-12-24, 10:56 UTC (one more agent had the interim totals, and they stood in a report to the owner; no further try is void, and two tries of Claude Code in which our translator left out a PDF count): `8b00d2358746abb6bd29c5fda614966cd2f50caa95e345615f69e63e7c1d2d41`
+- the rule with an entry of 2026-12-24, 11:43 UTC, written before the count (all tries are in, the list of void tries is closed): `6f37d845d0e1ad323d87d4b1fec1f040f27b378833ebf88a5538fa8999518103`
+- the rule with an entry of 2026-12-24, 11:44 UTC (the count was made, with the checksums of its input and output): `1c9c0902857cab8ed34025d082be5f7fd7c0ec3e57181e5aaf34fcb00cd2b2ee`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
