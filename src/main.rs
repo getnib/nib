@@ -3134,6 +3134,22 @@ fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathB
     }
 }
 
+/// One run in the home folder makes `~/.nib`, and an agent started in a project below it then works in
+/// the home folder. Said at the start, because nothing else shows it. `root` is the agent's own root:
+/// an agent that has its own project does not get here.
+fn home_root_notice(root: &Path, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    if !home.is_some_and(|h| same_path(h, root)) || same_path(cwd, root) {
+        return None;
+    }
+    let (r, c) = (root.display(), cwd.display());
+    Some(format!("nib: using {r}/.nib, so commands run in {r}, not in {c}. For an agent of its own here: mkdir {c}/.nib"))
+}
+
+/// The caller chose the folder itself; asked before the agent's own setup goes into the environment.
+fn root_is_chosen() -> bool {
+    ["NIB_ROOT", "AGENTS_ROOT", "NIB_STATE_DIR"].iter().any(|k| runtime_env_var(k).is_some_and(|v| !v.trim().is_empty()))
+}
+
 fn find_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_root_with(&cwd, &runtime_env_var)
@@ -15276,6 +15292,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    let root_chosen = root_is_chosen();
     // Issue #85 + 2026-12-23: interactive mode creates the agent dir too, so it needs the same
     // name guards as a task (foreign box, foreign effort home, copied dir).
     let dir = agents_dir_in(&state_dir).join(&name);
@@ -15302,6 +15319,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     adopt_env(root, &start, &state_dir, &name, &parsed.over);
     let root = start_root(&start, root);
     let root = root.as_path();
+    if let Some(note) = home_root_notice(root, &launch_cwd, home_dir().as_deref()).filter(|_| !root_chosen) {
+        eprintln!("{note}");
+    }
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
@@ -16024,6 +16044,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    let root_chosen = root_is_chosen();
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
@@ -16179,6 +16200,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         restarted = false;
     };
     let root = own_root.as_path();
+    if let Some(note) = home_root_notice(root, &launch_cwd, home_dir().as_deref()).filter(|_| !root_chosen) {
+        eprintln!("{note}");
+    }
     // They say how this agent was started, not the agents its tools send messages to.
     env::remove_var("NIB_WAKE_FIRE");
     env::remove_var("NIB_WAKE_TOKEN");
@@ -19831,6 +19855,16 @@ print(json.dumps(out))
         let ant_req = rx.recv().unwrap();
         assert!(oai_req.1.get("tools").is_none());
         assert!(ant_req.1.get("tools").is_none());
+    }
+
+    #[test]
+    fn a_project_below_the_home_folder_is_told_where_commands_run() {
+        let (home, shop) = (Path::new("/home/ana"), Path::new("/home/ana/shop"));
+        let said = home_root_notice(home, shop, Some(home)).unwrap();
+        assert!(said.contains("commands run in /home/ana, not in /home/ana/shop"), "{said}");
+        assert_eq!(home_root_notice(home, home, Some(home)), None, "started in the home folder itself");
+        assert_eq!(home_root_notice(shop, &shop.join("src"), Some(home)), None, "an agent with a project of its own");
+        assert_eq!(home_root_notice(home, shop, None), None);
     }
 
     #[test]
