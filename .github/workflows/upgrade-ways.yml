@@ -1,0 +1,151 @@
+# Tries each way to update nib with a waiting agent, against a stand-in for a model. Runs on this branch only.
+name: Upgrade ways
+on:
+  push:
+    branches: [ci/upgrade-ways]
+permissions:
+  contents: read
+env:
+  NIB_API_BASE: http://127.0.0.1:8099/v1
+  NIB_MODEL: m1
+  NEW: dd51eab3289da165f46718770aa272991814c347
+  REPO: https://github.com/getnib/nib
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Try
+        run: |
+          $ErrorActionPreference = "Continue"
+          function say($t) { Write-Host "`n#### $t" }
+          function calls { if (Test-Path calls.log) { @(Get-Content calls.log).Count } else { 0 } }
+          $env:Path = "$env:LOCALAPPDATA\Programs\nib\bin;$env:Path"
+          $bin = "$env:LOCALAPPDATA\Programs\nib\bin"
+          Start-Process python -ArgumentList "ops/try/model.py","8099","$PWD\calls.log" -WindowStyle Hidden
+          Start-Sleep 3
+          $log = "$PWD\calls.log"; $ps1 = "$PWD\install.ps1"
+          New-Item -ItemType Directory C:\w | Out-Null; Set-Location C:\w; New-Item -ItemType Directory .nib | Out-Null
+          function calls { if (Test-Path $log) { @(Get-Content $log).Count } else { 0 } }
+
+          say "1 installer: 0.3.11"
+          $env:NIB_VERSION = "0.3.11"; & pwsh -NoProfile -File $ps1; Remove-Item Env:NIB_VERSION
+          nib --version
+          nib -n w "FIRST message"; Write-Host "calls $(calls)"
+          nib wake -n w --in 30m --reason later
+
+          say "2 installer to 0.3.15 while a wake waits"
+          Get-Process nib -ErrorAction SilentlyContinue | Format-Table Id,Path
+          & pwsh -NoProfile -File $ps1; Write-Host "exit $LASTEXITCODE"
+          nib --version; Get-ChildItem $bin | Format-Table Name,Length
+
+          say "3 after nib wake --clear"
+          nib wake -n w; nib wake -n w --clear; Start-Sleep 3
+          Get-Process nib -ErrorAction SilentlyContinue | Format-Table Id,Path
+          & pwsh -NoProfile -File $ps1; Write-Host "exit $LASTEXITCODE"; nib --version
+
+          say "4 the same with Windows PowerShell 5.1, irm | iex as in README (already 0.3.15)"
+          & powershell -NoProfile -Command "irm https://raw.githubusercontent.com/getnib/nib/main/install.ps1 | iex"; Write-Host "exit $LASTEXITCODE"
+
+          say "5 cargo: build $env:NEW and see where it goes"
+          cargo install --git $env:REPO --rev $env:NEW --locked 2>&1 | Select-Object -Last 4
+          (Get-Command nib -All).Source
+          $new = "$env:USERPROFILE\.cargo\bin\nib.exe"; & $new --version
+
+          say "6 keep the old one, put the new one in place, old agent goes on"
+          Copy-Item "$bin\nib.exe" "$bin\nib-old.exe"
+          Copy-Item $new "$bin\nib-new.exe"; Move-Item "$bin\nib-new.exe" "$bin\nib.exe" -Force
+          nib --version; nib -n w "second message"; Get-Content $log | Select-Object -Last 1
+          Get-Content .nib\agents\w\server.json; Write-Host ""
+          nib wake -n w --start
+
+          say "7 is an agent running?"
+          Select-String '"status":"running"' .nib\agents.jsonl,$HOME\.nib\agents.jsonl -ErrorAction SilentlyContinue; Write-Host "(nothing above = none)"
+          $p = Start-Process nib -ArgumentList '-n','busy','"RUN<<ping -n 600 127.0.0.1>>"' -PassThru -WindowStyle Hidden
+          Start-Sleep 8
+          Select-String '"status":"running"' .nib\agents.jsonl,$HOME\.nib\agents.jsonl -ErrorAction SilentlyContinue | ForEach-Object { $_.Line.Substring(0,[Math]::Min(300,$_.Line.Length)) }
+          $id = (Get-Content .nib\agents.jsonl | ConvertFrom-Json | Where-Object name -eq busy | Select-Object -Last 1).pid
+          Write-Host "pid of the agent $id, of the command that waits $($p.Id)"
+          say "8 end the waiting command only"
+          Stop-Process $p.Id -Force; Start-Sleep 2; Write-Host "agent alive: $([bool](Get-Process -Id $id -ErrorAction SilentlyContinue))"
+          say "9 stop the agent: taskkill, then clear the wake"
+          $n = calls
+          taskkill /PID $id /T /F; Start-Sleep 1
+          Write-Host "ping alive: $([bool](Get-Process ping -ErrorAction SilentlyContinue))"
+          nib wake -n busy --clear
+          1..9 | ForEach-Object { nib --version | Out-Null; nib wake -n w | Out-Null; Start-Sleep 10 }
+          Write-Host "calls after the stop: $((calls) - $n)"; Select-String busy .nib\agents.jsonl | ForEach-Object { $_.Line.Substring(0,[Math]::Min(400,$_.Line.Length)) }
+          say "10 the same without clearing"
+          $p = Start-Process nib -ArgumentList '-n','busy2','"RUN<<ping -n 600 127.0.0.1>>"' -PassThru -WindowStyle Hidden
+          Start-Sleep 8; $id = (Get-Content .nib\agents.jsonl | ConvertFrom-Json | Where-Object name -eq busy2 | Select-Object -Last 1).pid; $n = calls
+          taskkill /PID $id /T /F; 1..9 | ForEach-Object { nib --version | Out-Null; nib wake -n w | Out-Null; Start-Sleep 10 }
+          Write-Host "calls after the stop: $((calls) - $n)"
+
+          say "11 a wake with the new program, then go back"
+          nib wake -n w --in 30m --reason later
+          Move-Item "$bin\nib-old.exe" "$bin\nib.exe" -Force; Write-Host "moved: $?"; nib --version
+          nib wake -n w --clear; Start-Sleep 3; if (Test-Path "$bin\nib-old.exe") { Move-Item "$bin\nib-old.exe" "$bin\nib.exe" -Force; Write-Host "moved after clear: $?" }; nib --version
+          nib -n w "third message"; Get-Content $log | Select-Object -Last 1
+          exit 0
+      - name: Scoop
+        run: |
+          $ErrorActionPreference = "Continue"
+          Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force -ErrorAction SilentlyContinue
+          Invoke-RestMethod get.scoop.sh -OutFile C:\scoop.ps1; & C:\scoop.ps1 -RunAsAdmin
+          $env:Path = "$env:USERPROFILE\scoop\shims;" + (($env:Path -split ';' | Where-Object { $_ -notmatch 'Programs\\nib|\.cargo' }) -join ';')
+          scoop bucket add getnib https://github.com/getnib/scoop-bucket; scoop install nib; nib --version; (Get-Command nib).Source
+          Set-Location C:\w; nib -n s "FIRST"; nib wake -n s --in 30m --reason later
+          # as if the bucket already had 0.3.15
+          $m = "$env:USERPROFILE\scoop\buckets\getnib\bucket\nib.json"
+          $sums = (Invoke-RestMethod https://github.com/getnib/nib/releases/download/v0.3.15/SHA256SUMS.txt) -split "`n"
+          $j = Get-Content $m -Raw | ConvertFrom-Json; $j.version = "0.3.15"
+          foreach ($a in @(@("64bit","x86_64"),@("arm64","aarch64"))) { $f = "nib-v0.3.15-$($a[1])-pc-windows-msvc.zip"; $j.architecture.($a[0]).url = "https://github.com/getnib/nib/releases/download/v0.3.15/$f"; $j.architecture.($a[0]).hash = (($sums | Where-Object { $_ -match [regex]::Escape($f) }) -split '\s+')[0] }
+          $j | ConvertTo-Json -Depth 9 | Set-Content $m
+          Write-Host "#### scoop update while a wake waits"; scoop update nib; nib --version
+          Write-Host "#### after nib wake --clear"; nib wake -n s --clear; Start-Sleep 3; scoop update nib; nib --version
+          nib -n s "second"; Get-ChildItem "$env:USERPROFILE\scoop\apps\nib"
+          exit 0
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Homebrew
+        run: |
+          set +e
+          python3 ops/try/model.py 8099 "$PWD/calls.log" & sleep 2; L=$PWD/calls.log
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; export HOMEBREW_NO_AUTO_UPDATE=1
+          mkdir -p ~/b/.nib; cd ~/b
+          brew install getnib/tap/nib 2>&1 | tail -4; command -v nib; nib --version; readlink -f "$(command -v nib)"
+          nib -n w "FIRST"; nib wake -n w --in 100s --reason WAKE
+          echo "#### the formula as it would be for 0.3.15 (no macOS files, so by hand)"
+          F=$(brew --repository getnib/tap)/Formula/nib.rb
+          curl -fsSL https://github.com/getnib/nib/releases/download/v0.3.15/SHA256SUMS.txt -o /tmp/sums
+          python3 "$(brew --repository getnib/tap)/scripts/update_formula.py" 0.3.15 /tmp/sums; echo "update_formula.py: exit $?"
+          python3 - "$F" <<'P'
+          import re, sys
+          s = open(sys.argv[1]).read(); sums = dict(reversed(l.split()) for l in open("/tmp/sums") if l.strip())
+          s = re.sub(r"  on_macos do.*?\n  end\n\n", "", s, flags=re.S).replace("0.3.13", "0.3.15")
+          s = re.sub(r'(nib-v0\.3\.15-[a-z0-9_-]+\.tar\.gz)"\n(\s+)sha256 "[0-9a-f]+"', lambda m: f'{m[1]}"\n{m[2]}sha256 "{sums[m[1]]}"', s)
+          open(sys.argv[1], "w").write(s)
+          P
+          brew upgrade nib 2>&1 | tail -6; nib --version; ls "$(brew --cellar nib)"
+          for i in $(seq 13); do sleep 10; nib --version >/dev/null; done
+          echo "wake came: $(grep -c WAKE "$L")"; nib wake -n w; tail -2 .nib/agents/w/events.jsonl | cut -c1-200
+          nib -n w "second"; tail -1 "$L"
+      - name: Cargo
+        run: |
+          set +e
+          pgrep -f ops/try/model.py >/dev/null || (python3 ops/try/model.py 8099 "$PWD/calls.log" &) ; sleep 2; L=$PWD/calls.log
+          export PATH=$HOME/.cargo/bin:$PATH; mkdir -p ~/c/.nib; cd ~/c
+          cargo install --git "$REPO" --tag v0.3.15 --locked 2>&1 | tail -4; command -v nib; nib --version
+          nib -n w "FIRST"; nib wake -n w --in 8m --reason CARGOWAKE
+          echo "#### now the new one over it"
+          cargo install --git "$REPO" --rev "$NEW" --locked 2>&1 | tail -4; nib --version; ls ~/.cargo/bin | grep nib
+          for i in $(seq 50); do sleep 10; grep -q CARGOWAKE "$L" && break; done
+          echo "wake came: $(grep -c CARGOWAKE "$L")"; cat .nib/agents/w/server.json; echo; tail -1 "$L"
+          echo "#### back"; cargo install --git "$REPO" --tag v0.3.15 --locked 2>&1 | tail -3; nib --version
