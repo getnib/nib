@@ -9751,6 +9751,8 @@ impl Agent {
                         "[sail retry {attempt}/{max_attempts} in {s}s: {}]",
                         truncate(&last, 120)
                     );
+                } else {
+                    self.say_retry(indicator, attempt, max_attempts, s, &last);
                 }
                 if !self.sail_sleep(s * self.retry_base_ms) {
                     return Err("interrupted by user".into());
@@ -10406,7 +10408,7 @@ impl Agent {
         self.auto_handoff_if_over_cap();
         self.last_opencode_meta = None;
         let mut indicator =
-            ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
+            ThinkingIndicator::show(self.shows_waiting());
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
             let res = self.call_model_cmd(&argv, &body).map(|v| (v, false));
@@ -10523,6 +10525,8 @@ impl Agent {
                         println!("{note}");
                     }
                     let _ = io::stdout().flush();
+                } else {
+                    self.say_retry(&indicator, attempt, max_attempts, s, &last);
                 }
                 let cancel_flag = self.cancel.clone();
                 let use_global = self.use_global_cancel;
@@ -10531,9 +10535,7 @@ impl Agent {
                 }) {
                     return Err("interrupted by user".into());
                 }
-                indicator = ThinkingIndicator::show(
-                    self.interactive && self.color && io::stdout().is_terminal(),
-                );
+                indicator = ThinkingIndicator::show(self.shows_waiting());
             }
             let mut body = if is_anthropic {
                 let model = self.cfg["model"].as_str().unwrap_or("");
@@ -10724,6 +10726,23 @@ impl Agent {
             attempt += 1;
         }
         Err(last)
+    }
+
+    /// A person at a terminal sees that nib waits for the model, in a one-shot run too.
+    fn shows_waiting(&self) -> bool {
+        if self.interactive {
+            return self.color && io::stdout().is_terminal();
+        }
+        !self.quiet && self.single_shot && self.acp_sink.is_none() && io::stdout().is_terminal() && env::var("NO_COLOR").is_err()
+    }
+
+    /// Without this a run without network was silent for up to three minutes.
+    fn say_retry(&self, indicator: &ThinkingIndicator, attempt: u64, of: u64, wait_s: u64, why: &str) {
+        if self.quiet || self.acp_sink.is_some() {
+            return;
+        }
+        indicator.clear();
+        eprintln!("nib: no answer from the model yet, try {} of {of} in {wait_s}s: {}", attempt + 1, one_line(why, 160));
     }
 
     fn handle_interrupt(&mut self) -> bool {
