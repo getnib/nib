@@ -10,6 +10,8 @@
 
 **The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, `bash` as the main tool (plus one to look at pictures), and all agent state in plain files.
 
+**What it is good at today, and what you can check in five minutes:** start an agent in the background with `nib -n demo "your task" &`, end it with `kill -9` in the middle of its work, send it a message with `nib -n demo "go on"`, and it continues with what it had already done, because its whole memory is a plain file. Change a line in that file, `.nib/agents/demo/transcript.jsonl`, and the agent's next step works with your version.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh   # macOS & Linux
 ```
