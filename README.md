@@ -349,6 +349,8 @@ How to book: [email us](mailto:0xcindersec@gmail.com?subject=nib%20enterprise%20
 
 Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 
+**Settings a project brings.** A cloned project can bring its own `.nib/config.json`, `.mcp.json` or agents. What they could start, or where they could send your text and keys, counts only after you have said yes, once per setting, also in your own projects with such files: at a terminal nib shows the lines and asks, elsewhere it stops and names `nib trust FOLDER`. `NIB_TRUST_PROJECT=1` switches the question off for everything started from that shell, for containers and services. The question protects you from files, not from an agent: an agent can say yes itself, as it can run any program. See [`nib trust`](docs/CLI.md#nib-trust-settings-a-project-brings-with-it).
+
 ## Settings
 
 Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.

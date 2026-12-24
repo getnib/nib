@@ -30,6 +30,7 @@ use std::{
 
 mod mcp;
 mod tls;
+mod trust;
 
 /// Like std's, but a line that cannot be written (full disk, closed output) does not end the turn.
 macro_rules! eprintln {
@@ -315,6 +316,7 @@ const HELP: &str = r#"nib - a minimal agent loop
   nib -n <name> --message-file msg.md &        start an agent in the background (prefer a file over inline text)
   nib goal [-n NAME] [--status S|--clear] [text|@file|-]
                                                read or set chat-scoped goal.md (+ registry)
+  nib trust [FOLDER]                    say yes to the servers, programs and limits a project brings with it
   nib wake [-n NAME] [--at ISO|--in DUR|--clear] [--reason TEXT|--reason-file PATH] [--no-timer] [--json]
                                                one-shot self-wake only (no repeatable crons; external messages auto-cancel)
   nib eta set TITLE --eta 16:30 --cost 3 [--why TEXT] [--org ORG] [--id ID] [--chat THR] [--agent NAME]
@@ -2350,6 +2352,31 @@ fn append_event(dir: &Path, ev: &Value) {
     }
 }
 
+/// The folder somebody has to say yes to before the wake of this agent may start it: the agent came with
+/// a project, or its project has settings nobody has agreed to. Such a start would be refused, and after
+/// the last try the wake would be gone. So it waits, and says so once.
+fn wake_waits_for_a_yes(root: &Path, state_dir: &Path, name: &str) -> bool {
+    let folder = trust::holds_wake(state_dir, name).or_else(|| {
+        let (start, _) = agent_start(root, state_dir, name, None);
+        let lies_in = trust::project_of(state_dir).unwrap_or(root).to_path_buf();
+        [root.to_path_buf(), start_root(&start, root), lies_in].into_iter().find(|r| trust::is_open(r))
+    });
+    let Some(folder) = folder else {
+        return false;
+    };
+    let dir = agents_dir_in(state_dir).join(name);
+    let events = dir.join("events.jsonl");
+    let end = tail_from(&events, fs::metadata(&events).map_or(0, |m| m.len().saturating_sub(4096)));
+    if trust::no_links(&dir) && !end.lines().last().is_some_and(|l| l.contains("\"wake_waits_for_yes\"")) {
+        append_event(&dir, &json!({"t": now_ms() as u64, "kind": "wake_waits_for_yes", "folder": folder}));
+        let _ = fs::create_dir_all(dir.join("out"));
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("out/nib.log")) {
+            let _ = writeln!(f, "nib: the wake of {name} waits until somebody has said yes: nib trust '{}'", folder.display());
+        }
+    }
+    true
+}
+
 /// Fire the due wake `token` and return its text for the agent. The wake is not removed, only put
 /// off: the agent removes it when it has really started (`wake_answered`). A start program that
 /// fails, refuses or loses the message then costs minutes, not the wake.
@@ -2757,7 +2784,8 @@ fn set_wake_state_in(
     let clean_reason = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate(s, 300).to_string());
+        // Set again after a refused start, a text cut before stays the same: a yes is for this text.
+        .map(|s| if s.len() <= 400 { s.to_string() } else { truncate(s, 300) });
     let token = new_uuid_v4(&dir);
     let mut state = WakeState {
         wake_at,
@@ -2785,6 +2813,9 @@ fn set_wake_state_in(
         }
     }
 
+    if matches!(source, "cli" | "acp" | "repl") {
+        trust::agree_to_wake(state_dir, name);
+    }
     sync_wake_to_meta_and_registry(root, state_dir, &dir, name, Some(&state), now);
 
     if let Ok(mut ev) = fs::OpenOptions::new()
@@ -3586,6 +3617,13 @@ fn home_of_model(model: &str) -> Option<&'static str> {
 /// server nobody named, no key. `asked` is the model on this command line. Settles the server in `cfg`.
 fn refusal(cfg: &mut Value, dirs: (&Path, &Path, &Path), name: &str, conversation: bool, asked: Option<&str>) -> Option<String> {
     let (root, state_dir, dir) = dirs;
+    // The project an agent is recorded with, not only the folder this shell stands in, and the one it
+    // lies in: a project's registry may say that its agent works in `/`.
+    for folder in [Some(root), trust::project_of(state_dir).filter(|p| !same_path(p, root))].into_iter().flatten() {
+        if let Err(why) = trust::check(folder) {
+            return Some(format!("agent {name} is not started: {why}"));
+        }
+    }
     if let Some((f, why)) = damaged_config(root, state_dir) {
         return Some(config_damaged(name, &f, &why));
     }
@@ -3740,14 +3778,14 @@ fn save_start(start: Value, stays: (Value, Known), state_dir: &Path, name: &str,
     }
     let file = agents_dir_in(state_dir).join(name).join(START_FILE);
     if stays.1 == Known::Found {
-        write_atomic(&file, &stays.0.to_string());
+        write_atomic(&file, &trust::signed(stays.0));
     }
     let mut chosen = start;
     let changes: Vec<_> = over.iter().filter(|(k, _)| START_SET.contains(&k.as_str())).collect();
     for (k, v) in &changes {
         chosen["set"][k.as_str()] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
     }
-    (!changes.is_empty()).then(|| (file, chosen.to_string()))
+    (!changes.is_empty()).then(|| (file, trust::signed(chosen)))
 }
 
 /// Why this shell cannot start `name`. Calling a guessed server would send it the whole conversation.
@@ -3776,7 +3814,7 @@ fn keep_model_choice(agent: &Agent) {
     for k in START_SET {
         start["set"][k] = agent.cfg[k].clone();
     }
-    write_atomic(&file, &start.to_string());
+    write_atomic(&file, &trust::signed(start));
 }
 
 /// The program that starts agent `name`, with the agent's own project, launcher and model setup
@@ -8771,9 +8809,8 @@ impl Agent {
         if self.cfg["no_tools"].as_bool() == Some(true) {
             return (NO_TOOLS_PROMPT.to_string(), String::new());
         }
-        let custom = fs::read_to_string(self.state_dir.join("prompt.md"))
-            .ok()
-            .or_else(|| fs::read_to_string(self.root.join(".nib/prompt.md")).ok());
+        let custom = trust::read_text(&self.root, &self.state_dir.join("prompt.md"))
+            .or_else(|| trust::read_text(&self.root, &self.root.join(".nib/prompt.md")));
         let default_t = self.cfg["timeout_s"].as_u64().unwrap_or(120);
         let max_t = self.cfg["max_timeout_s"].as_u64().unwrap_or(3600);
         let single_shot_prompt = self.single_shot && self.acp_sink.is_none();
@@ -10428,7 +10465,7 @@ impl Agent {
             }
         }
         if !self.ephemeral && !(known && self.dir.join(SERVER_FILE).exists()) {
-            write_atomic(&self.dir.join(SERVER_FILE), &server_record(&self.cfg).to_string());
+            write_atomic(&self.dir.join(SERVER_FILE), &trust::signed(server_record(&self.cfg)));
         }
         self.server = Some(now);
         Ok(())
@@ -12408,6 +12445,9 @@ fn reap_stale_agents_with(
             continue;
         }
         if wake.wake_at_ms <= now {
+            if wake_waits_for_a_yes(root, state_dir, name) {
+                continue;
+            }
             let Some(msg) = fire_wake(root, state_dir, name, &wake.token, "reap") else {
                 continue;
             };
@@ -12607,7 +12647,7 @@ fn find_skills_in(
         collect_skill_files(&d, 0, &mut skill_files);
         let mut found = vec![];
         for p in skill_files {
-            let Ok(text) = fs::read_to_string(&p) else {
+            let Some(text) = trust::read_text(root, &p) else {
                 continue;
             };
             let mut name = p
@@ -12779,10 +12819,10 @@ fn agents_depth_from_env() -> usize {
         .unwrap_or(3)
 }
 
-fn read_rule_file(dir: &Path) -> Option<(PathBuf, String)> {
+fn read_rule_file(root: &Path, dir: &Path) -> Option<(PathBuf, String)> {
     for fname in ["AGENTS.md", "CLAUDE.md"] {
         let p = dir.join(fname);
-        if let Ok(raw) = fs::read_to_string(&p) {
+        if let Some(raw) = trust::read_text(root, &p) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Some((p, trimmed.to_string()));
@@ -12843,25 +12883,25 @@ fn agents_md_block_in_mode(
     let mut out: Vec<String> = Vec::new();
     if depth >= 1 {
         if let Some(h) = home {
-            if let Some((p, body)) = read_rule_file(&h.join(".agents")) {
+            if let Some((p, body)) = read_rule_file(h, &h.join(".agents")) {
                 push_rule_file(&p, body, &mut seen, &mut out);
             }
         }
     }
     if depth >= 2 {
         let llms = root.join("llms.txt");
-        if let Ok(raw) = fs::read_to_string(&llms) {
+        if let Some(raw) = trust::read_text(root, &llms) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 push_rule_file(&llms, trimmed.to_string(), &mut seen, &mut out);
             }
         }
-        if let Some((p, body)) = read_rule_file(&root.join(".agents")) {
+        if let Some((p, body)) = read_rule_file(root, &root.join(".agents")) {
             push_rule_file(&p, body, &mut seen, &mut out);
         }
     }
     if depth >= 3 {
-        if let Some((p, body)) = read_rule_file(root) {
+        if let Some((p, body)) = read_rule_file(root, root) {
             push_rule_file(&p, body, &mut seen, &mut out);
         }
         let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -12877,18 +12917,18 @@ fn agents_md_block_in_mode(
                     let mut cur = canon_root.clone();
                     for comp in comps[..comps.len() - 1].iter().take(inter_limit) {
                         cur.push(comp);
-                        if let Some((p, body)) = read_rule_file(&cur) {
+                        if let Some((p, body)) = read_rule_file(root, &cur) {
                             push_rule_file(&p, body, &mut seen, &mut out);
                         }
                     }
                 }
-                if let Some((p, body)) = read_rule_file(&canon_cwd) {
+                if let Some((p, body)) = read_rule_file(root, &canon_cwd) {
                     push_rule_file(&p, body, &mut seen, &mut out);
                 }
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string(root.join(".nib/AGENTS.md")) {
+    if let Some(raw) = trust::read_text(root, &root.join(".nib/AGENTS.md")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let body = if single_shot {
@@ -12901,7 +12941,7 @@ fn agents_md_block_in_mode(
     }
     if state_dir != root.join(".nib") {
         let state_agents = state_dir.join("AGENTS.md");
-        if let Ok(raw) = fs::read_to_string(&state_agents) {
+        if let Some(raw) = trust::read_text(root, &state_agents) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let body = if single_shot {
@@ -12914,7 +12954,7 @@ fn agents_md_block_in_mode(
         }
     }
     if !agent_dir.as_os_str().is_empty() {
-        if let Some((p, body)) = read_rule_file(agent_dir) {
+        if let Some((p, body)) = read_rule_file(root, agent_dir) {
             push_rule_file(&p, body, &mut seen, &mut out);
         }
     }
@@ -13933,6 +13973,16 @@ fn run_acp_loop<R: BufRead, W: Write + Send + 'static>(
                         write_rpc_line(
                             &shared_writer,
                             &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"missing sessionId"}}),
+                        );
+                    }
+                    continue;
+                }
+                // The editor opens a project of its own choice; nib may stand somewhere else.
+                if let Err(why) = trust::check(&cwd) {
+                    if let Some(rid) = id {
+                        write_rpc_line(
+                            &shared_writer,
+                            &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":why}}),
                         );
                     }
                     continue;
@@ -15371,6 +15421,8 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
             let target = setup_target_path(root, false);
             if let Err(e) = save_model_config(&target, &choice) {
                 eprintln!("nib: {e}");
+            } else if target.starts_with(root) {
+                trust::agreed(root);
             }
         } else {
             check_model_configured(&cfg);
@@ -16756,6 +16808,8 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
     let (events, log) = (dir.join("events.jsonl"), dir.join("out/nib.log"));
     let size = |f: &Path| fs::metadata(f).map_or(0, |m| m.len());
     let mut at_ms = at_ms;
+    // Some: the wake is due and waits for a yes; the last answer at that time.
+    let mut waits: Option<Option<std::time::SystemTime>> = None;
     // Where to look for a start of the agent: from the first firing on. A launcher may have
     // returned long before the agent started. A timer that takes over a fired wake starts here.
     let mut since = read_wake_state(&dir).filter(|w| w.tries > 0).map(|_| size(&events));
@@ -16776,12 +16830,20 @@ fn run_wake_wait(root: &Path, state_dir: &Path, name: &str, at_ms: u64, token: &
                 Some(w) if w.token == token || w.token == DAMAGED_WAKE => {}
                 _ => return 0,
             }
+            if waits.is_some_and(|before| before != trust::answered_at()) {
+                break;
+            }
             let rem = at_ms.saturating_sub(now);
             thread::sleep(Duration::from_millis(rem.min(2000)));
         }
         if since.is_some_and(woke) {
             wake_answered(root, state_dir, name, token);
             return 0;
+        }
+        if wake_waits_for_a_yes(root, state_dir, name) {
+            waits = Some(trust::answered_at());
+            at_ms = now_ms() as u64 + 30_000;
+            continue;
         }
         let log_len = size(&log);
         let since = *since.get_or_insert_with(|| size(&events));
@@ -17117,12 +17179,77 @@ fn stdout_line(s: &str) {
     outln!("{s}");
 }
 
+/// After a yes: what came due in the meantime comes now, not with the next message.
+fn deliver_waiting_wakes(root: PathBuf) {
+    let Some(exe) = own_exe() else { return };
+    let quiet = |c: &mut Command| c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+    quiet(Command::new(exe).arg("__reap").current_dir(root).env_remove("NIB_ROOT").env_remove("NIB_STATE_DIR"));
+}
+
+/// The project of an agent asks a question nobody has answered (`trust`). An agent that nib itself made
+/// here still gets its message, and a wake that an older nib has used up already is set again. Nothing
+/// else of the project is read or started.
+fn keep_refused_message(root: &Path, args: &[String], parent: Option<&str>) -> bool {
+    let commands = ["-i", "--interactive", "goal", "wake", "reap"];
+    let first = args.first().map_or("", String::as_str);
+    if commands.contains(&first) || first.starts_with("__") {
+        return false;
+    }
+    let Some(parsed) = parse_run_args(args).ok().filter(|p| !p.fresh && !p.print_mode && validate_agent_name(&p.name).is_ok()) else {
+        return false;
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let state_dir = agent_state_dir(root, &cwd, &parsed.name);
+    let dir = agents_dir_in(&state_dir).join(&parsed.name);
+    let is_wake = runtime_env_var("NIB_WAKE_FIRE").as_deref() == Some("1");
+    if !has_conversation(&dir) || !(if is_wake { trust::no_links(&dir) } else { trust::is_own_agent(&dir) }) {
+        return false;
+    }
+    let text = match (&parsed.message_file, parsed.task.as_deref()) {
+        (Some(f), _) => fs::read_to_string(f).unwrap_or_default(),
+        (None, task) => resolve_task_text(task.unwrap_or("-"), &mut io::stdin().lock()).unwrap_or_default(),
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    if is_wake {
+        // No timer: it would run the agent's launcher. The yes, or the next nib command after it, delivers.
+        // Anew also when it is still there: this start counted as a try, and after the last one it would be gone.
+        let token = runtime_env_var("NIB_WAKE_TOKEN").unwrap_or_default();
+        let reason = text.trim_start_matches("[self-wake]").trim();
+        return read_wake_state(&dir).is_some_and(|w| w.token != token)
+            || set_wake_state_in(root, &state_dir, &parsed.name, now_ms() as u64, Some(reason), false, "start_refused").is_ok();
+    }
+    // Whoever tries the same line again does not ask twice.
+    let raw = fs::read_to_string(dir.join(TRANSCRIPT)).unwrap_or_default();
+    let last = raw.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok());
+    let again = last.is_some_and(|m| m["role"] == "user" && m["content"].as_str() == Some(text.as_str()));
+    again || send_ping(&dir, parent, &text).is_ok()
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     // Set by the agent whose bash tool started this process. Read now, before this agent names itself.
     let parent = runtime_env_var("NIB_AGENT").filter(|s| !s.trim().is_empty());
     let root = find_root();
-    let code = match args.first().map(|s| s.as_str()) {
+    let first = args.first().map(|s| s.as_str());
+    let looks_only = ["-h", "--help", "-V", "--version", "trust", "eta", "scaffold", "meter", "__wake-store", "__advisor-relay",
+        // These look for themselves: a timer waits for the answer, an editor names the project.
+        "__wake-wait", "--acp"];
+    if !first.is_some_and(|a| looks_only.contains(&a)) {
+        if let Err(why) = trust::check(&root) {
+            let kept = keep_refused_message(&root, &args, parent.as_deref());
+            die(&format!("{why}\n{}", if kept { "The message is kept and is read at the next start" } else { "Nothing was sent, started or saved." }));
+        }
+    }
+    let code = match first {
+        Some("trust") => {
+            let code = trust::cmd(&args[1..], &root);
+            if code == 0 {
+                deliver_waiting_wakes(args[1..].iter().find(|a| !a.starts_with('-')).map_or(root.clone(), PathBuf::from));
+            }
+            code
+        }
         None => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
                 cmd_interactive(&root, &[], parent)

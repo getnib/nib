@@ -67,8 +67,15 @@ impl Box_ {
         fs::create_dir_all(wt.join(".nib/bin")).unwrap();
         wt
     }
+    /// The person agrees to the projects of these tests; tests/trust.rs is about the question.
+    fn agree(&self) {
+        for project in fs::read_dir(&self.dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.join(".nib").is_dir()) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_nib")).args(["trust", "--yes"]).arg(project).env("HOME", self.home()).output();
+        }
+    }
     /// `nib ARGS` from `cwd`, with the sender's own `NIB_MODEL` / `NIB_MODEL_CMD` when `model` is set.
     fn nib(&self, cwd: &Path, model: Option<&str>, args: &[&str]) -> Command {
+        self.agree();
         let mut c = Command::new(env!("CARGO_BIN_EXE_nib"));
         for (k, _) in std::env::vars() {
             if k.starts_with("NIB_") || k.ends_with("_API_KEY") || k == "AGENTS_ROOT" || k == "SAILBOX_ID" {
@@ -216,6 +223,7 @@ fn advisor(b: &Box_) -> (PathBuf, PathBuf) {
 
 impl Box_ {
     fn launch(&self, launcher: &Path, args: &[&str]) {
+        self.agree();
         let mut c = Command::new(launcher);
         c.args(["-n", "advisor"]).args(args).env("HOME", self.home()).stdin(Stdio::null());
         for k in ["NIB_AGENT", "NIB_RESTARTED", "NIB_WAKE_FIRE", "NIB_EXTERNAL_WAKE_SCHEDULER", "SAILBOX_ID"] {
