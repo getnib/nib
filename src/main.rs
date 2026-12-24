@@ -7747,6 +7747,10 @@ impl Agent {
     /// Soft wake rule at stop (no block): flag the reminder line if the stop had neither a wake
     /// <=45m nor recent notes while the agent was mid-work.
     fn wake_soft_check_stop(&mut self, mid_work: bool) {
+        // The rule is for agents that run unattended; a person's next question must not carry it.
+        if self.cfg["require_wake_decision"].as_bool() != Some(true) {
+            return;
+        }
         let now = now_ms() as u64;
         let wake = read_wake_state(&self.dir);
         if wake.as_ref().is_some_and(|w| {
