@@ -124,8 +124,8 @@ fn an_old_agent_goes_where_the_shell_says_and_nowhere_else() {
         assert!(e.contains("would go to https://api.openai.com/v1 (because OPENAI_API_KEY is set)") && e.contains("The message is kept"), "{e}");
         assert!(!h.agent("server.json").exists());
     }
-    // Named once, it is known from then on, and the kept messages are there.
-    let o = h.nib(&[], &["-n", "w", "-m", "m1", &format!("api_base={}", a.url), "go on"]);
+    // Named once, also without the model, it is known from then on, and the kept messages are there.
+    let o = h.nib(&[], &["-n", "w", &format!("api_base={}", a.url), "go on"]);
     assert_eq!((o.status.code(), a.took("PRIVATE three")), (Some(0), 1), "{}", said(&o));
     let o = h.nib(&[("OPENAI_API_KEY", "k"), ("NIB_MODEL", "other")], &["-n", "w", "PRIVATE four"]);
     assert_eq!((o.status.code(), a.took("PRIVATE four")), (Some(0), 1), "{}", said(&o));
@@ -151,26 +151,65 @@ fn an_agent_stays_on_its_server_whatever_happens_to_the_config() {
         h.config(&json!({"api_base": a.url}).to_string());
         run(&[], &["-m", "m1", "PRIVATE one"]);
         assert_eq!(a.took("PRIVATE one"), 1);
-        for config in [None, Some("{}"), Some(""), Some("[]"), Some("{\"api_base\": 1,}")] {
+        for config in [None, Some("{}")] {
             match config {
                 Some(c) => h.config(c),
                 None => fs::remove_file(h.0.join(".nib/config.json")).unwrap(),
             }
-            for (key, model) in [("OPENAI_API_KEY", "m1"), ("ANTHROPIC_API_KEY", "claude-sonnet-5-5"), ("SAIL_API_KEY", "sail/zai-org/GLM-5"), ("OPENCODE_API_KEY", "opencode-go/x"), ("NIB_API_KEY", "m1")] {
+            // Models that only one provider has: a clear line instead of a request.
+            for (key, model) in [("SAIL_API_KEY", "sail/zai-org/GLM-5"), ("OPENCODE_API_KEY", "opencode-go/x")] {
+                let o = run(&[(key, "the-key")], &["-m", model, "PRIVATE other"]);
+                assert_eq!((o.status.code(), a.took("")), (Some(1), 0), "{tag} {config:?} {model}");
+                assert!(said(&o).contains(&format!("model {model} runs at https://")) && said(&o).contains("The message is kept"), "{}", said(&o));
+            }
+            for (key, model) in [("OPENAI_API_KEY", "m1"), ("ANTHROPIC_API_KEY", "claude-sonnet-5-5"), ("NIB_API_KEY", "m1")] {
                 let o = run(&[(key, "the-key")], &["-m", model, "PRIVATE next"]);
                 let got = a.got.lock().unwrap().join("");
                 assert!(!got.contains("the-key"), "{tag} {config:?} {model}: a key for somebody else");
                 assert_eq!(a.took("PRIVATE next"), 1, "{tag} {config:?} {model}: {}", said(&o));
             }
         }
+        // A file that cannot be used stops the agent, whatever else is known; the message is kept.
+        for config in ["", "[]", "{\"api_base\": 1,}"] {
+            h.config(config);
+            let o = run(&[("OPENAI_API_KEY", "the-key"), ("NIB_MODEL", "m1")], &["-m", "m1", "PRIVATE damaged"]);
+            assert_eq!((o.status.code(), a.took("")), (Some(1), 0), "{tag} {config:?}");
+            assert!(said(&o).contains("config.json does not parse (") && said(&o).contains("The message is kept"), "{}", said(&o));
+        }
+        fs::remove_file(h.0.join(".nib/config.json")).unwrap();
+        // So does a missing model.
+        let o = run(&[], &["PRIVATE no model"]);
+        if tag == "unnamed" {
+            assert!(o.status.code() == Some(1) && said(&o).contains("no model set") && said(&o).contains("The message is kept"), "{}", said(&o));
+        }
+        a.took("");
         // Another server in the config is named by somebody.
         let b = Server::new();
         h.config(&json!({"api_base": b.url}).to_string());
         run(&[], &["-m", "m1", "PRIVATE moved"]);
+        let got = b.got.lock().unwrap().join("");
+        assert!(got.contains("PRIVATE damaged") && got.contains("PRIVATE other"), "{tag}: kept and read");
         assert_eq!((a.took("PRIVATE"), b.took("PRIVATE moved")), (0, 1), "{tag}");
         h.config("{}");
         run(&[], &["-m", "m1", "PRIVATE stays"]);
         assert_eq!((a.took("PRIVATE"), b.took("PRIVATE stays")), (0, 1), "{tag}");
+    }
+}
+
+#[test]
+fn the_key_of_one_server_does_not_go_to_another() {
+    let (a, b) = (Server::new(), Server::new());
+    for (tag, name) in [("keyn", vec!["-n", "w"]), ("keyu", vec![])] {
+        let h = Home::new(tag);
+        let shell = [("NIB_API_BASE", a.url.as_str()), ("NIB_API_KEY", "key-of-a")];
+        let to_b = format!("api_base={}", b.url);
+        h.nib(&shell, &[&name[..], &["-m", "m1", &to_b, "PRIVATE"]].concat());
+        assert!(!b.got.lock().unwrap().join("").contains("key-of-a"), "{tag}");
+        assert_eq!((a.took(""), b.took("PRIVATE")), (0, 1), "{tag}");
+        // Without a server beside it, the key is for the one on the command line.
+        h.nib(&[("NIB_API_KEY", "key-of-b")], &["-p", "-m", "m1", &to_b, "PRIVATE"]);
+        assert!(b.got.lock().unwrap().join("").contains("key-of-b"), "{tag}");
+        b.took("");
     }
 }
 

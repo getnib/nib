@@ -773,7 +773,7 @@ fn y1_after_a_move_dash_m_works_as_the_refusal_says() {
     fs::remove_file(launcher).unwrap();
     fs::remove_dir_all(root).unwrap();
     let (ok, out) = b.try_run(None, &["-n", "advisor", "SECOND"]);
-    assert!(!ok && out.contains("choose a model with -m"), "{out}");
+    assert!(!ok && out.contains("nib -n advisor -m good api_base=URL"), "{out}");
     let (ok, out) = b.try_run(Some("cheap"), &["-m", "cheap", "-n", "advisor", "THIRD"]);
     assert!(ok, "refused with -m too: {out}");
 }
