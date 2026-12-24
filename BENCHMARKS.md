@@ -18,6 +18,10 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with four entries of 2026-12-24, marked 06:11Z in the file (a tool killed at the start in all three starts has not solved the task; whether a try is void never depends on its result; who saw results early; the program that repeats tries prints no grades): `d142a071b7b9617485b965b15ec002a9fe56c307acff79c393070412a07de0cb`
 - the rule with four more entries of 2026-12-24, 06:20 UTC and later, written while the run was going (the tools were not started in the alternating order the rule describes; all stops of the runner; one more early look at results; no third try, whatever the result): `39de32382a59d33110e517c82bcad81f7c13a69764da230ecd0c5126a6fd51c9`
 - the rule with two entries of 2026-12-24, 07:00 UTC (four void tries are repeated beside the main part, not after it; other tests of ours use the same model service from then on): `8eb65a205d9916efe9bc8a00ebbb34a1037ba5cf8fe771b0ec8fa9c00d17c391`
+- the rule with two entries of 2026-12-24, written 07:52 UTC (the open tasks are also started from the end of the list, to be done in time; another early look at results): `915ab3a45ea6222789c67bf245d00aa930e9c583ead477faa0427d1153d21237`
+- the rule with a corrected time in those two entries, 07:57 UTC: `2acf56eb9838c7cf5cdbb0ad6b644c5d85f9d3565b2c3173887bf1dae491c42b`
+- the rule with four entries of 2026-12-24, 08:15 UTC (a fifth fault of our translators; one more try of Claude Code is void because of it and is repeated. Two of our agents knew the result of that try before they decided, so the page will also give the verdict with it counted): `35c709bbef3c322bee6175e09d93b2beb64b108db3a496cfbb884467b84f2c7c`
+- the rule with a correction of those entries, 08:20 UTC (what `nib` does when it meets the same refusal; an agent who did not know the result checked the decision): `cf25ca67212ea61a778d8315f36b4a57704634cec523b07ddbcde716f9d5f81d`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
