@@ -61,6 +61,8 @@ pub(crate) fn http_agent() -> ureq::AgentBuilder {
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// A model call is in flight. An interrupt ends the turn only when its answer arrives.
+static IN_MODEL_CALL: AtomicBool = AtomicBool::new(false);
 
 fn is_global_cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
@@ -74,7 +76,10 @@ fn install_sigint_handler() {
     // ctrlc registers SIGINT on Unix and a console CTRL_C_EVENT handler on
     // Windows, setting the global cancel flag for the active turn.
     let _ = ctrlc::set_handler(|| {
-        CANCELLED.store(true, Ordering::SeqCst);
+        let first = !CANCELLED.swap(true, Ordering::SeqCst);
+        if first && IN_MODEL_CALL.load(Ordering::SeqCst) {
+            eprintln!("\n[interrupt received: nib stops when the model's answer arrives]");
+        }
     });
 }
 
@@ -10579,7 +10584,9 @@ impl Agent {
                 );
             }
             let model_t0 = Instant::now();
+            IN_MODEL_CALL.store(true, Ordering::SeqCst);
             let model_res = self.call_model();
+            IN_MODEL_CALL.store(false, Ordering::SeqCst);
             self.timing.model_ms += model_t0.elapsed().as_millis() as u64;
             let (resp, streamed) = match model_res {
                 Ok(v) => {
