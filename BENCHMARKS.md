@@ -17,6 +17,7 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with an entry about a short stop of new starts, 05:57 to 05:58 UTC on 2026-12-24, and one try of OpenCode that is run again because OpenCode was killed before it had written 1,000 tokens (the rule said so before the start): `4f77db6db4a002d397711693188fa2508ae9ea7a2ea64dd6bb3ff0c4bec6c258`
 - the rule with four entries of 2026-12-24, marked 06:11Z in the file (a tool killed at the start in all three starts has not solved the task; whether a try is void never depends on its result; who saw results early; the program that repeats tries prints no grades): `d142a071b7b9617485b965b15ec002a9fe56c307acff79c393070412a07de0cb`
 - the rule with four more entries of 2026-12-24, 06:20 UTC and later, written while the run was going (the tools were not started in the alternating order the rule describes; all stops of the runner; one more early look at results; no third try, whatever the result): `39de32382a59d33110e517c82bcad81f7c13a69764da230ecd0c5126a6fd51c9`
+- the rule with two entries of 2026-12-24, 07:00 UTC (four void tries are repeated beside the main part, not after it; other tests of ours use the same model service from then on): `8eb65a205d9916efe9bc8a00ebbb34a1037ba5cf8fe771b0ec8fa9c00d17c391`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
