@@ -16,6 +16,7 @@ fn note(home: &Path, cwd: &str, args: &[&str], root: Option<&Path>) -> usize {
     let out = c.output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
+    println!("in {cwd}: nib {args:?} said: {said}");
     said.matches("so commands run in").count()
 }
 
@@ -23,7 +24,8 @@ fn note(home: &Path, cwd: &str, args: &[&str], root: Option<&Path>) -> usize {
 fn the_note_is_said_once_and_only_when_it_is_true() {
     let home = std::env::temp_dir().join(format!("nib-home-note-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
-    for d in ["shop", "other", "proj/.nib"] {
+    // `.nib` as after a first run in the home folder; without it a `/tmp/.nib` above would be found.
+    for d in [".nib", "shop", "other", "proj/.nib"] {
         fs::create_dir_all(home.join(d)).unwrap();
     }
     let home = home.canonicalize().unwrap();
