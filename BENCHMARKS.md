@@ -13,6 +13,7 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with an entry about a pause, 2026-12-24, 00:30 UTC: `cdc93942a31e1c765d2dda3b8477d8b036365ede220d9618448525c41cb7f3e3`
 - the rule with a correction of that entry, marked 00:33Z in the file (a try that reaches its time limit counts, it is not repeated): `a8f7a3f3e28a68bd129df19927e28e08a95c6e4224ec36a2110aa284ddd9c34f`
 - the rule with an entry made during the run about full memory, marked 01:40Z in the file (a try that ends because the tool's own programs filled the memory counts, for all three tools): `ffb435a1f05101ebe7da7f1d43cb5bbee395da8e88554162bfad810858edaa88`
+- the rule with an entry about another pause of new starts, 01:20 to 01:35 UTC, because the machine was overloaded: `185afc3cffdc36c44aef6dc20419ee48b318d1e4ff610f657eb7912acf5cf8ed`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
