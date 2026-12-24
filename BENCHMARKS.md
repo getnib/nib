@@ -10,6 +10,8 @@ So that you can check later that the rule was not changed to fit the result, her
 - the rule with the entries made during the run, 23:31 UTC: `59db052e81cbf4a17112c374f648d367380692a96b4400d2098058f66c91832d`
 - the script that counts and decides: `ca9e65139b8b1a91f66d1ca9df1a1ac2f68112588cbd5c956e53b8d6bb4971c6`
 - the rule with further entries, 23:49 UTC (when our Claude Code result counts as near its published one, and a correction about the order of the tries): `e52f5030227a1c9e9cdc853ded74f192c1e94a0dc8a3e92dd4cf9615ff596ec4`
+- the rule with an entry about a pause, 2026-12-24, 00:30 UTC: `cdc93942a31e1c765d2dda3b8477d8b036365ede220d9618448525c41cb7f3e3`
+- the rule with a correction of that entry, 00:31 UTC (a try that reaches its time limit counts, it is not repeated): `a8f7a3f3e28a68bd129df19927e28e08a95c6e4224ec36a2110aa284ddd9c34f`
 
 All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
