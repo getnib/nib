@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+  <title>Quarterly Report</title>
+  <script>alert('xss')</script>
+  <style>body { font-family: sans-serif; }</style>
+</head>
+<body onload="evil()">
+  <h1>Quarterly Report</h1>
+  <p id="intro">Hello <b>world</b>, this page is safe to keep.</p>
+  <p><a href="javascript:alert(1)">bad link</a> and <a href="https://example.com/ok">good link</a></p>
+  <img src="x.png" onerror="alert(2)" alt="chart">
+  <form action="javascript:void(0)"><input name="q" value="search"></form>
+  <table><tr><td colspan="2">A &amp; B</td></tr></table>
+  <iframe src="javascript:alert(3)"></iframe>
+  <svg onload=alert(4)></svg>
+  <p style="color:red">Style kept</p>
+</body>
+</html>
