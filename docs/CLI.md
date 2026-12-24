@@ -105,7 +105,7 @@ Streams the reply, prints each command before running it, and Ctrl+C stops the c
 | `/help` (`/h`, `/?`) | Built-in command list. |
 | `/diff` | Show `git status` and `git diff` in the workspace. |
 | `/cost` | Show tokens, cached tokens, cost and transcript size. |
-| `/model [NAME]` | Show or switch the model for the next turn. |
+| `/model [NAME [api_base=URL]]` | Show or switch the model for the next turn. When the model runs at another server, nib asks for the address first. |
 | `/goal [TEXT\|status S\|clear]` | Read, set or update the chat goal. |
 | `/wake [DUR\|ISO [REASON]\|clear]` | Show, arm or clear the one-shot self-wake. |
 | `/clear` | Reset the conversation history for a new task. |
@@ -123,6 +123,9 @@ A message never decides how a named agent runs. `agents/NAME/start.json` holds i
 
 - `env`: `NIB_ROOT`, `NIB_WAKE_BIN` (the launcher), `NIB_MODEL`, `NIB_MODEL_CMD`, `NIB_API_BASE`, `NIB_API_FORMAT`, `NIB_REASONING_EFFORT`, `NIB_TAIL_EFFORT` and `NIB_TAIL_EFFORT_TURN` as they were when the agent was created. Keys such as `NIB_API_KEY` are not kept: they come from the shell or the launcher that starts the agent.
 - `set`: later changes with `-m`, `model=...`, `model_cmd=...`, `api_base=...`, `api_format=...`, `api_key_env=...` or `/model`.
+- **The server is kept apart, in `agents/NAME/server.json`,** also for the unnamed agent `main` and for editor sessions. nib writes it before the agent's first request. From then on the conversation goes to no other server until you name one: `api_base=URL` with a message, `api_base` in a config file, `/model NAME api_base=URL` in a session, for `main` also `NIB_API_BASE`. A provider key in the shell, a model name or a lost or damaged config file never move it. `-m` changes only the model.
+- An agent with a conversation from nib 0.3.24 or older has no such file. `NIB_API_BASE` in your shell or `api_base` in a config file names its server; an agent that last ran on Sail stays there. Otherwise nib stops before the first request, says where the conversation would have gone, and keeps the message. Name the server once: `nib -n NAME api_base=URL "go on"`.
+- nib does not follow a redirect of a model server; it shows the address.
 - A model that came from a config file is not copied here; editing that file still changes the agent.
 - `-m` is recorded with that model's first answer. A running agent does not take it; nib says so.
 - When a config file does not parse and the model comes from config files, nib keeps the message, names the file and exits with 1.
@@ -185,6 +188,7 @@ When a Sail (flex) call sits in the provider queue for more than 60s, `nib` reco
     transcript.last_good.jsonl  last-known-good snapshot, updated after each successful model call
     transcript.corrupt-<ms>.jsonl  a broken transcript.jsonl kept aside when nib auto-recovered
     start.json              how the agent is started: project, launcher, model settings
+    server.json             the server its conversation goes to
     run.lock                held by the process that runs the agent
     model.json              the running model_cmd program, there only during the call
     goal.md                 chat-scoped goal document

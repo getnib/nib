@@ -36,6 +36,8 @@ nib -m claude-sonnet-5-5 "fix tests"                 # Anthropic API key
 
 Keys are read from the environment by the name in `api_key_env` (default `NIB_API_KEY`). With no `NIB_API_BASE`/`NIB_MODEL` set, `nib` auto-detects `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY` and `SAIL_API_KEY`. Check the order of precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/config.json` > `~/.config/nib/config.json`.
 
+**"its conversation would go to ..., and nobody has named that server for it":** the agent talked to a server that an older nib did not write down. Name the right one once: `nib -n NAME api_base=URL "go on"` (without `-n NAME` for the unnamed agent). `SAIL_API_KEY` is sent to Sail only; for a proxy of your own add `api_key_env=SAIL_API_KEY`.
+
 If you use a gateway, set the endpoint and key (the default key variable is `NIB_API_KEY`):
 
 ```sh
