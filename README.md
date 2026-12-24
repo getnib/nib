@@ -355,7 +355,7 @@ Precedence: CLI flags / `key=value` > `NIB_*` environment variables > `.nib/conf
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `$NIB_MODEL` | Model ID (`opencode-go/*`, `sail/<model>`, an API model id, or a local-server model; subscription prefixes `claude/*`, `agy/*`, `codex/*` are refused since v0.3.6) |
+| `model` | `$NIB_MODEL` | Model ID (`opencode-go/*`, `sail/<model>`: these two prefixes name the provider; an API model id, or a local-server model; subscription prefixes `claude/*`, `agy/*`, `codex/*` are refused since v0.3.6) |
 | `api_base` | `$NIB_API_BASE` or auto-detected | API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, etc.) |
 | `api_key_env` | `NIB_API_KEY` or auto-detected | Environment variable holding the API key |
 | `api_format` | `$NIB_API_FORMAT` or auto | `"openai"` or `"anthropic"` (auto-detected from `api_base` / key) |

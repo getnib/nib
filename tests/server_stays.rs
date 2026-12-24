@@ -190,11 +190,26 @@ fn only_the_file_an_agent_got_its_server_from_moves_it() {
     let o = h.nib(&[], &["-n", "w", "PRIVATE three"]);
     assert_eq!((a.took(""), b.took("PRIVATE three")), (0, 1), "{}", said(&o));
     assert!(said(&o).contains(".nib/config.json names it"), "{}", said(&o));
+    let events = fs::read_to_string(h.agent("events.jsonl")).unwrap();
+    assert_eq!(events.matches("\"kind\":\"server_moved\"").count(), 1);
     // An empty address, as in `api_base=$UNSET`, names nobody and stays nowhere.
     for _ in 0..2 {
         let o = h.nib(&[], &["-n", "w", "api_base=", "PRIVATE four"]);
         assert_eq!(b.took("PRIVATE four"), 1, "{}", said(&o));
     }
+}
+
+#[test]
+fn whoever_changed_the_provider_reads_how_the_agent_follows() {
+    let (a, h) = (Server::new(), Home::new("follow"));
+    h.nib(&[("NIB_API_BASE", &a.url)], &["-n", "w", "-m", "m1", "one"]);
+    // As if its first answer had come from Anthropic.
+    fs::remove_file(h.agent("start.json")).unwrap();
+    let rec = json!({"server": "https://api.anthropic.com/v1", "api_base": "https://api.anthropic.com/v1", "api_format": "anthropic", "api_key_env": "ANTHROPIC_API_KEY"});
+    fs::write(h.agent("server.json"), rec.to_string()).unwrap();
+    let o = h.nib(&[("OPENAI_API_KEY", "k"), ("NIB_MODEL", "m1")], &["-n", "w", "next"]);
+    let e = said(&o);
+    assert!(o.status.code() == Some(1) && e.contains("needs ANTHROPIC_API_KEY") && e.contains("nib -n w -m MODEL api_base=https://api.openai.com/v1"), "{e}");
 }
 
 #[test]

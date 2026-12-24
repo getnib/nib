@@ -73,6 +73,8 @@ fn redirected(r: &ureq::Response) -> Option<String> {
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// A model call is in flight. An interrupt ends the turn only when its answer arrives.
+static IN_MODEL_CALL: AtomicBool = AtomicBool::new(false);
 
 fn is_global_cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
@@ -86,7 +88,10 @@ fn install_sigint_handler() {
     // ctrlc registers SIGINT on Unix and a console CTRL_C_EVENT handler on
     // Windows, setting the global cancel flag for the active turn.
     let _ = ctrlc::set_handler(|| {
-        CANCELLED.store(true, Ordering::SeqCst);
+        let first = !CANCELLED.swap(true, Ordering::SeqCst);
+        if first && IN_MODEL_CALL.load(Ordering::SeqCst) {
+            eprintln!("\n[interrupt received: nib stops when the model's answer arrives]");
+        }
     });
 }
 
@@ -3129,6 +3134,22 @@ fn find_root_with(cwd: &Path, get_env: &dyn Fn(&str) -> Option<String>) -> PathB
     }
 }
 
+/// One run in the home folder makes `~/.nib`, and an agent started in a project below it then works in
+/// the home folder. Said at the start, because nothing else shows it. `root` is the agent's own root:
+/// an agent that has its own project does not get here.
+fn home_root_notice(root: &Path, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    if !home.is_some_and(|h| same_path(h, root)) || same_path(cwd, root) {
+        return None;
+    }
+    let (r, c) = (root.display(), cwd.display());
+    Some(format!("nib: using {r}/.nib, so commands run in {r}, not in {c}. For an agent of its own here: mkdir {c}/.nib"))
+}
+
+/// The caller chose the folder itself; asked before the agent's own setup goes into the environment.
+fn root_is_chosen() -> bool {
+    ["NIB_ROOT", "AGENTS_ROOT", "NIB_STATE_DIR"].iter().any(|k| runtime_env_var(k).is_some_and(|v| !v.trim().is_empty()))
+}
+
 fn find_root() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     find_root_with(&cwd, &runtime_env_var)
@@ -3509,6 +3530,9 @@ fn settle_server(cfg: &mut Value, dir: &Path, name: &str, conversation: bool, as
                 Some(f) => format!(", because {f} names it"),
             };
             eprintln!("nib: {name} moves with its conversation from {own} to {}{why}", server_of(cfg));
+            if !LOOK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+                append_event(dir, &json!({"t": now_ms() as u64, "kind": "server_moved", "from": own, "to": server_of(cfg), "because": cfg["_named_in"]}));
+            }
         }
         return Ok(());
     }
@@ -3568,10 +3592,17 @@ fn refusal(cfg: &mut Value, dirs: (&Path, &Path, &Path), name: &str, conversatio
     if let Some(why) = no_model(cfg) {
         return Some(why.into());
     }
+    let (shells, key) = (server_of(cfg), cfg["api_key_env"].as_str().unwrap_or("").to_string());
     if let Err(why) = settle_server(cfg, dir, name, conversation, asked) {
         return Some(why);
     }
-    missing_key(cfg, &|k| runtime_env_var(k).is_some_and(|v| !v.is_empty()))
+    let has = |k: &str| runtime_env_var(k).is_some_and(|v| !v.is_empty());
+    let mut why = missing_key(cfg, &has)?;
+    // Whoever has gone over to another provider reads how the agent follows.
+    if conversation && !same_server(&shells, &server_of(cfg)) && key != DEFAULT_API_KEY_ENV && has(&key) {
+        why += &format!("\nOr move {name} with its conversation to {shells}, with a model of that server:\n  {} -m MODEL api_base={shells} \"go on\"", called(name));
+    }
+    Some(why)
 }
 
 /// No key for this model: the answer of a provider would name the wrong key and account.
@@ -7747,6 +7778,10 @@ impl Agent {
     /// Soft wake rule at stop (no block): flag the reminder line if the stop had neither a wake
     /// <=45m nor recent notes while the agent was mid-work.
     fn wake_soft_check_stop(&mut self, mid_work: bool) {
+        // The rule is for agents that run unattended; a person's next question must not carry it.
+        if self.cfg["require_wake_decision"].as_bool() != Some(true) {
+            return;
+        }
         let now = now_ms() as u64;
         let wake = read_wake_state(&self.dir);
         if wake.as_ref().is_some_and(|w| {
@@ -9747,6 +9782,8 @@ impl Agent {
                         "[sail retry {attempt}/{max_attempts} in {s}s: {}]",
                         truncate(&last, 120)
                     );
+                } else {
+                    self.say_retry(indicator, attempt, max_attempts, s, &last);
                 }
                 if !self.sail_sleep(s * self.retry_base_ms) {
                     return Err("interrupted by user".into());
@@ -10402,7 +10439,7 @@ impl Agent {
         self.auto_handoff_if_over_cap();
         self.last_opencode_meta = None;
         let mut indicator =
-            ThinkingIndicator::show(self.interactive && self.color && io::stdout().is_terminal());
+            ThinkingIndicator::show(self.shows_waiting());
         if let Some(argv) = parse_model_cmd(&self.cfg["model_cmd"]) {
             let body = self.openai_req_body();
             let res = self.call_model_cmd(&argv, &body).map(|v| (v, false));
@@ -10519,6 +10556,8 @@ impl Agent {
                         println!("{note}");
                     }
                     let _ = io::stdout().flush();
+                } else {
+                    self.say_retry(&indicator, attempt, max_attempts, s, &last);
                 }
                 let cancel_flag = self.cancel.clone();
                 let use_global = self.use_global_cancel;
@@ -10527,9 +10566,7 @@ impl Agent {
                 }) {
                     return Err("interrupted by user".into());
                 }
-                indicator = ThinkingIndicator::show(
-                    self.interactive && self.color && io::stdout().is_terminal(),
-                );
+                indicator = ThinkingIndicator::show(self.shows_waiting());
             }
             let mut body = if is_anthropic {
                 let model = self.cfg["model"].as_str().unwrap_or("");
@@ -10720,6 +10757,23 @@ impl Agent {
             attempt += 1;
         }
         Err(last)
+    }
+
+    /// A person at a terminal sees that nib waits for the model, in a one-shot run too.
+    fn shows_waiting(&self) -> bool {
+        if self.interactive {
+            return self.color && io::stdout().is_terminal();
+        }
+        !self.quiet && self.single_shot && self.acp_sink.is_none() && io::stdout().is_terminal() && env::var("NO_COLOR").is_err()
+    }
+
+    /// Without this a run without network was silent for up to three minutes.
+    fn say_retry(&self, indicator: &ThinkingIndicator, attempt: u64, of: u64, wait_s: u64, why: &str) {
+        if self.quiet || self.acp_sink.is_some() {
+            return;
+        }
+        indicator.clear();
+        eprintln!("nib: no answer from the model yet, try {} of {of} in {wait_s}s: {}", attempt + 1, one_line(why, 160));
     }
 
     fn handle_interrupt(&mut self) -> bool {
@@ -10934,7 +10988,9 @@ impl Agent {
                 );
             }
             let model_t0 = Instant::now();
+            IN_MODEL_CALL.store(true, Ordering::SeqCst);
             let model_res = self.call_model();
+            IN_MODEL_CALL.store(false, Ordering::SeqCst);
             self.timing.model_ms += model_t0.elapsed().as_millis() as u64;
             let (resp, streamed) = match model_res {
                 Ok(v) => {
@@ -15246,6 +15302,7 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    let root_chosen = root_is_chosen();
     // Issue #85 + 2026-12-23: interactive mode creates the agent dir too, so it needs the same
     // name guards as a task (foreign box, foreign effort home, copied dir).
     let dir = agents_dir_in(&state_dir).join(&name);
@@ -15272,6 +15329,9 @@ fn cmd_interactive(root: &Path, args: &[String], parent: Option<String>) -> i32 
     adopt_env(root, &start, &state_dir, &name, &parsed.over);
     let root = start_root(&start, root);
     let root = root.as_path();
+    if let Some(note) = home_root_notice(root, &launch_cwd, home_dir().as_deref()).filter(|_| !root_chosen) {
+        eprintln!("{note}");
+    }
     if parsed.fresh {
         clear_agent_state(&dir).unwrap_or_else(|e| die(&e));
     }
@@ -15994,6 +16054,7 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     validate_agent_name(&parsed.name).unwrap_or_else(|e| die(&e));
     let name = parsed.name;
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
+    let root_chosen = root_is_chosen();
     let task = match parsed.task.as_deref() {
         Some(t) => t,
         None if !io::stdin().is_terminal() => "-",
@@ -16149,6 +16210,9 @@ fn cmd_task(root: &Path, args: &[String], parent: Option<String>) -> i32 {
         restarted = false;
     };
     let root = own_root.as_path();
+    if let Some(note) = home_root_notice(root, &launch_cwd, home_dir().as_deref()).filter(|_| !root_chosen) {
+        eprintln!("{note}");
+    }
     // They say how this agent was started, not the agents its tools send messages to.
     env::remove_var("NIB_WAKE_FIRE");
     env::remove_var("NIB_WAKE_TOKEN");
@@ -19801,6 +19865,16 @@ print(json.dumps(out))
         let ant_req = rx.recv().unwrap();
         assert!(oai_req.1.get("tools").is_none());
         assert!(ant_req.1.get("tools").is_none());
+    }
+
+    #[test]
+    fn a_project_below_the_home_folder_is_told_where_commands_run() {
+        let (home, shop) = (Path::new("/home/ana"), Path::new("/home/ana/shop"));
+        let said = home_root_notice(home, shop, Some(home)).unwrap();
+        assert!(said.contains("commands run in /home/ana, not in /home/ana/shop"), "{said}");
+        assert_eq!(home_root_notice(home, home, Some(home)), None, "started in the home folder itself");
+        assert_eq!(home_root_notice(shop, &shop.join("src"), Some(home)), None, "an agent with a project of its own");
+        assert_eq!(home_root_notice(home, shop, None), None);
     }
 
     #[test]
