@@ -11769,6 +11769,9 @@ fn crash_not_handled(entry: &Value, now: u64) -> bool {
 /// `meta.json` the same way (plus one `crashed` event). Persists the repair on read so the
 /// page and other readers of `agents.jsonl` see `crashed`, not a stale `running`.
 fn registry_repair(registry: &Path) -> bool {
+    if LOOK_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     let Ok(text) = read_state_text(registry) else {
         return false;
     };
@@ -16230,6 +16233,55 @@ fn cmd_goal(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     0
 }
 
+/// Set by a call that only looks: reading the registry then repairs nothing.
+static LOOK_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `nib wake -n NAME --start`: what the next start of this agent from this shell would use, and why it
+/// would not start. Works it out like `cmd_task` does, but writes, starts and sends nothing: it is asked
+/// before a home changes its nib version. With `shell` the agent's own record does not count: that is
+/// what nib up to 0.3.22 does.
+fn start_answer(root: &Path, state_dir: &Path, name: &str, shell: bool) -> Value {
+    LOOK_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = agents_dir_in(state_dir).join(name);
+    let (start, known) = if shell {
+        (sender_start(root, state_dir), Known::Found)
+    } else {
+        agent_start(root, state_dir, name, None)
+    };
+    let mut why = (known == Known::Unknown).then(|| setup_unknown(name, state_dir, root));
+    if !shell {
+        adopt_env(root, &start, state_dir, name, &[]);
+    }
+    let own_root = start_root(&start, root);
+    let mut cfg = load_config_in(&own_root, state_dir, &start_set(&start));
+    let on_record = recorded_server(&dir);
+    if !shell && why.is_none() {
+        why = settle_server(&mut cfg, &dir, name, has_conversation(&dir)).err();
+    }
+    let program = parse_model_cmd(&cfg["model_cmd"]).and_then(|c| c.into_iter().next());
+    // An address may carry a password.
+    let plain = |s: &str| match s.split_once("://").and_then(|(p, rest)| Some((p, rest.split('/').next()?, rest))) {
+        Some((p, host, rest)) if host.contains('@') => format!("{p}://{}", rest.rsplit_once('@').map_or(rest, |(_, h)| h)),
+        _ => s.to_string(),
+    };
+    let key = cfg["api_key_env"].as_str().unwrap_or("");
+    json!({
+        "name": name,
+        "model": cfg["model"],
+        "server": program.is_none().then(|| plain(&server_of(&cfg))),
+        "model_cmd": program,
+        "format": cfg["api_format"],
+        "key_env": key,
+        "key_is_set": runtime_env_var(key).is_some_and(|k| !k.is_empty()),
+        "named": server_is_named(&cfg),
+        "server_on_record": on_record.and_then(|r| r["server"].as_str().map(plain)),
+        "launcher": start_launcher(&start),
+        "root": own_root,
+        "starts": why.is_none(),
+        "why_not": why,
+    })
+}
+
 fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let fail = |msg: &str| -> i32 {
         eprintln!("nib: {msg}");
@@ -16244,6 +16296,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let mut clear = false;
     let mut no_timer = false;
     let mut json_out = false;
+    let (mut ask_start, mut shell_only) = (false, false);
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -16281,6 +16334,7 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
                 outln!();
                 outln!("One-shot self-wake only (repeatable crons are intentionally disabled; use --at/--in or ping with `nib -n <name> \"msg\"`).");
                 outln!("Any incoming external message cancels a pending wake automatically.");
+                outln!("nib wake -n NAME --start [--shell]: only shows model, server and launcher of the next start (JSON); --shell without the agent's own record.");
                 return 0;
             }
             "-n" | "--name" => {
@@ -16324,6 +16378,14 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
             }
             "--no-timer" => {
                 no_timer = true;
+                i += 1;
+            }
+            "--start" => {
+                ask_start = true;
+                i += 1;
+            }
+            "--shell" => {
+                shell_only = true;
                 i += 1;
             }
             "--json" => {
@@ -16380,6 +16442,16 @@ fn cmd_wake(root: &Path, args: &[String], parent: Option<String>) -> i32 {
     let launch_cwd = env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let state_dir = agent_state_dir(root, &launch_cwd, &name);
     let dir = agents_dir_in(&state_dir).join(&name);
+    if ask_start {
+        if clear || at_arg.is_some() || in_arg.is_some() || reason.is_some() {
+            return fail("--start only looks; it cannot be combined with another option of wake");
+        }
+        outln!("{}", start_answer(root, &state_dir, &name, shell_only));
+        return 0;
+    }
+    if shell_only {
+        return fail("--shell belongs to --start");
+    }
     // Issue #85: never arm/clear a wake on a stray local copy of another box's agent.
     if let Some(msg) = cross_box_refusal(&name, Some(&dir), &local_box_id(), &owners_file_path()) {
         return fail(&msg);
