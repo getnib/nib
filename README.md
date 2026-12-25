@@ -47,7 +47,7 @@ Keep skills and MCP servers minimal. Every one you add narrows what the agent wi
 curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 ```
 
-Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). Then check it runs:
+Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). When a release has no ready program for your system, as on macOS at first, it builds nib from source if Rust is installed. Then check it runs:
 
 ```sh
 nib --version   # expected: nib 0.3.x
@@ -75,6 +75,8 @@ scoop install nib
 ```sh
 brew install getnib/tap/nib
 ```
+
+On macOS, look at `brew info getnib/tap/nib` first: as long as it shows 0.3.13 there, build with Cargo instead, because versions up to 0.3.15 have two known faults (see the notes of [v0.3.26](https://github.com/getnib/nib/releases/tag/v0.3.26)).
 
 ### Cargo
 
@@ -348,6 +350,8 @@ How to book: [email us](mailto:0xcindersec@gmail.com?subject=nib%20enterprise%20
 - For least-privilege per-agent credentials, see the age-based per-lane key quickstart in [docs/SECRETS.md](docs/SECRETS.md).
 
 Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+
+**Settings a project brings.** A cloned project can bring its own `.nib/config.json`, `.mcp.json` or agents. What they could start, or where they could send your text and keys, counts only after you have said yes, once per setting, also in your own projects with such files: at a terminal nib shows the lines and asks, elsewhere it stops and names `nib trust FOLDER`. `NIB_TRUST_PROJECT=1` switches the question off for everything started from that shell, for containers and services. The question protects you from files, not from an agent: an agent can say yes itself, as it can run any program. See [`nib trust`](docs/CLI.md#nib-trust-settings-a-project-brings-with-it).
 
 ## Settings
 

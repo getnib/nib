@@ -150,6 +150,7 @@ A message never decides how a named agent runs. `agents/NAME/start.json` holds i
 | `NIB_AGENT` | The agent name stamped into registry entries and child processes. |
 | `NIB_REQUIRE_WAKE_DECISION` | `1` reminds an agent once that stops without a wake decision, then arms a wake in 45 minutes. Default `0`. |
 | `NIB_FINISH_CHECK` | One-shot runs: how many times nib sends the model back to test the result against the task text before the run ends (`0` = off, default). Same as the `finish_check` setting. |
+| `NIB_TRUST_PROJECT` | `1`: use the settings every project brings without asking, for everything started from this shell. See `nib trust`. |
 | `NIB_AUTO_REARM` | `1` (default) arms a wake after an abnormal stop when none is set; `0`/`false`/`off` disables. |
 | `NIB_AGENT_CODE` | `0` (default). `1`: on Sail, a fixed code of the agent's own in the first line and the cache key, so that agents with the same folder and name in many containers do not all share one server. Useful when comparing versions; it does not make replies faster on average. |
 | `NIB_AUTO_REARM_DELAY_S` | Delay in seconds for the auto-rearmed wake (default `120`; `auto_rearm_overflow_s`, default `1800`, after `context_overflow`). |
@@ -214,3 +215,21 @@ preview of the latest user text). It never spawns a child process and makes no H
 hub, so a busy task store cannot slow the turn; a hub-side reader can use the file's mtime to stamp
 `last_update_heartbeat`. Settings: `task_heartbeat=false` (or `NIB_TASK_HEARTBEAT=0`) disables it.
 The old `task_heartbeat_bin` setting is ignored.
+
+## `nib trust`: settings a project brings with it
+
+A cloned or unpacked project can carry a `.nib/config.json`, an `.mcp.json` or whole agents. Such files can start programs and decide where your text and keys go, so they count only after you have said yes once:
+
+- At a terminal nib shows the lines and asks. Without one it stops and names the command: `nib trust FOLDER` shows the lines and asks, `nib trust FOLDER --yes` says yes in a script. An editor (`nib --acp`) shows the same text as an error.
+- Asked about: settings in the project's `config.json` that differ from your own and from nib's defaults, except the harmless ones named below; a `model` that leads to another server than without the project's file (with the keys in your shell); MCP servers; programs other than nib itself that the project names to start its agents; agents nib did not make in this home; links that lead out of the project.
+- Harmless: `reasoning_effort`, `tail_effort`, `tail_effort_turn`, `context_window`, `context_warn_pct`, `max_output_tokens`, `output_max_chars`, `stream`, `prompt_cache`, `send_reasoning`, `no_tools`, and a `model` on the same server.
+- Not asked about: `max_turns`, `max_cost_usd` and `max_minutes` that are no looser than yours. A project may make nib more careful.
+- Every setting is asked about once. Later only what is new or changed is asked, also in a git worktree of the same repository.
+- Never asked about: your home folder and `~/.config/nib/config.json`, and agents nib made in this home, also when the project was moved or copied.
+- `AGENTS.md`, `CLAUDE.md`, skills, and chats of agents an older nib made are texts. nib uses them and says so once.
+- While a question is open, nib exits with 1. A message to an agent that 0.3.26 or later made here is kept, one to an older agent is not. A wake waits. What is kept is delivered after the yes. A waiting wake says so in the agent's `events.jsonl` (`wake_waits_for_yes`) and `out/nib.log`.
+- A waiting task (`nib wake`) of an agent this nib did not make, because the agent came with the project or an older nib made it there: nib does not start it by itself, names it once and goes on with everything else. `nib trust FOLDER` shows its text; after the yes it starts. A wake you set yourself with `nib wake` needs no yes. Agents in the home's own `.nib` are never held up.
+- `NIB_TRUST_PROJECT=1` switches the question off for everything started from that shell. It is meant for containers and services, where nobody can answer or the home cannot be written.
+- The question protects you from files, not from an agent: an agent can run `nib trust --yes` in its shell, as it can run any other program.
+
+The answers are in `~/.config/nib/trusted.json`; with `~/.config/nib/secret` nib recognises the agents it made. Keep that file to yourself. If it is lost, nib asks once more.

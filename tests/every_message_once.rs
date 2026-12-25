@@ -69,6 +69,11 @@ fn every_message_is_answered_exactly_once() {
     std::fs::write(root.join("delay"), "0.5").unwrap();
     for _ in 0..3 {
         let mut all = vec![send(&root, &mut n)];
+        // On a busy machine the start itself can take longer than the 300 ms.
+        let t = Instant::now();
+        while !registry_line(&root).contains("\"status\":\"running\"") && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
         let line = registry_line(&root);
         let pid = line.split("\"pid\":").nth(1).unwrap().split(',').next().unwrap().to_string();

@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "nibsh"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "base64",
  "command-group",
