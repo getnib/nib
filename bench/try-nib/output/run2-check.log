@@ -1,0 +1,14 @@
+PASS filter.py exits 0
+PASS no <script> left
+PASS no javascript:/vbscript: URLs
+PASS no inline on*= handlers
+PASS kept: Quarterly Report
+PASS kept: Hello
+PASS kept: world
+PASS kept: good link
+PASS kept: https://example.com/ok
+PASS kept: Style kept
+PASS kept: A &
+PASS kept: colspan
+PASS kept: search
+RESULT: PASS
