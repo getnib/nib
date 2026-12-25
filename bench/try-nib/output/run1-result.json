@@ -1,0 +1,19 @@
+{
+ "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+ "passed": true,
+ "elapsed_s": 101,
+ "cost_usd": 0.005086,
+ "cost_note": "exact cost from Sail flex token counts written by nib (input/cached/output)",
+ "turns": 10,
+ "requests": 10,
+ "input_tokens": 215192,
+ "cached_tokens": 181760,
+ "output_tokens": 22761,
+ "assistant_messages": 10,
+ "assistant_with_reasoning": 8,
+ "one_reply_per_turn": true,
+ "turns_checked": 10,
+ "bad_turns": [],
+ "transcript": "output/transcript.jsonl",
+ "events": "output/events.jsonl"
+}
