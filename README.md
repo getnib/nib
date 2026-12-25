@@ -47,7 +47,7 @@ Keep skills and MCP servers minimal. Every one you add narrows what the agent wi
 curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh
 ```
 
-Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). When a release has no ready program for your system, as on macOS at first, it builds nib from source if Rust is installed. Then check it runs:
+Verifies `SHA256SUMS.txt` and installs to `~/.local/bin/nib` (override with `NIB_INSTALL_DIR`). When a release has no ready program for your system, it builds nib from source if Rust is installed. Then check it runs:
 
 ```sh
 nib --version   # expected: nib 0.3.x
@@ -76,7 +76,7 @@ scoop install nib
 brew install getnib/tap/nib
 ```
 
-On macOS, look at `brew info getnib/tap/nib` first: as long as it shows 0.3.13 there, build with Cargo instead, because versions up to 0.3.15 have two known faults (see the notes of [v0.3.26](https://github.com/getnib/nib/releases/tag/v0.3.26)).
+Update with `brew update && brew upgrade nib`. Versions up to 0.3.15 have two known faults; [v0.3.26](https://github.com/getnib/nib/releases/tag/v0.3.26) repairs them, and `brew info getnib/tap/nib` shows which version you get.
 
 ### Cargo
 
