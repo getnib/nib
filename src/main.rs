@@ -4513,11 +4513,104 @@ fn slow_tool_hint(elapsed_ms: u64, background: bool) -> Option<String> {
     ))
 }
 
+fn mask_obvious_keys(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    let prefs: [&[u8]; 9] = [b"sk-", b"ghp_", b"github_pat_", b"gho_", b"ghs_", b"xoxb-", b"xoxp-", b"AKIA", b"AIza"];
+    // PEM private keys: PKCS#8, RSA, OpenSSH, EC and DSA blocks are all masked from BEGIN to its own END.
+    let pem_labels: [&[u8]; 5] = [b"PRIVATE KEY", b"RSA PRIVATE KEY", b"OPENSSH PRIVATE KEY", b"EC PRIVATE KEY", b"DSA PRIVATE KEY"];
+    while i < b.len() {
+        let mut masked_pem = false;
+        for label in pem_labels {
+            let mut begin = b"-----BEGIN ".to_vec();
+            begin.extend_from_slice(label);
+            begin.extend_from_slice(b"-----");
+            if b[i..].starts_with(&begin) {
+                let mut end = b"-----END ".to_vec();
+                end.extend_from_slice(label);
+                end.extend_from_slice(b"-----");
+                let rest = &b[i..];
+                if let Some(pos) = rest.windows(end.len()).position(|w| w == end.as_slice()) {
+                    out.extend_from_slice(b"***");
+                    i += pos + end.len();
+                    masked_pem = true;
+                    break;
+                }
+            }
+        }
+        if masked_pem {
+            continue;
+        }
+        let mut matched_end = None;
+        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        for pref in prefs {
+            if boundary && b[i..].starts_with(pref) {
+                let mut j = i + pref.len();
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric()
+                        || matches!(b[j], b'-' | b'_' | b'+' | b'/' | b'=' | b'.'))
+                {
+                    j += 1;
+                }
+                if j.saturating_sub(i + pref.len()) >= 8 {
+                    matched_end = Some(j);
+                    break;
+                }
+            }
+        }
+        if let Some(j) = matched_end {
+            out.extend_from_slice(b"***");
+            i = j;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Does this variable hold a secret? By its name, or because the value is an address with a password in it.
+/// `HOME`, `PWD`, `SHELL` or `NIB_MODEL` are none: with those masked an agent could not use its own paths.
+fn holds_secret(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let named = ["KEY", "TOKEN", "SECRET", "PASS", "CREDENTIAL", "COOKIE", "AUTH"].iter().any(|w| name.contains(w));
+    let a_path = Path::new(value).is_absolute(); // SSH_AUTH_SOCK, SSL_KEY_FILE
+    let a_name = value.contains('_') && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'); // API_KEY_ENV=OPENAI_API_KEY
+    let with_password = value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|host| host.contains('@')));
+    value.len() >= 8 && !value.contains('\0') && ((named && !a_path && !a_name) || with_password)
+}
+
+/// Mask secret material before anything is logged or previewed: the values of the process's own secret
+/// variables (longest first) and obvious key shapes. No value is ever printed.
+fn mask_secrets(input: &str) -> String {
+    let mut s = input.to_string();
+    // vars_os: vars() panics on a value that is not UTF-8.
+    let mut vals: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, v)| holds_secret(k, v))
+        .map(|(_, v)| v)
+        .collect();
+    vals.sort_by(|a, b| b.len().cmp(&a.len()));
+    vals.dedup();
+    for v in vals {
+        if s.contains(&v) {
+            s = s.replace(&v, "***");
+        }
+    }
+    mask_obvious_keys(&s)
+}
+
 fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -> String {
     let lossy = String::from_utf8_lossy(raw_bytes);
     let text = strip_nul_bytes(&lossy);
-    let mut out = truncate(&text, max);
-    if text.len() > max {
+    let masked = mask_secrets(&text);
+    if raw_bytes.len() > max && out_path.exists() {
+        // The kept full-output file must never contain raw secret material.
+        let _ = fs::write(out_path, masked.as_bytes());
+    }
+    let mut out = truncate(&masked, max);
+    if masked.len() > max {
         out.push_str(&format!(
             "\n[full output: {} ({max}/{} bytes shown)]",
             out_path.display(),
@@ -4527,7 +4620,7 @@ fn format_truncated_tool_output(raw_bytes: &[u8], max: usize, out_path: &Path) -
         out.push_str(&format!(
             "\n[full output: {} ({}/{} bytes shown)]",
             out_path.display(),
-            text.len(),
+            masked.len(),
             raw_bytes.len()
         ));
     }
@@ -6489,12 +6582,12 @@ fn flush_preview_lines(
         }
     };
     while let Some(nl) = partial.find('\n') {
-        let ln = partial[..nl].trim_end_matches('\r').to_string();
+        let ln = mask_secrets(partial[..nl].trim_end_matches('\r'));
         print_line(&ln, shown, skipped);
         partial.drain(..=nl);
     }
     if flush_partial && !partial.is_empty() {
-        let ln = partial.trim_end_matches('\r').to_string();
+        let ln = mask_secrets(partial.trim_end_matches('\r'));
         print_line(&ln, shown, skipped);
         partial.clear();
     }
@@ -11762,7 +11855,7 @@ impl Agent {
                             let _ = fs::write(&out_path, raw_out.as_bytes());
                             format_truncated_tool_output(raw_out.as_bytes(), max, &out_path)
                         } else {
-                            strip_nul_bytes(&raw_out).into_owned()
+                            mask_secrets(&strip_nul_bytes(&raw_out))
                         }
                     }
                 } else {
@@ -23425,6 +23518,71 @@ for line in sys.stdin:
         );
         assert_eq!(msgs[3]["content"], "binoutend");
         assert!(!serde_json::to_string(&msgs).unwrap().contains("\\u0000"));
+    }
+
+    #[test]
+    fn only_secret_variables_are_masked() {
+        for (k, v) in [("SAIL_API_KEY", "abcdefgh1"), ("GH_TOKEN", "abcdefgh1"), ("db_password", "abcdefgh1"), ("DATABASE_URL", "postgres://u:pw@host/db")] {
+            assert!(holds_secret(k, v), "{k}");
+        }
+        for (k, v) in [
+            ("HOME", "/home/somebody"),
+            ("PWD", "/home/somebody/p"),
+            ("SHELL", "/bin/bash"),
+            ("NIB_MODEL", "deepseek-ai/DeepSeek-V4.1"),
+            ("SSH_AUTH_SOCK", "/run/user/1/agent"),
+            ("API_KEY_ENV", "OPENAI_API_KEY"),
+            ("NIB_API_BASE", "https://host/v1"),
+            ("X_TOKEN", "short"),
+        ] {
+            assert!(!holds_secret(k, v), "{k}");
+        }
+    }
+
+    #[test]
+    fn test_mask_secrets_before_log_env_and_shapes() {
+        std::env::set_var("NIB_MASK_TEST_TOKEN", "sail_ph_test_secret_12345");
+        let p = Path::new("/tmp/nib-mask-not-there.log");
+        let out = format_truncated_tool_output(b"env: sail_ph_test_secret_12345\n", 100, p);
+        assert!(!out.contains("sail_ph_test_secret_12345"), "out={out}");
+        assert!(out.contains("***"), "out={out}");
+        let pat = format_truncated_tool_output(b"github_pat_11ABCDEFG0123456789abcdefghijklmnop\n", 100, p);
+        assert!(!pat.contains("github_pat_11ABCDEFG0123456789abcdefghijklmnop"), "pat={pat}");
+        assert!(pat.contains("***"), "pat={pat}");
+        let pem = format_truncated_tool_output(
+            b"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter\n", 400, p);
+        assert!(!pem.contains("MIIEowIBAAKCAQEA"), "pem={pem}");
+        assert!(pem.contains("***"), "pem={pem}");
+        assert!(pem.contains("after"), "pem={pem}");
+        let ssh_pem = format_truncated_tool_output(
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----", 400, p);
+        assert!(!ssh_pem.contains("b3BlbnNzaC1rZXk"), "ssh={ssh_pem}");
+        assert!(ssh_pem.contains("***"), "ssh={ssh_pem}");
+        let shaped = format_truncated_tool_output(b"github ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", 100, p);
+        assert!(!shaped.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "shaped={shaped}");
+        assert!(shaped.contains("***"), "shaped={shaped}");
+        let words = format_truncated_tool_output(b"task-12345678 disk-images-x sk-abcdefgh1234\n", 100, p);
+        assert!(words.contains("task-12345678"), "words={words}");
+        assert!(words.contains("disk-images-x"), "words={words}");
+        assert!(!words.contains("sk-abcdefgh1234"), "words={words}");
+        assert!(words.contains("***"), "words={words}");
+        // A secret cut by the max boundary must already be masked before truncation.
+        let cut = format_truncated_tool_output(b"xx sail_ph_test_secret_12345 yy", 14, p);
+        assert!(!cut.contains("sail_ph"), "cut={cut}");
+        assert!(!cut.contains("sail_ph_test_secret_12345"), "cut={cut}");
+        assert!(cut.contains("***"), "cut={cut}");
+        // The kept full-output file is masked before its path is returned.
+        let tmp = std::env::temp_dir().join(format!("nib-mask-kept-{}.log", std::process::id()));
+        let raw = b"prefix sail_ph_test_secret_12345 suffix\n";
+        std::fs::write(&tmp, raw).unwrap();
+        let kept = format_truncated_tool_output(raw, 10, &tmp);
+        assert!(kept.contains(tmp.to_string_lossy().as_ref()), "kept={kept}");
+        assert!(!kept.contains("sail_ph_test_secret_12345"), "kept={kept}");
+        let saved = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!saved.contains("sail_ph_test_secret_12345"), "saved={saved}");
+        assert!(saved.contains("***"), "saved={saved}");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::remove_var("NIB_MASK_TEST_TOKEN");
     }
 
     #[test]
