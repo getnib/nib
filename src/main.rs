@@ -4513,61 +4513,48 @@ fn slow_tool_hint(elapsed_ms: u64, background: bool) -> Option<String> {
     ))
 }
 
+/// Mask what looks like a key: well-known beginnings with 8 or more characters behind them, and whole
+/// private key blocks (`-----BEGIN .. PRIVATE KEY-----` to their own END).
 fn mask_obvious_keys(input: &str) -> String {
+    const BEGINNINGS: [&str; 9] = ["sk-", "ghp_", "github_pat_", "gho_", "ghs_", "xoxb-", "xoxp-", "AKIA", "AIza"];
     let b = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    let prefs: [&[u8]; 9] = [b"sk-", b"ghp_", b"github_pat_", b"gho_", b"ghs_", b"xoxb-", b"xoxp-", b"AKIA", b"AIza"];
-    // PEM private keys: PKCS#8, RSA, OpenSSH, EC and DSA blocks are all masked from BEGIN to its own END.
-    let pem_labels: [&[u8]; 5] = [b"PRIVATE KEY", b"RSA PRIVATE KEY", b"OPENSSH PRIVATE KEY", b"EC PRIVATE KEY", b"DSA PRIVATE KEY"];
+    let mut out = String::with_capacity(input.len());
+    let mut without_end: Vec<&str> = Vec::new(); // labels with no END further on: not searched again
+    let (mut i, mut copied) = (0, 0);
     while i < b.len() {
-        let mut masked_pem = false;
-        for label in pem_labels {
-            let mut begin = b"-----BEGIN ".to_vec();
-            begin.extend_from_slice(label);
-            begin.extend_from_slice(b"-----");
-            if b[i..].starts_with(&begin) {
-                let mut end = b"-----END ".to_vec();
-                end.extend_from_slice(label);
-                end.extend_from_slice(b"-----");
-                let rest = &b[i..];
-                if let Some(pos) = rest.windows(end.len()).position(|w| w == end.as_slice()) {
-                    out.extend_from_slice(b"***");
-                    i += pos + end.len();
-                    masked_pem = true;
-                    break;
+        let mut key_end = None;
+        match b[i] {
+            b'-' if b[i..].starts_with(b"-----BEGIN ") => {
+                let rest = &input[i + 11..];
+                let label = rest.lines().next().and_then(|line| line.split_once("-----")).map_or("", |(l, _)| l);
+                if label.ends_with("PRIVATE KEY") && !without_end.contains(&label) {
+                    let end = format!("-----END {label}-----");
+                    match input[i..].find(&end) {
+                        Some(at) => key_end = Some(i + at + end.len()),
+                        None => without_end.push(label),
+                    }
                 }
             }
-        }
-        if masked_pem {
-            continue;
-        }
-        let mut matched_end = None;
-        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-        for pref in prefs {
-            if boundary && b[i..].starts_with(pref) {
-                let mut j = i + pref.len();
-                while j < b.len()
-                    && (b[j].is_ascii_alphanumeric()
-                        || matches!(b[j], b'-' | b'_' | b'+' | b'/' | b'=' | b'.'))
-                {
-                    j += 1;
-                }
-                if j.saturating_sub(i + pref.len()) >= 8 {
-                    matched_end = Some(j);
-                    break;
+            b's' | b'g' | b'x' | b'A' if i == 0 || !b[i - 1].is_ascii_alphanumeric() => {
+                if let Some(first) = BEGINNINGS.iter().find(|k| b[i..].starts_with(k.as_bytes())) {
+                    let body = i + first.len();
+                    let more = |c: &u8| c.is_ascii_alphanumeric() || b"-_+/=.".contains(c);
+                    let len = b[body..].iter().take_while(|c| more(c)).count();
+                    key_end = (len >= 8).then_some(body + len);
                 }
             }
+            _ => {}
         }
-        if let Some(j) = matched_end {
-            out.extend_from_slice(b"***");
-            i = j;
+        if let Some(end) = key_end {
+            out.push_str(&input[copied..i]);
+            out.push_str("***");
+            (i, copied) = (end, end);
         } else {
-            out.push(b[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(&input[copied..]);
+    out
 }
 
 /// Does this variable hold a secret? By its name, or because the value is an address with a password in it.
@@ -4575,7 +4562,7 @@ fn mask_obvious_keys(input: &str) -> String {
 fn holds_secret(name: &str, value: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let named = ["KEY", "TOKEN", "SECRET", "PASS", "CREDENTIAL", "COOKIE", "AUTH"].iter().any(|w| name.contains(w));
-    let a_path = Path::new(value).is_absolute(); // SSH_AUTH_SOCK, SSL_KEY_FILE
+    let a_path = value.starts_with('/') || Path::new(value).is_absolute(); // SSH_AUTH_SOCK, SSL_KEY_FILE
     let a_name = value.contains('_') && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'); // API_KEY_ENV=OPENAI_API_KEY
     let with_password = value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|host| host.contains('@')));
     value.len() >= 8 && !value.contains('\0') && ((named && !a_path && !a_name) || with_password)
@@ -4591,7 +4578,7 @@ fn mask_secrets(input: &str) -> String {
         .filter(|(k, v)| holds_secret(k, v))
         .map(|(_, v)| v)
         .collect();
-    vals.sort_by(|a, b| b.len().cmp(&a.len()));
+    vals.sort_by_key(|v| std::cmp::Reverse(v.len()));
     vals.dedup();
     for v in vals {
         if s.contains(&v) {
@@ -23558,6 +23545,9 @@ for line in sys.stdin:
             b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----", 400, p);
         assert!(!ssh_pem.contains("b3BlbnNzaC1rZXk"), "ssh={ssh_pem}");
         assert!(ssh_pem.contains("***"), "ssh={ssh_pem}");
+        // A block without its END, an emoji beside a key, and many begun blocks do no harm.
+        let odd = mask_obvious_keys("é sk-abcdefgh1234é -----BEGIN PRIVATE KEY-----\nx -----BEGIN CERTIFICATE-----");
+        assert_eq!(odd, "é ***é -----BEGIN PRIVATE KEY-----\nx -----BEGIN CERTIFICATE-----");
         let shaped = format_truncated_tool_output(b"github ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", 100, p);
         assert!(!shaped.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "shaped={shaped}");
         assert!(shaped.contains("***"), "shaped={shaped}");
