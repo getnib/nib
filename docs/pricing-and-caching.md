@@ -23,7 +23,7 @@
 
 Override any rate in `.nib/config.json` (`price_in_per_m`, `price_cached_per_m`, `price_out_per_m`, or `model_prices`).
 
-For Sail Research (`sail_flex`), prices are read live from `GET /v1/models` every hour instead of hard-coded; on 2026-12-18 the flex tier was `$0.05` input, `$0.00` cached input and `$0.15` output per 1M. See [The Usage Meter](usage-meter.md) for a cache-hit proof with real token counts.
+For Sail Research (`sail_flex`), prices are read live from `GET /v1/models` every hour (a built-in price is used when that fails); on 2026-12-18 the flex tier was `$0.05` input, `$0.00` cached input and `$0.15` output per 1M. See [The Usage Meter](usage-meter.md) for a cache-hit proof with real token counts.
 
 ## Prompt Cache TTL & How It Works
 

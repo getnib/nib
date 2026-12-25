@@ -7,7 +7,7 @@
 | What | Where | Notes |
 | --- | --- | --- |
 | Per-agent tokens and cost | `.nib/agents/<name>/meta.json` | `tok_in`, `tok_cached`, `tok_out`, `cache_hit_pct`, `cost_usd`, `cost_basis`, `by_model` |
-| Sail flex prices | `GET https://api.sailresearch.com/v1/models` | read live and cached for 1 hour; never hard-coded |
+| Sail flex prices | `GET https://api.sailresearch.com/v1/models` | read live and cached for 1 hour; a built-in price is used when that fails |
 | Sail invoice for a day | Sail `box spend` (`cost_usd_nanos`) | the billed amount, distinct from any rate estimate |
 | Budget-rate estimate | `$0.025` per active vCPU-h, `$0.015` per GB-h RAM, `$0.00012` per GB-h disk | shown separately and labelled as an estimate |
 
@@ -60,7 +60,7 @@ python3 examples/usage-meter/verify.py .nib/agents/<name>/meta.json \
 
 ## Receipt 3: the invoice, not an estimate
 
-A page that labels a budget-rate estimate as "spend" overstates the bill. In this fleet the budget-rate estimate ran 30–40% above Sail's actual invoice on 2026-12-15 (`$13.05` estimated vs `$9.30` billed for the day; `$56.70` vs `$36.93` month to date). The dashboard now shows both, invoice first:
+A page that labels a budget-rate estimate as "spend" overstates the bill. On 2026-12-15 our budget-rate estimate was 40% above Sail's bill for the day (`$13.05` against `$9.30`) and 54% above it for the month to date (`$56.70` against `$36.93`); in the picture below, two days later, it was 11% above. The dashboard now shows both, invoice first:
 
 ![Sail invoice $7.17 beside a $7.93 budget-rate estimate, with active vCPU-h, RAM GB-h, disk GB-h and running/sleeping boxes](../assets/usage-meter-cards.png)
 

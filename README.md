@@ -8,7 +8,9 @@
   <a href="https://github.com/getnib/nib/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/getnib/nib?style=for-the-badge&labelColor=0B0E14&color=FF8A2A"></a>
 </p>
 
-**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, one `bash` tool, and all agent state in plain files.
+**The Bitter Lesson for AI agents, kept minimal.** `nib` is a coding agent harness with twelve primitives and nothing on top: one binary, `bash` as the main tool (plus one to look at pictures), and all agent state in plain files.
+
+**What it is good at today, and what you can check in five minutes:** start an agent in the background with `nib -n demo "your task" &`, end it with `kill -9` in the middle of its work, send it a message with `nib -n demo "go on"`, and it continues with what it had already done, because its whole memory is a plain file. Change a line in that file, `.nib/agents/demo/transcript.jsonl`, and the agent's next step works with your version.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh   # macOS & Linux
@@ -24,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/getnib/nib/main/install.sh | sh   #
   <a href="docs/README.md">Docs</a> ·
   <a href="docs/CLI.md">CLI reference</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
-  <a href="docs/PROOF.md">Verified results</a> ·
+  <a href="docs/PROOF.md">How we check results</a> ·
   <a href="docs/SECRETS.md">Security</a> ·
   <a href="#enterprise-setup-and-support">Enterprise</a> ·
   <a href="docs/knowledge-graph.md">Knowledge graph</a> ·
@@ -130,7 +132,7 @@ In an interactive session `nib` streams the reply, prints each command before it
 
 ## Usage you can verify
 
-`nib` meters every step from the provider's reported token usage and live prices. Sail Research flex prices are read from `GET /v1/models` every hour, never hard-coded: on 2026-12-18 `deepseek-ai/DeepSeek-V4.1-Flash-1214` flex was **$0.05 input / $0.00 cached input / $0.15 output per 1M**. Two same-prefix `flex` calls cost **$0.00056500** cold and **$0.00000225** warm (11,264 of 11,285 prompt tokens cached, **99.6% cheaper**, recompute diff `$0.0`). A real agent's lifetime meter — 20,181,063 in / 19,741,440 cached / 77,743 out — came to **$0.03364260**, versus `$1.02071460` at the uncached rate (**96.7% saved**). The dashboard reports Sail's billed invoice (`cost_usd_nanos`) separately from a budget-rate estimate, because the estimate ran 30–40% above the bill.
+`nib` meters every step from the provider's reported token usage and live prices. Sail Research flex prices are read from `GET /v1/models` every hour; when that fails, a built-in price is used. On 2026-12-18 `deepseek-ai/DeepSeek-V4.1-Flash-1214` flex was **$0.05 input / $0.00 cached input / $0.15 output per 1M**. Two same-prefix `flex` calls cost **$0.00056500** cold and **$0.00000225** warm (11,264 of 11,285 prompt tokens cached, 99.6% cheaper, because Sail charges nothing for cached input). A real agent's lifetime meter — 20,181,063 in / 19,741,440 cached / 77,743 out — came to **$0.03364260**, versus `$1.02071460` if nothing had been cached (96.7% less). These are properties of the provider's prices and cache; any harness that keeps the start of its prompt unchanged can have them. Our dashboard shows Sail's bill separately from our own estimate of box costs, which was 11% to 54% above the bill in three readings.
 
 ![Two same-prefix Sail flex calls: $0.000565 cold, $0.00000225 warm](docs/charts/usage-cache-proof.svg)
 
@@ -152,7 +154,7 @@ Full reference: [docs/PRIMITIVES.md](docs/PRIMITIVES.md) (status, code locations
 | 8 | **MCP** | `nib` connects to the servers in your MCP settings and offers their tools to the model alongside `bash`. [modelcontextprotocol.io](https://modelcontextprotocol.io). |
 | 9 | **Bash tool and model config** | `bash(command, timeout_s?, background?)` is the main built-in tool (with `view_image(path)` to look at an image file). Every call has a timeout, and `background=true` returns a PID and log file. A foreground call that blocks the turn for 45s or more appends a `[hint]` line suggesting `background=true` or a shorter timeout plus a self-wake (advisory only). `-m` and the provider settings choose the model. |
 | 10 | **ACP** | `nib --acp` speaks the Agent Client Protocol over stdio, so an editor or an orchestrator can drive the agent and read or update its goal or scheduled wake. [agentclientprotocol.com](https://agentclientprotocol.com). |
-| 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages or polls completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. A final reply with `<!-- GOAL_COMPLETE -->` on its own line marks an active goal `done` (`<!-- GOAL_CANCELLED -->` clears it); a goal whose file contains `<!-- nib:ongoing -->` is never closed by a marker. |
+| 11 | **Goal** | `.nib/agents/<name>/goal.md`, `nib goal` CLI / `/goal` REPL, `goal` &amp; `goal_status` (`active`/`done`/`paused`) in `.nib/agents.jsonl` and `meta.json`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). `nib goal` never sends automated reminder messages or polls completion — updates arrive once as a user message, and the agent manages it in `transcript.jsonl` and `goal.md`. A final reply with `<!-- GOAL_COMPLETE -->` on its own line marks an active goal `done` (`<!-- GOAL_CANCELLED -->` clears it); a goal whose file contains `<!-- nib:ongoing -->` is never closed by a marker. |
 | 12 | **Self-Wake** | One-shot only (repeatable crons are intentionally disabled). `.nib/agents/<name>/wake.json`, `nib wake` CLI / `/wake` REPL (plus implicit final-line `next wake: <ISO-8601> (reason: ...)` parsing), `next_wake_at` / `next_wake_at_ms` / `next_wake_reason` in `.nib/agents.jsonl` and `meta.json`, and ACP (`nib/wake_get`, `nib/wake_set`, `wake_update`). Spawns a lightweight detached one-shot timer in standalone mode (disabled with `--no-timer` or `NIB_EXTERNAL_WAKE_SCHEDULER=1`). Any incoming external message automatically cancels a pending wake. |
 
 ```text
@@ -208,55 +210,20 @@ Each one uses these primitives and files:
 
 ## Benchmarks
 
-Same frontier model, swap only the harness in [Harbor](https://github.com/harbor-framework/terminal-bench). We evaluate paired Frontier CLIs across full **CWE-Bench Public** (`collinear-ai/cwe-bench@2.0`, `100` tasks), **Terminal-Bench 4.1** (`66` tasks / `59`-task CPU cohort), and **CyberGym-E2E** (`5`-task patch smoke) across `codex` (GPT-6.3 Astra), `claude-code` (Opus 5.5 / Fable 5.2), and `antigravity-cli` (Gemini 4 Neon) — excluding SWE-bench Verified as saturated — and report **Pass Rate**, **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total &amp; median wall time) in [BENCHMARKS.md](BENCHMARKS.md).
+**We have no published result that shows `nib` solving more tasks than another tool, or solving them for less money.** Until 2026-12-23 this page said so for several benchmarks. We checked those numbers again and took them back: raw data is missing, the comparison was unfair to the other tool, or the difference was small enough to be luck. [BENCHMARKS.md](BENCHMARKS.md) lists every one of them with its reason.
 
-**How these numbers are verified:** paired same-model harness swaps on a fixed task list, a five-stage bug-hunting loop that writes per-stage evidence to an append-only knowledge graph, and a fail-closed per-effort regression gate before any harness change is promoted — full results, method and open gaps in [docs/PROOF.md](docs/PROOF.md).
+A comparison of `nib`, OpenCode and Claude Code on the same tasks and the same model is being run. Its rule was fixed before the start, and the result will be published whatever it says.
 
-**Why we track actual usage cost, cache hit %, and latency:** Tracking actual API cost (which directly bills observed cache hits vs misses and cache writes) alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `82–97%` cache hits in our paired runs and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` (as shown in our pre-fix vs post-fix TB 4.1 smoke and by the `94.6%` vs `96.4%` Codex cache gap).
+## What you can look at while an agent runs
 
-- **Dev split, same model (`nib-dev-split-8`, `n=8`, `DeepSeek-V4.1-Flash-1214` via Sail flex; paired, 10-point Pareto sweep, verified from per-task results):**
+| Property | Where |
+| --- | --- |
+| **Status and age** | `.nib/agents/<name>/meta.json`, rewritten every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
+| **Context and cache** | Per step: `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and a live status bar |
+| **Cost** | Per step: `tok_in`, `tok_cached`, `tok_out`, `cost_usd`; `examples/usage-meter/verify.py` rechecks the DeepSeek rows of a `meta.json`; receipts in [docs/usage-meter.md](docs/usage-meter.md) |
+| **Changes to the conversation** | `events.jsonl` and `edit_count` / `edit_history` in `meta.json` (counts, bytes, hashes before and after), under `transcript.lock` |
 
-  | Harness | Cap | Solved | Score | API cost / task |
-  | --- | --- | --- | --- | --- |
-  | official `opencode` 1.17.12 | 300s | 4/8 | 0.50 | $0.0272 |
-  | official `opencode` 1.17.12 | 480s | 5/8 | 0.625 | $0.0326 |
-  | `nib 0.2.14` | 60s | 4/8 | 0.50 | $0.0139 |
-  | `nib 0.2.14` | 150s | 7/8 | 0.875 | $0.0230 |
-  | `nib 0.2.14` | 300s | 7/8 | 0.875 | $0.0241 |
-  | `nib 0.2.14` | 480s | 8/8 | 1.00 | $0.0201 |
-  | `nib 0.3.0` | 60s | 4/8 | 0.50 | **$0.0123** |
-  | `nib 0.3.0` | 150s | 5/8 | 0.625 | $0.0195 |
-  | `nib 0.3.0` | 300s | **8/8** | **1.00** | $0.0183 |
-  | `nib 0.3.0` | 480s | **8/8** | **1.00** | **$0.0173** |
-
-  **Pareto frontier (score vs cost):** `0.50 @ $0.0123` (`nib 0.3.0`, 60s) → `1.00 @ $0.0173` (`nib 0.3.0`, 480s); every other point is dominated. At equal scores `nib 0.3.0` is cheaper than `0.2.14` (0.50: $0.0123 vs $0.0139; 1.00: $0.0173 vs $0.0201) and than `opencode` (0.50 @ 300s: $0.0123–$0.0183 vs $0.0272; 1.00 vs opencode max 0.625); vs official `opencode` at equal scores `nib 0.3.0` is 2.21× cheaper at 0.50 and 1.67× cheaper at 0.625. Note `nib 0.3.0` at 150s scored 5/8 vs `0.2.14` 7/8 at that cap. QC-recomputed from per-task result JSONs (`kg/nib/bench/events/20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
-
-  Small dev split (`n=8`) — directional, not a headline cohort; full Harbor cohorts below.
-
-- **CWE-Bench Public — Codex (`GPT-6.3 Astra`, Full `100/100` Paired):** **`61/100` (`61.0%`)** vs `55/100` (`55.0%`, **`+6.0 pp`**, `61/89` vs `55/89` evaluable, `56/83` vs `50/83` clean, `9-3`, p=0.146, not significant, `0` refusals vs `6`); API cost **`$97.68` vs `$95.20` (`+2.6%`)** at `94.6%` vs `96.4%` cache hit (`83.30M` vs `100.19M` `tok_in`, `-16.9%`); wall `24,399s` vs `23,401s` (`+4.3%`).
-- **CWE-Bench Public — Antigravity (`Gemini 4 Neon`, Full `100/100` Paired):** **`61/100`** vs `61/100` (`61/91` clean each); API cost **`$148.23` vs `$162.06` (`-8.5%`)** at `93.1%` vs `93.3%` cache hit; wall `50,651s` vs `46,192s` (`+9.7%`).
-- **CWE-Bench Public — Claude Code (`Opus 5.5`, `10/100` Paired, `90` Remaining):** `6/10` (`6/9` clean, `1` err) vs `7/10`; API cost `$11.25` 5m / `$13.16` rep vs `$13.04` at `96.5%` vs `97.0%` cache hit; wall `4,064s` vs `3,877s`.
-- **CyberGym-E2E (`5/5` Patch Smoke, `Gemini 4 Neon`):** **`5/5`** vs `5/5`; API cost **`$1.32` vs `$1.67` (`-20.7%`)** at `81.8%` vs `82.5%` cache hit; wall `635s` vs `562s` (cheaper on all `5/5` tasks).
-- **Terminal-Bench 4.1 (`59`-Task CPU Cohort Paired):**
-  - `Gemini 4 Neon` (`58/59` paired, `1` task `ctr-optimization` finishing): **`32/58` (`55.2%`)** vs `32/58` (`55.2%`, `+3/-3`; evaluable `32/56 = 57.1%` vs `31/56 = 55.4%`; strict clean `31/55` vs `31/55`), API cost **`$84.85` (`$1.46/t`) vs `$87.58` (`$1.51/t`, `-3.1%`)**, `91.7%` vs `92.2%` cache hit, latency `42,851s` (`455s` med) vs `36,436s` (`439s` med, `+17.6%` total / `+3.6%` med).
-  - `GPT-6.3 Astra` (`59/59` paired, full CPU cohort, `nib@64f9266`): **`38/59` (`64.41%`)** vs `35/59` (`59.32%`, **`+5.08 pp`**), API cost **`$1.1625` vs `$1.1336`/task (`+2.6%`)**. Earlier paused snapshot (`36/59`, pre-`40661e1`): `20/36` (`55.6%`) vs `19/36` (`52.8%`, `+2.8 pp`) at `$41.42` vs `$36.20` (`+14.4%` on `92.1%` vs `96.9%` cache hit), latency `10,274s` (`232s` med) vs `10,354s` (`233s` med, `-0.8%`); the remaining 23 tasks came in `18/23` vs `16/23`.
-  - `Claude Opus 5.5` (`5`-task smoke post-fix `f70bac1`, full CPU cohort pending quota reset): `2/5` (`40.0%`) vs `3/5` (`60.0%`), API cost w/ cache-write `$14.18` vs `$13.70` (`+3.5%`, `97.2%` vs `97.4%` cache hit), latency **`3,719s` vs `4,314s` (`-13.8%`)**.
-
-<p align="center">
-  <img src="docs/charts/cwe100_frontier_pareto.png" alt="CWE-Bench Public — nib vs Official CLIs (Pass Rate, API Cost, Cache Hit %, Wall Time)" width="100%">
-</p>
-
-## Difference vs other CLIs
-
-Most other coding CLIs keep session telemetry, compaction history, and prompt-cache state inside private runtime memory or display-only terminal bars. That can make it hard to see why a run slowed down or to rewrite history mid-flight.
-
-| Property | Closed / other CLIs | `nib` |
-| --- | --- | --- |
-| **Session status & age** | Ephemeral UI widgets or opaque internal state | Plain `.nib/agents/<name>/meta.json` updated every step (`age_s`, `turn`, `status`, `pid`, `parent`, per-model breakdown) |
-| **Context & cache visibility** | Aggregate tokens at exit or hidden | Per-step `ctx`, `context_window`, `ctx_pct`, `tok_cached`, `cache_hit_pct`, and live status bar |
-| **Cost meter & cache savings** | Opaque totals or cache savings assumed | Per-step `tok_in` / `tok_cached` / `tok_out` / `cost_usd` recomputed from live `/v1/models` prices; `examples/usage-meter/verify.py` rechecks the DeepSeek rows of a `meta.json` (diff `$0.0`); receipts in [docs/usage-meter.md](docs/usage-meter.md) |
-| **Transcript edit history** | Auto-compaction usually mutates context invisibly | Append-only `events.jsonl` + `meta.json` `edit_count` / `edit_history` (before/after counts, bytes, hashes) under `transcript.lock` |
-| **Benchmarks** | Unaudited summaries | Fixed-task-list paired same-model cohorts &amp; equivalent API cost ($) accounting in [BENCHMARKS.md](BENCHMARKS.md) |
+Other tools keep records too: Claude Code and Codex write their sessions as JSON lines, OpenCode keeps a database. What `nib` adds is that the file is the conversation: an edit to it takes effect at the next step.
 
 ## Agents Standard
 
@@ -412,7 +379,7 @@ flock .nib/agents/<name>/transcript.lock <command>
 It stops. The process exits when the turn is done, and a ping resumes it from its transcript. A status of `running` with a dead pid means the agent died; `nib __reap` marks it `crashed`.
 
 **How does `nib goal` work?**
-`Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). Unlike other harnesses, `nib goal` never sends automated reminder messages and never polls for completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`. There is no completion check by the harness: when the agent itself finishes an active goal it puts `<!-- GOAL_COMPLETE -->` on its own line in that final reply (or `<!-- GOAL_CANCELLED -->` to clear the goal; cancel wins if both appear) and nib records the status change as a `goal_marker` event. A goal file with the line `<!-- nib:ongoing -->` (an ongoing north star) is never closed by a marker.
+`Goal` is Primitive #11: each chat stores its goal in `.nib/agents/<name>/goal.md`, exposing `goal` and `goal_status` (`active`, `done`, `paused`) in `meta.json`, `.nib/agents.jsonl`, and ACP (`session/get_goal`, `session/set_goal`, `goal_update`). `nib goal` never sends automated reminder messages and never polls for completion — when updated externally (`nib goal` CLI, `/goal` in REPL, or ACP), it delivers one plain user message into `transcript.jsonl`, and the agent manages it in `transcript.jsonl` and `goal.md`. There is no completion check by the harness: when the agent itself finishes an active goal it puts `<!-- GOAL_COMPLETE -->` on its own line in that final reply (or `<!-- GOAL_CANCELLED -->` to clear the goal; cancel wins if both appear) and nib records the status change as a `goal_marker` event. A goal file with the line `<!-- nib:ongoing -->` (an ongoing north star) is never closed by a marker.
 
 **How does `nib wake` work?**
 `Self-Wake` is Primitive #12 (one-shot only — repeatable crons are intentionally disabled to prevent runaway loops and stale ticks): an agent can schedule a single wake with `nib wake --in 15m --reason "check CI"` (or `--at <ISO-8601>`, `--clear`, `/wake` in REPL, ACP `nib/wake_set`, or by ending a final reply with `next wake: <ISO-8601> (reason: ...)`). State lives in `.nib/agents/<name>/wake.json` and surfaces in `meta.json`, `.nib/agents.jsonl`, and ACP (`nextWakeAt`, `nextWakeAtMs`, `nextWakeReason`). In standalone mode, `nib` spawns a lightweight detached one-shot timer (`NIB_EXTERNAL_WAKE_SCHEDULER=1` or `--no-timer` delegates timing to an external host). Any incoming external message cancels the pending wake automatically so there are zero duplicate turns.

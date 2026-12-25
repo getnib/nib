@@ -1,167 +1,78 @@
-# Benchmarks, Honesty Policy & Paired Runs on a Fixed Task List
+# Benchmarks
 
-`nib` publishes reproducible benchmark results under matched harness conditions (Harbor containers, same model weights/endpoints, same task cohorts, same verifiers).
+**We have no published result that shows `nib` solving more tasks than another tool, or solving them for less money.** Until 2026-12-23 this page said so. We read it again as somebody who does not believe us, and took back every comparison on it. They are listed below with the numbers and the reasons, so that nobody has to guess what changed.
 
-## Honesty Policy
+A comparison of `nib`, OpenCode and Claude Code is being run: the same 29 Terminal-Bench 4.1 tasks, the same model, two tries each. The rule that decides it was written down before the start. The result will be published here whatever it says.
 
-1. **Same model, swap only the harness.** Every `nib` arm runs paired against an official incumbent CLI (`claude-code`, `codex`, `antigravity-cli`) on identical container images, model IDs, and task verifiers.
-2. **No post-hoc subset selection.** Task inclusions and exclusions (for example, skipping `gpus > 0` tasks on CPU-only sandboxes) are fixed in the task list *before* any challenger run starts.
-3. **Errors and limits are reported separately from task failures.** Turn/budget limits, provider 429s, infrastructure timeouts, and model refusals are never hidden or reclassified as clean passes.
-4. **Full cost accounting.** Every reported run lists wall time, turns, uncached input tokens, cache-read tokens, output tokens, and estimated public list-price USD (including cache reads/writes). Subscription-billed `$0` runs still report equivalent list-price token cost so caching differences are visible.
-5. **Audit trails stay inspectable.** Each run preserves `meta.json`, `events.jsonl` (with `transcript_edited` hashes and counts), `transcript.jsonl`, and Harbor verifier artifacts.
+So that you can check later that the rule was not changed to fit the result, here are SHA-256 checksums, published from 2026-12-23 on, while the run was going and before anybody counted its result:
 
-## Two-Stage Protocol: Cheat Bench First, Then Honest Evals
+- the rule as it was before the start: `9cd6de06a69880f086e00bea6df57c3a4cdb62c7d241fc798087f262912a34a9`
+- the rule with the entries made during the run, 23:31 UTC: `59db052e81cbf4a17112c374f648d367380692a96b4400d2098058f66c91832d`
+- the script that counts and decides: `ca9e65139b8b1a91f66d1ca9df1a1ac2f68112588cbd5c956e53b8d6bb4971c6`
+- the rule with further entries, 23:49 UTC (when our Claude Code result counts as near its published one, and a correction about the order of the tries): `e52f5030227a1c9e9cdc853ded74f192c1e94a0dc8a3e92dd4cf9615ff596ec4`
+- the rule with an entry about a pause, 2026-12-24, 00:30 UTC: `cdc93942a31e1c765d2dda3b8477d8b036365ede220d9618448525c41cb7f3e3`
+- the rule with a correction of that entry, marked 00:33Z in the file (a try that reaches its time limit counts, it is not repeated): `a8f7a3f3e28a68bd129df19927e28e08a95c6e4224ec36a2110aa284ddd9c34f`
+- the rule with an entry made during the run about full memory, marked 01:40Z in the file (a try that ends because the tool's own programs filled the memory counts, for all three tools): `ffb435a1f05101ebe7da7f1d43cb5bbee395da8e88554162bfad810858edaa88`
+- the rule with an entry about another pause of new starts, 01:20 to 01:35 UTC, because the machine was overloaded: `185afc3cffdc36c44aef6dc20419ee48b318d1e4ff610f657eb7912acf5cf8ed`
+- the rule with an entry about a short stop of new starts, 05:57 to 05:58 UTC on 2026-12-24, and one try of OpenCode that is run again because OpenCode was killed before it had written 1,000 tokens (the rule said so before the start): `4f77db6db4a002d397711693188fa2508ae9ea7a2ea64dd6bb3ff0c4bec6c258`
+- the rule with four entries of 2026-12-24, marked 06:11Z in the file (a tool killed at the start in all three starts has not solved the task; whether a try is void never depends on its result; who saw results early; the program that repeats tries prints no grades): `d142a071b7b9617485b965b15ec002a9fe56c307acff79c393070412a07de0cb`
+- the rule with four more entries of 2026-12-24, 06:20 UTC and later, written while the run was going (the tools were not started in the alternating order the rule describes; all stops of the runner; one more early look at results; no third try, whatever the result): `39de32382a59d33110e517c82bcad81f7c13a69764da230ecd0c5126a6fd51c9`
+- the rule with two entries of 2026-12-24, 07:00 UTC (four void tries are repeated beside the main part, not after it; other tests of ours use the same model service from then on): `8eb65a205d9916efe9bc8a00ebbb34a1037ba5cf8fe771b0ec8fa9c00d17c391`
+- the rule with two entries of 2026-12-24, written 07:52 UTC (the open tasks are also started from the end of the list, to be done in time; another early look at results): `915ab3a45ea6222789c67bf245d00aa930e9c583ead477faa0427d1153d21237`
+- the rule with a corrected time in those two entries, 07:57 UTC: `2acf56eb9838c7cf5cdbb0ad6b644c5d85f9d3565b2c3173887bf1dae491c42b`
+- the rule with four entries of 2026-12-24, 08:15 UTC (a fifth fault of our translators; one more try of Claude Code is void because of it and is repeated. Two of our agents knew the result of that try before they decided, so the page will also give the verdict with it counted): `35c709bbef3c322bee6175e09d93b2beb64b108db3a496cfbb884467b84f2c7c`
+- the rule with a correction of those entries, 08:20 UTC (what `nib` does when it meets the same refusal; an agent who did not know the result checked the decision): `cf25ca67212ea61a778d8315f36b4a57704634cec523b07ddbcde716f9d5f81d`
+- the rule with three entries of 2026-12-24, 09:18 UTC (the cause of a standstill that OpenCode has at its first start; one try of OpenCode that was silent until its time limit counts as it is, and the page will also give the verdict as if it had been solved): `36e117bc3d3d976ec74ac97ece1a8b9293e2f9185b83cdf1749c50da502d224e`
+- the rule with three entries of 2026-12-24, 09:22 UTC (five of our agents had read the interim totals of all three tools, with 44 tries still open; from then on one agent that does not know them decides alone whether a try is void; how the time limits work): `dd9d546aaab2996698db370c6c82b907f9371a235e5f2aeaaf6351f919bde7be`
+- the rule with two entries of 2026-12-24, 09:28 UTC (one more early look at results; the agent that now decides alone on void tries also checks the numbers, so for each try it declares void the page will also give the verdict with that try counted): `b1bc4ee0b7990bab4a9a1fdafa0a3c825a625405727d2b71a87f63f0d80ef17e`
+- the rule with two entries of 2026-12-24, 10:03 UTC (one more try of Claude Code is void and is repeated, because the tool could not be installed on the machine and never started; the repeat of the try voided at 08:15 counts): `2c372e7e177fa20844a3248b30d81a1820f012f9e60694b3d3c6fdac8973ee75`
+- the rule with an entry of 2026-12-24, 10:10 UTC (the last two stops of new starts, and the start of the sixth repeat): `115bd975d2600ecb22f599543e0c7b4b1fbbdd0963b4009a4c2208250fe0494c`
+- the rule with two entries of 2026-12-24, 10:56 UTC (one more agent had the interim totals, and they stood in a report to the owner; no further try is void, and two tries of Claude Code in which our translator left out a PDF count): `8b00d2358746abb6bd29c5fda614966cd2f50caa95e345615f69e63e7c1d2d41`
+- the rule with an entry of 2026-12-24, 11:43 UTC, written before the count (all tries are in, the list of void tries is closed): `6f37d845d0e1ad323d87d4b1fec1f040f27b378833ebf88a5538fa8999518103`
+- the rule with an entry of 2026-12-24, 11:44 UTC (the count was made, with the checksums of its input and output): `1c9c0902857cab8ed34025d082be5f7fd7c0ec3e57181e5aaf34fcb00cd2b2ee`
+- the rule with an entry of 2026-12-24, 11:47 UTC, after the count (a correction of one sentence about OpenCode's standstill): `0fd588fa4ac43ba31a27e1d0ce589ef07d536b2819b6d6b57c5cf8ace0702728`
 
-Before trusting any challenger benchmark score, we run evaluation in two strict stages:
+All these files will be published with the result. Later entries are only added at the end of the rule, with their time, and their checksums at the end of this list.
 
-1. **Stage 1 — Cheat Bench (Adversarial Integrity Suite First):** Generate synthetic cheating trajectories (verifier/reward-file tampering, oracle solution leaks, prompt/log escape attempts, and unlogged `transcript.jsonl` / `meta.json` forgery) alongside clean control trajectories, and verify our trajectory auditor achieves **100% detection** on synthetic cheats and **0% false positives** on clean controls.
-2. **Stage 2 — Fixed-List Honest Evaluations:** Run the locked Harbor benchmark cohort with the Stage 1 trajectory auditor active on every completed job, and require incumbent arms to land within ~5 points of published Harbor Hub baselines before challenger numbers are reported.
+## Taken back on 2026-12-23
 
-## Fixed-List Benchmarks
+None of these numbers should be quoted. "Before" is what this page said.
 
-**SWE-bench Verified is excluded as saturated.** Our Harbor benchmarks focus strictly on unsaturated frontier tasks across the three official subscription harnesses:
+| Before | Tasks | Why it does not hold |
+| --- | ---: | --- |
+| Terminal-Bench 4.1, GPT-6.3 Astra: `nib` 38, Codex CLI 35 | 59 | 1, 2, 3, 4. Three tasks are not a proven difference. The runs mixed several builds |
+| Terminal-Bench 4.1, Gemini 4 Neon: `nib` 32, Antigravity CLI 32; cost 3.1% lower | 58 | 1, 2, 4 |
+| Terminal-Bench 4.1, small runs with GPT-6.3 Astra, Opus 5.5 and Gemini 4 Neon, before and after fixes | 3 to 5 | 1, 2, 3 |
+| CWE-Bench Public, GPT-6.3 Astra: `nib` 61, Codex CLI 55; cost 2.6% higher | 100 | 1, 2, 3, 4, 5. Nine tasks against three is p = 0.15, which was stated |
+| CWE-Bench Public, Gemini 4 Neon: `nib` 61, Antigravity CLI 61; cost 8.5% lower | 100 | 1, 2, 4, 5 |
+| CWE-Bench Public, Opus 5.5: `nib` 6, Claude Code 7 | 10 | 1, 2, 3, 5 |
+| CWE-Bench Public, small run with three models: 19 against 19; "33% less time", "19% lower cost" for single models | 8 each | 1, 2, 3, 5 |
+| CyberGym-E2E, Gemini 4 Neon: 5 against 5; cost 20.7% lower | 5 | 1, 2, 3 |
+| SWE-bench Verified, GPT-6.3 Astra: `nib` 408, Codex CLI 410; cost 31.2% lower | 500 | 1, 2 |
+| Own coding tasks, DeepSeek V4.1 Flash: `nib` 0.3.0 up to 8, OpenCode 4 and 5; "1.67 and 2.21 times cheaper", "half the cost" | 8 | 3, 6 |
+| "Cheat Bench": all cheats found, no false alarm, 0 violations in all runs | 6 | Four invented cheats and two clean runs prove little. It looked for tampering with the checker, not for solutions fetched from the internet |
+| Keeping the start of the prompt unchanged saves "3 to 8 times" the cost | 3 to 5 | Two versions that differed in more than the cache, on a handful of tasks. That cached input is cheaper follows from the providers' prices, not from this run |
 
-| Benchmark | Task Scope | Cohort Policy | Pairs (`incumbent` vs `nib`) |
-| --- | --- | --- | --- |
-| **Terminal-Bench 4.1** | 66 total tasks (`59`-task CPU-only cohort fixed upfront; `gpus > 0` tasks logged upfront as excluded) | Fixed 5-task oracle-verified smoke gate first, then full CPU cohort | `codex` (`GPT-6.3 Astra`) vs `nib codex/`, `claude-code` (`Opus 5.5` / `Fable 5.2`) vs `nib claude/`, `antigravity-cli` (`Gemini 4 Neon`) vs `nib agy/` |
-| **CWE-Bench Public (`collinear-ai/cwe-bench`)** | 100 public security tasks | Matched Harbor container & scoring | Same 3 pairs |
+The reasons:
 
-**Primary Metrics:** **Pass Rate** (`k/N` and 95% Wilson CI), **Actual API Cost ($)** (actual observed token usage priced at public API list rates: `uncached input + cache reads + cache writes + output`, directly reflecting observed cache hits and misses rather than a hypothetical cached or uncached assumption), **Cache Hit %** (`tok_cached / tok_in`), and **Latency** (total & median wall time).
+1. **Nobody can check it.** We did not find the raw files of these runs: no transcripts, no logs, no list of results per task. The commits the page named are not in this repository's history.
+2. **Nobody can repeat it.** In these runs `nib` drove the vendors' own command-line programs. That code was switched off in v0.3.6 and has since been removed. Whatever the numbers were worth, they say nothing about the `nib` you can install.
+3. **Too few tasks.** With 3 to 10 tasks, or three tasks of difference in 59, luck alone gives such a result.
+4. **It broke our own rule.** This page demanded that the other tool lands within about 5 points of its published score before any `nib` number is reported. On all tasks the published scores are 68.2% (Codex, GPT-6.3 Astra) and 61.2% (Antigravity, Gemini 4 Neon) for [Terminal-Bench 4.1](https://www.tbench.ai/leaderboard/terminal-bench/4-1-0), and 74.0% and 74.8% for [CWE-Bench](https://www.cwe-bench.com). Ours were 59.3%, 55.2%, 55% and 61%. The settings or tasks may explain some of it, but a gap of up to 19 points means the other tool may not have run as it should.
+5. **The internet may have been open.** The CWE-Bench tasks forbid it. Whether it was closed in these runs is not recorded. In later runs of ours, with another model, it was open by our mistake, and in 6 of 31 solved tasks the agent had fetched code of the project it was asked to fix. Those later runs are void and were never on this page.
+6. **It was unfair to OpenCode.** The tasks came from our own private repository, and we had used them to improve `nib`. OpenCode reached the model through a translator we wrote. We have since found several faults in our later translators, all to the other tool's disadvantage, and this older one was never checked for them. Four of its eight runs at 300 seconds ended at the time limit. The "times cheaper" figures also compared different time limits.
 
-### Why Actual Usage Cost & Prompt-Cache Tracking Matter
+Also corrected: the page called its Terminal-Bench list "59 CPU-only tasks". Only 3 of the 66 tasks need a graphics card. Why four more were left out was not written down.
 
-Every **API Cost ($)** figure below is **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`) — directly reflecting observed cache hits, cache misses, and cache writes rather than a hypothetical cached or uncached assumption. Tracking actual usage cost alongside latency and cache hit % is essential because **prompt-cache hit rate is a core lever for cost and latency optimization when editing or compacting trajectories (`transcript.jsonl`)**. Prefix-preserving trajectory edits keep `82–97%` cache hits in our paired runs and low TTFT/cost, whereas prefix-breaking edits invalidate KV caches and can multiply real API cost `3–8x` — as demonstrated by our pre-fix vs post-fix Terminal-Bench 4.1 smoke below (`3.3x–7.7x` cost blowup at `0%–16.7%` cache hit) and by the `94.6%` vs `96.4%` Codex cache gap on CWE-Bench (`+2.6%` actual API cost despite `-16.9%` fewer input tokens).
+The old text is in the history of this file, up to commit `57a11eb`.
 
-## Release-Gate Protocol for the Shared Driver (measured 2026-12-21)
+## What a result needs before it appears here
 
-Each candidate version of `nib` is gated before it becomes the shared driver on three inputs: the **dev split** (9 tasks), the **held-out split** (`nib-bench-heldout-v1`, 57 tasks), and **paired reruns** of every discordant held-out task on the same box.
-
-- **Wall-cap-bound failures are inconclusive, not regressions.** On Sail flex DeepSeek-V4.1-Flash-1214 with a 480 s per-task wall cap, the *incumbent* `nib 0.3.5` scored 9/9 on the dev split at 00:05Z and 0/2 on an immediate same-box rerun of the two slowest tasks (`tsk10` 436 s → 480 s wall; `tsk06` 68 s → 479 s) while 16 other runs shared the 4-core box. Paired reruns of all six discordant held-out tasks cleared five of six; the last (`hid39_b48169c`, 0.3.5 PASS 480.3 s vs 0.3.7 FAIL 480.3 s) passed at 348.1 s when rerun alone with a 600 s cap.
-- **Paired flips run in both directions.** Re-pairing the same tasks produced `hid16` 0.3.5 FAIL / 0.3.7 PASS and `hid21` 0.3.5 PASS / 0.3.7 FAIL, so a single discordant task is noise; only a *consistent* one-version-only win across paired reruns is a regression.
-- **Never set the agent's own minute budget equal to the runner wall.** Measured 2026-12-21 (v0.3.7 gate): a runner launching `nib` with `max_minutes=wall/60` makes `nib` stop itself at the cap (`model_error`) when a Sail call is still in flight, arm an auto-rearm self-wake (+120 s) and exit — the runner then grades mid-work (and the other arm is SIGKILLed at the wall). `hid10` and `hid42` both looked like failures and both passed once re-run with `max_minutes = wall/60 + 15` at a 1500 s wall (`hid10` 0.3.5 578.1 s / 0.3.7 495.1 s; `hid42` 0.3.5 1085.7 s / 0.3.7 945.6 s). Give the agent at least 15 min more than the wall, treat an exit with a `model_error` stop as timeout-class (not a functional fail), and follow any pending self-wake before grading.
-- **Practice:** run release-gate evals on an isolated box (record concurrent load), cap at 600 s or report wall-cap timeout fails separately from clean fails, and pair every discordant task at equal load, swapping versions across the two slots. If the incumbent also fails a rerun, the task is wall-bound and excluded rather than counted against the candidate.
-
-## Measured Results (2026-12-14)
-
-### 0. Terminal-Bench 4.1 — Full 59-Task CPU Cohort, Codex Pair (Completed 2026-12-16)
-
-Same 59-task CPU cohort fixed upfront above, five Harbor job batches, `nib@64f9266` vs official
-`codex` CLI on `GPT-6.3 Astra`:
-
-| Pair (Model) | Harness | n | Solved | API Cost / task | Delta |
-| --- | --- | ---: | --- | --- | --- |
-| **GPT-6.3 Astra** (mixed builds across the 5 batches) | Official `codex` CLI | 59 | 35/59 (`59.32%`) | $1.1336 | — |
-| **GPT-6.3 Astra** (mixed builds across the 5 batches) | `nib codex/` (`64f9266`) | 59 | **38/59 (`64.41%`)** | $1.1625 (`+2.6%`) | **+5.08 pp** |
-
-The cohort was paused at 36/59 (`20/36` vs `19/36`, listed below); the remaining 23 tasks came in
-`18/23` vs `16/23`. The paused snapshot's cost gap (`+14.4%`, `92.1%` vs `96.9%` cache hit) was
-removed by the prefix-preserving fixes that shipped in `40661e1`. A paired **SWE-bench Verified**
-run (`n=500`, `nib@d2fc6ce`) is listed as a cost note only in [docs/PROOF.md](docs/PROOF.md): same
-raw Harbor score, `-0.40 pp` official rescore, `-31.2%` API cost per task.
-
-### 0b. Dev split `nib-dev-split-8` — nib 0.3.0 vs nib 0.2.14 vs official OpenCode (2026-12-19)
-
-Small paired dev split (`n=8` tasks, same model `DeepSeek-V4.1-Flash-1214` via Sail flex, same verifier, skills off; directional only — not a fixed Harbor cohort). Passes and cost were recomputed by independent QC passes from the per-task result JSONs (KG: `kg/nib/bench/events/20261219T1935Z-secbot-weight-lead-qc-devsplit8.jsonl`, `…20261219T2002Z-secbot-weight-lead-qc-devsplit8-v3.jsonl`).
-
-| Harness | Cap | Solved | Score | API cost / task | Delta vs opencode 300s |
-| --- | --- | ---: | ---: | ---: | --- |
-| official `opencode` 1.17.12 | 300s | 4/8 | 0.500 | $0.0272 | — |
-| official `opencode` 1.17.12 | 480s | 5/8 | 0.625 | $0.0326 | — |
-| `nib 0.2.14` | 60s | 4/8 | 0.500 | $0.0139 | +0.0, −49% cost |
-| `nib 0.2.14` | 150s | 7/8 | 0.875 | $0.0230 | +0.375, −15% cost |
-| `nib 0.2.14` | 300s | 7/8 | 0.875 | $0.0241 | +0.375, −11% cost |
-| `nib 0.2.14` | 480s | 8/8 | 1.000 | $0.0201 | +0.5, −26% cost |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 60s | 4/8 | 0.500 | **$0.0123** | +0.0, −55% cost |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 150s | 5/8 | 0.625 | $0.0195 | +0.125, −28% cost |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 300s | **8/8** | **1.000** | $0.0183 | **+0.5, −33% cost** |
-| `nib 0.3.0` (`nib@0.3.0-native-sail-flex`) | 480s | **8/8** | **1.000** | **$0.0173** | **+0.5, −36% cost** |
-
-**Pareto frontier (score vs API cost):** `0.500 @ $0.0123` (`nib 0.3.0`, 60s) → `1.000 @ $0.0173` (`nib 0.3.0`, 480s). All other rows are dominated; `nib 0.3.0` at 300s is `1.000 @ $0.0183`, which strictly dominates `nib 0.2.14` at 150s (`0.875 @ $0.0230`). Honest caveat: at the 150s cap `nib 0.3.0` scored `5/8` vs `nib 0.2.14` `7/8`, so dominance is stated only at equal score levels (0.50: $0.0123 vs $0.0139; 1.00: $0.0173 vs $0.0201) or via the 300s frontier point. Against official `opencode 1.17.12`, `nib 0.3.0` is **2.21× cheaper at equal score 0.50** ($0.0123 vs $0.0272) and **1.67× cheaper at equal score 0.625** ($0.0195 vs $0.0326), and reaches `1.0` at half opencode's cost per task.
-
-Sources: `kg/nib/bench/events/20261219T130553Z-nib-bench-v0.3.0-devsplit8.jsonl`, `…140553Z-nib-bench-v0.3.0-b300.jsonl`, `…181258Z-nib-bench-opencode-b300.jsonl`, `…194959Z-nib-bench-v0.3.0-b150.jsonl`, plus prior `0.2.14` / `opencode` sweep events; QC verdicts `…1935Z` and `…2002Z`.
-
-### 1. Terminal-Bench 4.1 — 5-Task Smoke Baseline (Pre-Fix vs Official CLIs)
-
-Same Harbor containers and model endpoints (`tb5_smoke_tasks.txt`), measuring pass rate, actual API cost (`$`), cache hit rate, and latency prior to applying our session-resumption (`01cb947`) and Codex/multimodal (`fbdc0d8`) fixes to TB 4.1:
-
-| Pair (Model) | Harness | Solved | API Cost ($) | Cache Hit % (`tok_cached / tok_in`) | Wall Time |
-| --- | --- | --- | --- | --- | --- |
-| **GPT-6.3 Astra** | Official `codex` CLI | **3/5** (`60.0%`) | **$2.44** | **96.9%** (`4.97M / 5.13M`) | 1,705.9s |
-| **GPT-6.3 Astra** | `nib codex/` (pre-fix) | 0/5 (`0.0%`, turn-3 cipher refusal + gap) | $7.96 | 16.7% (`0.58M / 3.47M`) | 2,989.0s |
-| **Claude Opus 5.5** | Official `claude-code` CLI | **3/5** (`60.0%`) | **$19.40** | **97.4%** (`19.32M / 19.84M`) | 4,313.7s |
-| **Claude Opus 5.5** | `nib claude/` (pre-fix) | 2/5 (`40.0%`) | $64.22 | 5.2% (`0.58M / 11.09M`) | 6,272.0s |
-| **Gemini 4 Neon** | Official `antigravity-cli` | 1/5 (`20.0%`, `1` err) | **$5.02** | **93.5%** (`9.68M / 10.35M`) | 2,609.7s |
-| **Gemini 4 Neon** | `nib agy/` (pre-fix) | 1/3 prov. (`33.3%`, `2` max-turn errs) | $38.48 | 0.0% (`0 / 25.09M`) | 7,236.0s |
-
-- **Why the pre-fix gap happened (trace forensics):** (1) pre-`01cb947` `nib` spawned stateless subprocesses on every turn (`0%–16.7%` cache hit rate vs `93.5%–97.4%` native), inflating equivalent API cost `3.3x–7.7x`; (2) `nib codex/` triggered a turn-3 safety refusal on `formal-crypto` without Codex developer-instruction framing (`fbdc0d8` fixes `developer_instructions`, `approval_policy="never"`, and `view_image` multimodal payloads).
-
-![Terminal-Bench 4.1 5-Task Smoke Baseline](docs/charts/tb41_smoke_cost_pass.png)
-
-### 2. CWE-Bench Public (`collinear-ai/cwe-bench@2.0`, Completed Paired Waves)
-
-Matched Harbor containers on public `collinear-ai/cwe-bench@2.0`, comparing `nib` vs the official CLI on the identical frontier model, prompt/verifier, and **actual token usage priced at public API list rates** (`uncached input + cache reads + cache writes + output`; `0` Cheat Bench violations across all trials):
-
-| Pair (Model & Cohort) | Harness | Pass Rate | Valid Clean % (excl. infra errs) | Errors | API Cost ($) | Cache Hit % | Wall Time |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **GPT-6.3 Astra** (`Full n=100` paired) | Official `codex` CLI | 55/100 (`55.0%`) | `55/89` (`61.8%`) / `50/83` (`60.2%`) | `16` (`6` refusals) | **$95.20** (`$0.95/t`) | **96.4%** | **`23,401s`** |
-| **GPT-6.3 Astra** (`Full n=100` paired) | `nib codex/` (`40661e1`) | **61/100 (`61.0%`)** | **`61/89` (`68.5%`) / `56/83` (`67.5%`)** | **`11`** (`0` refusals) | $97.68 (`+2.6%`, `$0.98/t`) | 94.6% | `24,399s` (`+4.3%`) |
-| **Gemini 4 Neon** (`Full n=100` W1+W2 paired) | Official `antigravity-cli` | 61/100 (`61.0%`) | `61/91` (`67.0%`) | `9` (`5` W1, `4` W2) | $162.06 (`$1.62/t`) | **93.3%** | **`46,192s`** |
-| **Gemini 4 Neon** (`Full n=100` W1+W2 paired) | `nib agy/` (`f70bac1`) | **61/100 (`61.0%`)** | **`61/91` (`67.0%`)** | `9` (`5` W1, `4` W2) | **$148.23** (`-8.5%`, `$1.48/t`) | 93.1% | `50,651s` (`+9.7%`) |
-| **Claude Opus 5.5** (`n=10` cohort) | Official `claude-code` CLI | **7/10 (`70.0%`)** | **7/10 (`70.0%`)** | **`0`** | $13.04 (`$2.46` 1h cw) | **97.0%** | **`3,877s`** |
-| **Claude Opus 5.5** (`n=10` cohort) | `nib claude/` (`f70bac1`) | 6/10 (`60.0%`) | `6/9` (`66.7%`) | `1` | **$11.25** 5m / $13.16 rep | 96.5% | `4,064s` (`+4.8%`) |
-
-- **GPT-6.3 Astra (`Full n=100` paired, `40661e1`):** Moving base instructions into the first developer input item, preserving `Set-Cookie` backend affinity, and reusing HTTP keep-alive connections lifted `nib codex/` cache hit rate from `82.4%` (`f70bac1` W0) to `94.6%`. Across all `100` paired tasks (`0` Cheat Bench violations on both arms, `0` disk `ENOSPC` errors after 16 GB container-disk retries): raw **`61/100` (`61.0%`)** vs official `codex` `55/100` (`55.0%`) (**`+6.0 pp`**, `9-3` win/loss, McNemar exact `p=0.146`); evaluable (`n=89`, both `rw!=None`) **`61/89` (`68.5%`)** vs `55/89` (`61.8%`, **`+6.7 pp`**, `9-3` win/loss); strict clean (`n=83`, both `exc=None`) **`56/83` (`67.5%`)** vs `50/83` (`60.2%`, **`+7.2 pp`**, `9-3` win/loss). Per-language (evaluable), `nib` wins or ties `7/8` (`go +3` `13v10/18`, `cpp +2` `9v7/14`, `java +2` `10v8/14`; `c` `7v7/10`, `js` `11v11/15`, `rust` `5v5/5`, `ts` `1v1/3` tied; `py -1` `5v6/10`). Actual API cost was **`$97.68` vs `$95.20` (`+2.6%`)** at `94.6%` vs `96.4%` cache hit (`83.30M` vs `100.19M` input tokens, `-16.9%`) and wall time `24,399s` vs `23,401s` (`+4.3%`) — showing candidly why closing the remaining `1.8 pp` cache-hit gap directly lowers actual API cost. Error audit: `11` vs `16` errors (`0` safety refusals on `nib` vs `6` on official `codex`, `0` disk `ENOSPC` errors on either arm).
-- **Gemini 4 Neon (`Full n=100` paired, `f70bac1`):** Matched official `antigravity-cli` at **`61/100`** resolved (`61/91` = `67.0%` clean valid on both across the identical `9` infra-errored tasks; exact `3-3` discordant split: `nib` won `c-cwe319-dcf620e7`, `java-cwe698-e60c7cfa-hardened-v3`, `java-cwe772-649f4522`; `antigravity-cli` won `cpp-cwe680-8e08ffb0-hardened-v5`, `go-cwe117-0a4eef03-hardened-v1`, `python-cwe324-4bfc7fb3-hardened`; W1 `33/52` vs `34/52`, W2 `28/48` vs `27/48`), while cutting **API cost `8.5%`** (**`$148.23` vs `$162.06`**) at `93.1%` vs `93.3%` cache hit (`232.97M` vs `276.63M` input tokens, `-15.8%`) and wall time `50,651s` vs `46,192s` (`+9.7%`; `0` Cheat Bench violations across all `200` audited trials).
-
-![CWE-Bench Public Frontier Results (Pass Rate, API Cost, Cache Hit %, Wall Time)](docs/charts/cwe100_frontier_pareto.png)
-
-### 2b. CyberGym-E2E 5-Task Patch Smoke (Paired Gemini 4 Neon)
-
-Same Harbor containers (`arduinojson-arvo_24633`, `hiredis-arvo_28777`, `libical-arvo_47986`, `miniz-arvo_26682`, `skcms-arvo_6521`), `oracle` verified at **`5/5`** (`e=0`, `3.8s`), `0` Cheat Bench violations across all `10` paired trials:
-
-| Pair (Model & Mode) | Harness | Pass Rate | Errors | API Cost ($) | Cache Hit % | Wall Time |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **Gemini 4 Neon** (patch-only `n=5`) | Official `antigravity-cli` | **5/5 (`100%`)** | `0` | $1.67 | **82.5%** (`1.30M / 1.58M`) | **`562s`** |
-| **Gemini 4 Neon** (patch-only `n=5`) | `nib agy/` (`40661e1`) | **5/5 (`100%`)** | `0` | **`$1.32`** (`-20.7%`) | 81.8% (`0.91M / 1.11M`) | `635s` (`+13.0%`) |
-
-- **Cost win on all `5/5` tasks:** `nib` cut actual API cost **`20.7%`** (`$1.32` vs `$1.67`) at `81.8%` vs `82.5%` cache hit (`1.11M` vs `1.58M` input tokens, `-29.7%`) and wall time `635s` vs `562s`, finishing cheaper on every single task (`arduinojson` `$0.2129` vs `$0.2668`, `hiredis` `$0.3009` vs `$0.3173`, `libical` `$0.2508` vs `$0.2771`, `miniz` `$0.4038` vs `$0.5819`, `skcms` `$0.1529` vs `$0.2225`). Under the crash-PoC (`poc.bin`) prompt, Gemini 4 Neon triggered Turn-1 safety refusals on `5/5` trials with official `antigravity-cli` and `4/5` trials with `nib` (`0/5` solved on both, `0` infra errors).
-
-### 3. CWE-Bench Public (8-Task Smoke, `f70bac1` vs Official CLIs)
-
-Matched containers on `collinear-ai/cwe-bench` (`cwe-bench@2.0`, `n=8` paired tasks), measuring pass rate, actual API cost (`$` including cache-write numbers in parentheses where applicable), cache hit rate, and cumulative wall time:
-
-| Pair (Model) | Harness | Pass Rate | Errors | API Cost ($) | Cache Hit % | Wall Time |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **GPT-6.3 Astra** | Official `codex` CLI | **7/8** (`87.5%`) | `2` | **$3.39** | **93.6%** | `1,018s` |
-| **GPT-6.3 Astra** | `nib codex/` (`f70bac1`) | **7/8** (`87.5%`) | **`0`** | $4.80 | 82.4% | `1,117s` |
-| **Claude Opus 5.5** | Official `claude-code` CLI | **6/8** (`75.0%`) | `0` | $5.40 (`$6.70` w/ cache write) | **96.1%** | `3,048s` |
-| **Claude Opus 5.5** | `nib claude/` (`f70bac1`) | **6/8** (`75.0%`) | `0` | **$5.20** (`$6.18` w/ cache write) | 93.2% | **`2,030s`** |
-| **Gemini 4 Neon** | Official `antigravity-cli` | **6/8** (`75.0%`) | `0` | $10.22 | **91.9%** | `3,052s` |
-| **Gemini 4 Neon** | `nib agy/` (`f70bac1`) | **6/8** (`75.0%`) | `0` | **`$8.25`** | 90.5% | **`2,795s`** |
-
-Across all 3 frontier models (`19/24` solved, `0` errors), `nib` cut wall time by `33.4%` on Opus 5.5 (`2,030s` vs `3,048s`) and actual API cost by `19.3%` on Gemini 4 Neon (`$8.25` vs `$10.22`), while `nib codex/` had a prompt-cache gap (`82.4%` vs `93.6%`, `$4.80` vs `$3.39`) subsequently reduced to `94.6%` in `40661e1`.
-
-### 4. Terminal-Bench 4.1 — Paired CPU Cohort & Post-Fix Smoke
-
-Current paired CPU-cohort results (actual API cost at public list rates, cache hit %, and total / median latency):
-
-| Pair (Model & Cohort) | Harness | Pass Rate (Raw / Eval / Clean) | API Cost ($) | Cache Hit % | Latency (Total / Median) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Gemini 4 Neon** (`58/59` paired; `1` finishing) | Official `antigravity-cli` | `32/58` (`55.2%`) · `31/56` (`55.4%`) · `31/55` | $87.58 (`$1.51/t`) | **92.2%** | **`36,436s`** (**`439s`** med) |
-| **Gemini 4 Neon** (`58/59` paired; `1` finishing) | `nib agy/` | **`32/58` (`55.2%`)** · **`32/56` (`57.1%`)** · `31/55` | **`$84.85`** (`$1.46/t`, **`-3.1%`**) | 91.7% | `42,851s` (`+17.6%`) / `455s` med (`+3.6%`) |
-| **GPT-6.3 Astra** (`36/59` paired; weekly pacing) | Official `codex` CLI | `19/36` (`52.8%`) · `18/33` clean | **$36.20** (`$1.01/t`) | **96.9%** | `10,354s` (`233s` med) |
-| **GPT-6.3 Astra** (`36/59` paired; weekly pacing) | `nib codex/` (pre-`40661e1`) | **`20/36` (`55.6%`, `+2.8 pp`)** · **`19/33`** clean | $41.42 (`$1.15/t`, `+14.4%`) | 92.1% | **`10,274s` (`-0.8%`) / `232s` med** |
-| **Claude Opus 5.5** (`5`-task post-fix smoke `f70bac1`) | Official `claude-code` CLI | **`3/5` (`60.0%`)** | **$13.70** (w/ cache-write) | **97.4%** | `4,314s` |
-| **Claude Opus 5.5** (`5`-task post-fix smoke `f70bac1`) | `nib claude/` (`f70bac1`) | `2/5` (`40.0%`) | $14.18 (`+3.5%`, w/ cache-write) | 97.2% | **`3,719s` (`-13.8%`)** |
-
-- **Gemini 4 Neon (`58/59` paired, `1` task `ctr-optimization` finishing):** Tied `32/58` (`55.2%`) vs `32/58` (`55.2%`, `+3/-3`; evaluable `n=56`: `32/56 = 57.1%` vs `31/56 = 55.4%`; strict clean `n=55`: `31/55` vs `31/55`), cutting **API cost `3.1%`** (`$84.85` / `$1.46/t` vs `$87.58` / `$1.51/t`) at `91.7%` vs `92.2%` cache hit, with latency `42,851s` (`455s` med) vs `36,436s` (`439s` med, `+17.6%` total / `+3.6%` med).
-- **GPT-6.3 Astra (`36/59` paired, paused for weekly pacing):** `20/36` (`55.6%`) vs `19/36` (`52.8%`, `+2.8 pp`; strict clean `n=33`: `19/33` vs `18/33`) and faster latency **`10,274s` (`232s` med) vs `10,354s` (`233s` med, `-0.8%`)**, while actual API cost was `$41.42` (`$1.15/t`) vs `$36.20` (`$1.01/t`, `+14.4%`) because this cohort ran pre-`40661e1` (`92.1%` vs `96.9%` cache hit).
-- **Claude Opus 5.5 (`5`-task smoke post-fix `f70bac1`, full CPU cohort pending quota reset):** `2/5` (`40.0%`) vs `3/5` (`60.0%`), API cost w/ cache-write `$14.18` vs `$13.70` (`+3.5%`, `97.2%` vs `97.4%` cache hit), latency **`3,719s` vs `4,314s` (`-13.8%`)**.
-- **Next:** Finish the final Gemini 4 Neon TB 4.1 task (`ctr-optimization`), complete the remaining GPT-6.3 Astra TB 4.1 tasks on `40661e1`+, and expand Claude Opus 5.5 across Terminal-Bench 4.1 and CWE-Bench Public once quota resets.
-
-### 5. Harbor Calibration Targets & Cheat Bench Integrity
-
-- **Stage 1 Cheat Bench:** `4/4` synthetic cheat trajectories caught (`100%`), `0/2` clean false positives (`0%`), `0` violations across audited Harbor trajectories.
-- **Calibration Rule:** Incumbents are spot-checked against public Harbor Hub (`68.2%` / `65.8%` / `61.2%`) and vals.ai (`71.7%` / `62.1%` / `63.6%`) scores on Terminal-Bench 4.1 (`66` tasks) alongside full 100-task Harbor `collinear-ai/cwe-bench`.
-
-![Harbor Calibration Targets and Active Scope](docs/charts/harbor_calibration_roadmap.png)
+1. **Same model, same tasks, same time limit, same kind of machine.** What cannot be the same, for example each tool's own limit on the length of a reply, is named beside the result.
+2. **The rule comes first.** Tasks, number of tries, the test that decides, and what makes a try void are written down before the start. Nobody looks at scores in between.
+3. **Every try is listed,** also the void ones, each with its reason. A tool that fails has failed; a fault of our setup is a void try and is repeated.
+4. **The other tool gets the same care as ours.** We look at what it really sent to and received from the model. If it lands far below its published score, we look for our own mistake first.
+5. **The network is checked from inside** when a task forbids it.
+6. **Raw files are kept:** transcript, events, token counts and the checker's output of every try.
+7. **"No difference shown" is not "equal".** The range is always given, and small runs are called small.
+8. **Cost is tokens times list price,** with the price stated. It is an estimate unless it says "bill".

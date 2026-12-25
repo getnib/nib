@@ -7,8 +7,8 @@
 - [default-agents.md](default-agents.md): the built-in intro every agent sees.
 - [context-and-swarms.md](context-and-swarms.md): transcript editing, compaction and swarms.
 - [pricing-and-caching.md](pricing-and-caching.md): prices, prompt caching and meters.
-- [usage-meter.md](usage-meter.md): verified meter numbers: live Sail flex prices, a same-prefix cache-hit proof (99.6% cheaper), a real agent's lifetime meter (96.7% saved) and invoice vs estimate.
+- [usage-meter.md](usage-meter.md): the meter's numbers and how to recompute them: Sail flex prices, the same prompt twice with a cache hit, a real agent's lifetime meter, and bill against estimate.
 - [SECRETS.md](SECRETS.md): secret handling, on-disk state, egress/sandbox boundaries and the per-lane age key quickstart.
 - [knowledge-graph.md](knowledge-graph.md): append-only knowledge graph for agent work: event shape, five-stage evidence, fold/snapshot, and a stdlib reference writer in examples/kg.
 - [ACTIVATION_REPLAY.md](ACTIVATION_REPLAY.md): research note — cheap activation replay of stored trajectories for steering and LoRA iterations (`ops/replay/replay_activations.py`).
-- [PROOF.md](PROOF.md): the verified results, how each one is checked (paired runs, five-stage evidence, append-only knowledge graph, fail-closed regression gate) and what is not claimed yet.
+- [PROOF.md](PROOF.md): how a benchmark result is checked before it is published, and what is not claimed.
